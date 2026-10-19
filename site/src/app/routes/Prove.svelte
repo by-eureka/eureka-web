@@ -1,0 +1,271 @@
+<script>
+    // Prove with Eureka: hand a Lean file with `sorry`s to the Eureka prover (a
+    // row in the `jobs` table that worker.py picks up) and follow the jobs live.
+    // The source comes from the workbench ("Prove with Eureka" hands it over) or
+    // from the editor here. `?preview` shows sample jobs and sends nothing.
+    import { onMount, untrack } from "svelte";
+    import LeanEditor from "../editor/LeanEditor.svelte";
+    import SignInPanel from "../components/SignInPanel.svelte";
+    import EmptyState from "../components/EmptyState.svelte";
+    import { auth, handoff, takeHandoff, prefs, catalog, loadCatalog, toast } from "../lib/stores.svelte.js";
+    import { db } from "../../lib/supabase.js";
+    import { runTool, fatal } from "../../lib/engine.js";
+    import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
+    import { listJobs, jobElapsed } from "../data/jobs.js";
+    import { href, navigate } from "../lib/router.js";
+    import { ms, ago, when, copyText } from "../lib/format.js";
+    import { focus, btn, primary, input as inputClass, badge, card, small, link } from "../lib/styles.js";
+
+    let { route } = $props();
+    const preview = $derived((route.search ?? "").includes("preview"));
+
+    // The form
+    let source = $state("");
+    let namesText = $state("");
+    let namesEdited = $state(false);
+    let attempted = $state(false);
+    let detecting = $state(false);
+    let detected = $state(null); // from extract_decls: names of sorried theorems, or null
+    let submit = $state({ state: "idle", message: "" }); // idle | sending | done | error
+    const guessed = $derived(declaredTheorems(source));
+    const names = $derived(parseNames(namesText));
+    const issues = $derived(problems(source, names));
+
+    // Until the user edits the names, follow the file (Lean's answer when we have it, else the regex guess).
+    $effect(() => {
+        if (!namesEdited) namesText = (detected ?? guessed).join(", ");
+    });
+    $effect(() => { void source; detected = null; }); // the file changed: Lean's answer is stale
+
+    // Ask Lean which theorems actually contain a sorry (extract_decls, is_sorry).
+    async function detectWithLean() {
+        if (!source.trim() || detecting) return;
+        detecting = true;
+        try {
+            const result = await runTool("extract_decls", { content: source, environment: prefs.environment, elaborate_proofs: false });
+            const f = fatal(result);
+            if (f) { toast(f.message, { tone: "amber" }); return; }
+            const found = Object.entries(result.documents ?? {}).filter(([, d]) => (d.kind === "theorem" || d.kind === "lemma") && d.is_sorry).map(([name]) => name);
+            detected = found;
+            namesEdited = false;
+            if (!found.length) toast("Lean found no theorem with a sorry in this file.", { tone: "amber" });
+        } catch (error) {
+            toast(error.message || String(error), { tone: "rose" });
+        } finally { detecting = false; }
+    }
+
+    async function send(event) {
+        event.preventDefault();
+        attempted = true;
+        if (issues.length) return;
+        if (preview) { submit = { state: "done", message: "Preview mode: nothing was sent." }; return; }
+        submit = { state: "sending", message: "" };
+        const { error } = await db.from("jobs").insert({ lean: source, theorems: names });
+        if (error) {
+            submit = { state: "error", message: error.code === "42501" ? "Submissions aren't open for your account right now." : error.message };
+            return;
+        }
+        submit = { state: "done", message: "Queued. You can leave this page; the result will be here when you come back." };
+        source = ""; namesEdited = false; attempted = false; detected = null;
+        loadJobs();
+    }
+
+    // Jobs
+    let jobs = $state(null);
+    let jobsError = $state("");
+    let now = $state(Date.now());
+    let open = $state(new Set());
+    async function loadJobs() {
+        if (preview) return;
+        try { jobs = await listJobs(50); jobsError = ""; } catch (e) { jobsError = e.message || String(e); jobs = jobs ?? []; }
+    }
+    const STATUS = {
+        queued: { label: "Queued", tone: "zinc" },
+        running: { label: "Working on it", tone: "sky" },
+        verified: { label: "Proved", tone: "emerald" },
+        failed: { label: "No proof found", tone: "rose" },
+    };
+    function elapsed(job) { const e = jobElapsed(job); return e == null ? "" : ms(e); }
+    function toggle(id) { const s = new Set(open); s.has(id) ? s.delete(id) : s.add(id); open = s; }
+
+    function useAgain(job) {
+        source = job.lean;
+        namesText = job.theorems.join(", ");
+        namesEdited = true;
+        window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+    function openInWorkbench(job) {
+        handoff.request = { tool: "check", body: { content: job.proof ?? job.lean, environment: prefs.environment } };
+        navigate(href("workbench"));
+    }
+    function verify(job) {
+        handoff.request = { tool: "verify_proof", body: { formal_statement: job.lean, content: job.proof, environment: catalog.environments?.some((e) => e.name === "lean-4.33.0") ? "lean-4.33.0" : prefs.environment }, autorun: true };
+        navigate(href("workbench"));
+    }
+    async function copyProof(job) { toast((await copyText(job.proof)) ? "Proof copied" : "Could not copy", { timeout: 1500 }); }
+
+    // Text handed over from the workbench ("Prove with Eureka").
+    function consumeHandoff() {
+        const pending = handoff.request;
+        if (pending?.tool === "prove") {
+            takeHandoff();
+            source = pending.body?.content ?? "";
+            namesEdited = false;
+            if (source.trim()) detectWithLean();
+        }
+    }
+    $effect(() => { void handoff.request; untrack(consumeHandoff); });
+
+    let started = false;
+    $effect(() => {
+        if (auth.session && !started && !preview) { started = true; loadJobs(); }
+    });
+
+    onMount(() => {
+        loadCatalog();
+        const tick = setInterval(() => (now = Date.now()), 30000);
+        let channel = null;
+        if (preview) {
+            const t = (m) => new Date(Date.now() - m * 60000).toISOString();
+            jobs = [
+                { id: "a", status: "running", theorems: ["Demo.sum_sq_nonneg"], created_at: t(6), started_at: t(4), lean: EXAMPLE },
+                { id: "b", status: "verified", theorems: ["two_mul_eq"], created_at: t(90), started_at: t(88), finished_at: t(81), lean: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  sorry\n", proof: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  exact Nat.two_mul n\n", log: "Lean default kernel accepts the solution\nYour solution is okay!" },
+                { id: "c", status: "failed", theorems: ["hard_one"], created_at: t(1500), started_at: t(1499), finished_at: t(1380), lean: "theorem hard_one : False := by\n  sorry\n", log: "no agent produced a verified proof" },
+                { id: "d", status: "queued", theorems: ["next_one"], created_at: t(1), lean: "theorem next_one : True := by\n  sorry\n" },
+            ];
+        } else {
+            channel = db.channel("jobs").on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, loadJobs).subscribe();
+        }
+        return () => { clearInterval(tick); if (channel) db.removeChannel(channel); };
+    });
+    const signedIn = $derived(preview || !!auth.session);
+</script>
+
+<div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
+    <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+            <h1 class="text-lg font-semibold text-white">Prove with Eureka</h1>
+            <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">Hand a Lean file with <code class="font-mono text-zinc-400">sorry</code> where you want proofs to Eureka's AI prover. It works in the harness's sandbox against Lean 4.33.0 and Mathlib, and every proof it returns has been checked by Lean. Jobs take minutes to hours; you can leave and come back.</p>
+        </div>
+        {#if preview}<span class={badge("amber")}>preview: nothing is sent</span>{/if}
+    </div>
+
+    {#if auth.session === undefined && !preview}
+        <div class="mt-6 grid gap-4 lg:grid-cols-5"><div class="wb-skeleton h-72 lg:col-span-3"></div><div class="wb-skeleton h-72 lg:col-span-2"></div></div>
+    {:else if !signedIn}
+        <div class="mt-8 grid gap-6 lg:grid-cols-[minmax(0,1fr)_28rem]">
+            <div class="{card} p-5">
+                <h2 class="text-sm font-semibold text-white">Proving needs an account</h2>
+                <p class="mt-1.5 text-sm leading-6 text-zinc-400">A job runs for minutes to hours on shared machines, so we tie it to a person. Sign in and your theorems, their status and the verified proofs stay with you. The rest of the workbench works without signing in.</p>
+                <pre class="wb-scroll mt-4 overflow-auto rounded-md bg-zinc-950/80 p-3 font-mono text-xs leading-5 text-zinc-300 ring-1 ring-white/5">{EXAMPLE}</pre>
+            </div>
+            <SignInPanel title="Sign in to prove" intro="Use GitHub or your email. There's no password to set." />
+        </div>
+    {:else}
+        <div class="mt-5 grid gap-6 lg:grid-cols-5">
+            <!-- New job -->
+            <section aria-labelledby="new-title" class="min-w-0 lg:col-span-3">
+                <form onsubmit={send} novalidate class="space-y-4">
+                    <div>
+                        <div class="flex flex-wrap items-end justify-between gap-2">
+                            <label for="prove-lean" id="new-title" class="block text-sm font-medium text-zinc-200">Lean file</label>
+                            <div class="flex items-center gap-1">
+                                <button type="button" onclick={() => { source = EXAMPLE; namesEdited = false; }} class={small}>Load an example</button>
+                                <a href={href("workbench")} class={small}>Edit in the workbench</a>
+                            </div>
+                        </div>
+                        <div id="prove-lean" class="mt-1.5 h-80 rounded-lg border border-white/10 bg-zinc-950/40">
+                            <LeanEditor bind:value={source} minHeight="20rem" placeholder={"import Mathlib\n\ntheorem my_result (n : ℕ) : n + 0 = n := by\n  sorry"} onrun={send} />
+                        </div>
+                        <p class="mt-1.5 text-xs text-zinc-500">Checked against the Lean and Mathlib versions on our servers (lean-4.33.0). The statements are exactly what Lean will verify, so read them carefully.</p>
+                    </div>
+
+                    <div>
+                        <div class="flex flex-wrap items-end justify-between gap-2">
+                            <label for="prove-names" class="block text-sm font-medium text-zinc-200">Theorems to prove <span class="text-xs font-normal text-zinc-500">(up to {MAX_NAMES})</span></label>
+                            <button type="button" onclick={detectWithLean} disabled={detecting || !source.trim()} class={small} title="Run extract_decls and keep the theorems whose proof is a sorry">{detecting ? "Asking Lean…" : "Detect with Lean"}</button>
+                        </div>
+                        <input id="prove-names" bind:value={namesText} oninput={() => (namesEdited = true)} spellcheck="false" autocapitalize="off" placeholder="my_result" aria-describedby="names-help" class="mt-1.5 {inputClass} font-mono" />
+                        <p id="names-help" class="mt-1.5 text-xs text-zinc-500">
+                            {#if namesEdited && (detected ?? guessed).length}
+                                Edited by hand. <button type="button" onclick={() => (namesEdited = false)} class={link}>Use the {(detected ?? guessed).length} found in the file</button>
+                            {:else if detected}
+                                {detected.length} theorem{detected.length === 1 ? "" : "s"} with a <span class="font-mono">sorry</span>, found by Lean. Separate names with commas.
+                            {:else}
+                                Filled in from the file (a text scan, with namespaces); “Detect with Lean” asks the engine which theorems really contain a sorry. Separate names with commas.
+                            {/if}
+                        </p>
+                    </div>
+
+                    {#if attempted && issues.length}
+                        <ul class="list-disc space-y-0.5 rounded-md border border-rose-400/25 bg-rose-400/[0.05] p-3 pl-7 text-sm text-rose-200" role="alert">
+                            {#each issues as issue}<li>{issue}</li>{/each}
+                        </ul>
+                    {/if}
+
+                    <div class="flex flex-wrap items-center gap-3">
+                        <button type="submit" disabled={submit.state === "sending"} class="{primary} disabled:cursor-wait">{submit.state === "sending" ? "Submitting…" : "Prove with Eureka"}</button>
+                        <p aria-live="polite" class="text-sm {submit.state === 'error' ? 'text-rose-300' : 'text-zinc-400'}">{submit.state === "done" || submit.state === "error" ? submit.message : ""}</p>
+                    </div>
+                </form>
+            </section>
+
+            <!-- Jobs -->
+            <section aria-labelledby="jobs-title" class="min-w-0 lg:col-span-2">
+                <div class="flex items-baseline justify-between">
+                    <h2 id="jobs-title" class="text-sm font-semibold text-white">Your theorems</h2>
+                    <span class="text-xs text-zinc-500">updates live · <a href={href("proofs")} class={link}>ledger</a></span>
+                </div>
+                {#if jobsError}
+                    <p class="mt-3 rounded-md border border-rose-400/25 bg-rose-400/[0.05] p-3 text-sm text-rose-200" role="alert">{jobsError}</p>
+                {:else if jobs === null}
+                    <div class="mt-3 space-y-2">{#each [1, 2, 3] as _}<div class="wb-skeleton h-16"></div>{/each}</div>
+                {:else if !jobs.length}
+                    <div class="mt-3"><EmptyState compact title="Nothing yet" body="Submit a theorem and it shows up here with its status; proofs appear as soon as Lean has checked them." /></div>
+                {:else}
+                    <ul class="mt-3 space-y-2">
+                        {#each jobs as job (job.id)}
+                            {@const status = STATUS[job.status] ?? STATUS.queued}
+                            {@const expanded = open.has(job.id)}
+                            <li class="{card} p-3">
+                                <div class="flex items-start justify-between gap-3">
+                                    <button type="button" onclick={() => toggle(job.id)} aria-expanded={expanded} class="min-w-0 truncate text-left font-mono text-sm text-zinc-100 hover:text-white {focus}" title={job.theorems.join(", ")}>{job.theorems.join(", ")}</button>
+                                    <span class={badge(status.tone)}>{#if job.status === "running"}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{status.label}</span>
+                                </div>
+                                <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
+                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}
+                                </p>
+                                {#if job.proof}
+                                    <div class="mt-2 rounded-md border border-emerald-400/20 bg-zinc-950/40">
+                                        <div class="flex items-center justify-between px-2 pt-1">
+                                            <span class="text-[11px] text-emerald-300">Checked by Lean</span>
+                                            <span class="flex items-center gap-1"><button type="button" onclick={() => copyProof(job)} class={small}>Copy</button><button type="button" onclick={() => toggle(job.id)} class={small}>{expanded ? "Hide" : "Show proof"}</button></span>
+                                        </div>
+                                        {#if expanded}<div class="h-64"><LeanEditor value={job.proof} readOnly minHeight="16rem" /></div>{/if}
+                                    </div>
+                                {/if}
+                                <div class="mt-2 flex flex-wrap items-center gap-1">
+                                    <button type="button" onclick={() => openInWorkbench(job)} class={small}>Open in workbench</button>
+                                    {#if job.proof}<button type="button" onclick={() => verify(job)} class={small} title="Run verify_proof with the statement and this proof">Verify</button>{/if}
+                                    <button type="button" onclick={() => useAgain(job)} class={small}>Edit and submit again</button>
+                                </div>
+                                {#if expanded}
+                                    {#if job.log}
+                                        <details class="mt-2" open={job.status === "failed"}>
+                                            <summary class="cursor-pointer text-xs text-zinc-400 hover:text-white {focus}">{job.status === "failed" ? "See how far it got" : "Run log"}</summary>
+                                            <pre class="wb-scroll mt-1.5 max-h-60 overflow-auto rounded-md bg-zinc-950/80 p-2.5 font-mono text-[11px] leading-4 text-zinc-400 ring-1 ring-white/5">{job.log}</pre>
+                                        </details>
+                                    {/if}
+                                    <details class="mt-2">
+                                        <summary class="cursor-pointer text-xs text-zinc-400 hover:text-white {focus}">What you sent</summary>
+                                        <pre class="wb-scroll mt-1.5 max-h-60 overflow-auto rounded-md bg-zinc-950/80 p-2.5 font-mono text-[11px] leading-4 text-zinc-300 ring-1 ring-white/5">{job.lean}</pre>
+                                    </details>
+                                {/if}
+                            </li>
+                        {/each}
+                    </ul>
+                {/if}
+            </section>
+        </div>
+    {/if}
+</div>

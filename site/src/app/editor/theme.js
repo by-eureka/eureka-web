@@ -1,0 +1,103 @@
+// The editor's look: colours come from the site's palette variables (Tailwind's
+// --color-* custom properties), which app.css remaps in light mode, so one
+// theme serves both. Sizes that the user can change (font size, wrap) are
+// applied as compartments in setup.js.
+import { EditorView } from "@codemirror/view";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags as t } from "@lezer/highlight";
+
+export const editorTheme = EditorView.theme({
+    "&": {
+        color: "var(--color-zinc-100)",
+        backgroundColor: "transparent",
+        fontSize: "var(--wb-font-size, 13px)",
+        height: "100%",
+    },
+    ".cm-scroller": {
+        fontFamily: "var(--font-mono)",
+        lineHeight: "1.6",
+        overflow: "auto",
+    },
+    ".cm-content": {
+        caretColor: "var(--color-sky-400)",
+        padding: "8px 0",
+    },
+    "&.cm-focused": { outline: "none" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--color-sky-400)", borderLeftWidth: "2px" },
+    "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+        backgroundColor: "color-mix(in oklab, var(--color-sky-400) 28%, transparent)",
+    },
+    ".cm-activeLine": { backgroundColor: "color-mix(in oklab, var(--color-white) 4%, transparent)" },
+    ".cm-activeLineGutter": { backgroundColor: "color-mix(in oklab, var(--color-white) 5%, transparent)", color: "var(--color-zinc-300)" },
+    ".cm-gutters": {
+        backgroundColor: "transparent",
+        color: "var(--color-zinc-600)",
+        border: "none",
+        borderRight: "1px solid color-mix(in oklab, var(--color-white) 6%, transparent)",
+        minWidth: "3.2em",
+    },
+    ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 10px", fontSize: "0.92em" },
+    ".cm-foldGutter .cm-gutterElement": { padding: "0 4px", color: "var(--color-zinc-600)", cursor: "pointer" },
+    ".cm-foldPlaceholder": { backgroundColor: "color-mix(in oklab, var(--color-white) 8%, transparent)", border: "none", color: "var(--color-zinc-400)", padding: "0 6px", margin: "0 2px", borderRadius: "4px" },
+    ".cm-matchingBracket": { backgroundColor: "color-mix(in oklab, var(--color-sky-400) 22%, transparent)", outline: "1px solid color-mix(in oklab, var(--color-sky-400) 50%, transparent)", borderRadius: "2px" },
+    ".cm-nonmatchingBracket": { backgroundColor: "color-mix(in oklab, var(--color-rose-400) 25%, transparent)" },
+    ".cm-selectionMatch": { backgroundColor: "color-mix(in oklab, var(--color-amber-300) 18%, transparent)" },
+    ".cm-searchMatch": { backgroundColor: "color-mix(in oklab, var(--color-amber-300) 30%, transparent)", outline: "1px solid color-mix(in oklab, var(--color-amber-300) 50%, transparent)" },
+    ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "color-mix(in oklab, var(--color-amber-300) 55%, transparent)" },
+    ".cm-panels": { backgroundColor: "var(--color-zinc-950)", color: "var(--color-zinc-200)", borderColor: "color-mix(in oklab, var(--color-white) 10%, transparent)", fontFamily: "var(--font-sans)", fontSize: "12px" },
+    ".cm-panels.cm-panels-top": { borderBottom: "1px solid color-mix(in oklab, var(--color-white) 10%, transparent)" },
+    ".cm-panels.cm-panels-bottom": { borderTop: "1px solid color-mix(in oklab, var(--color-white) 10%, transparent)" },
+    ".cm-panel.cm-search": { padding: "6px 8px" },
+    ".cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label": { fontSize: "12px", fontFamily: "var(--font-sans)" },
+    ".cm-panel.cm-search input": { backgroundColor: "color-mix(in oklab, var(--color-white) 5%, transparent)", color: "var(--color-zinc-100)", border: "1px solid color-mix(in oklab, var(--color-white) 10%, transparent)", borderRadius: "4px", padding: "2px 6px" },
+    ".cm-panel.cm-search button": { backgroundColor: "color-mix(in oklab, var(--color-white) 5%, transparent)", color: "var(--color-zinc-200)", border: "1px solid color-mix(in oklab, var(--color-white) 10%, transparent)", borderRadius: "4px", padding: "2px 8px", backgroundImage: "none", cursor: "pointer" },
+    ".cm-panel.cm-search [name=close]": { color: "var(--color-zinc-400)", fontSize: "16px", top: "4px", right: "6px" },
+    ".cm-tooltip": { backgroundColor: "var(--color-zinc-950)", color: "var(--color-zinc-200)", border: "1px solid color-mix(in oklab, var(--color-white) 12%, transparent)", borderRadius: "6px", boxShadow: "0 8px 24px rgb(0 0 0 / 0.35)", fontFamily: "var(--font-sans)", fontSize: "12px" },
+    ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontFamily: "var(--font-mono)", fontSize: "12px", maxHeight: "16em" },
+    ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { padding: "2px 8px", lineHeight: "1.6" },
+    ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "color-mix(in oklab, var(--color-sky-400) 25%, transparent)", color: "var(--color-white)" },
+    ".cm-completionLabel": { color: "var(--color-zinc-100)" },
+    ".cm-completionDetail": { color: "var(--color-zinc-500)", fontStyle: "normal", marginLeft: "0.8em", fontFamily: "var(--font-sans)" },
+    ".cm-completionIcon": { display: "none" },
+    ".cm-completionMatchedText": { textDecoration: "none", color: "var(--color-sky-300)", fontWeight: "600" },
+    ".cm-tooltip-lint": { fontFamily: "var(--font-mono)", fontSize: "12px", whiteSpace: "pre-wrap", maxWidth: "48em" },
+    ".cm-diagnostic": { padding: "4px 8px 4px 10px", borderLeftWidth: "3px", marginLeft: "0" },
+    ".cm-diagnostic-error": { borderLeftColor: "var(--color-rose-400)" },
+    ".cm-diagnostic-warning": { borderLeftColor: "var(--color-amber-300)" },
+    ".cm-diagnostic-info": { borderLeftColor: "var(--color-sky-400)" },
+    ".cm-diagnosticText": { color: "var(--color-zinc-200)" },
+    ".cm-lintRange-error": { backgroundImage: "none", textDecoration: "underline wavy var(--color-rose-400)", textDecorationSkipInk: "none", textUnderlineOffset: "3px" },
+    ".cm-lintRange-warning": { backgroundImage: "none", textDecoration: "underline wavy var(--color-amber-300)", textDecorationSkipInk: "none", textUnderlineOffset: "3px" },
+    ".cm-lintRange-info": { backgroundImage: "none", textDecoration: "underline dotted var(--color-sky-400)", textDecorationSkipInk: "none", textUnderlineOffset: "3px" },
+    ".cm-lint-marker": { width: "0.75em", height: "0.75em", marginTop: "0.35em", borderRadius: "50%" },
+    ".cm-lint-marker-error": { content: "none", backgroundColor: "var(--color-rose-400)" },
+    ".cm-lint-marker-warning": { content: "none", backgroundColor: "var(--color-amber-300)" },
+    ".cm-lint-marker-info": { content: "none", backgroundColor: "var(--color-sky-400)" },
+    ".cm-lint-marker svg": { display: "none" },
+    ".cm-gutter-lint": { width: "1em" },
+    ".cm-gutter-lint .cm-gutterElement": { padding: "0 2px" },
+    // the abbreviation being typed, like VS Code's underline
+    ".cm-abbreviation": { textDecoration: "underline", textDecorationColor: "var(--color-sky-400)", textUnderlineOffset: "2px", color: "var(--color-sky-300)" },
+    ".cm-placeholder": { color: "var(--color-zinc-600)", fontStyle: "normal" },
+    ".cm-goal-line": { backgroundColor: "color-mix(in oklab, var(--color-fuchsia-400) 8%, transparent)" },
+});
+
+export const leanHighlight = syntaxHighlighting(HighlightStyle.define([
+    { tag: t.definitionKeyword, color: "var(--color-fuchsia-400)", fontWeight: "600" },
+    { tag: t.keyword, color: "var(--color-fuchsia-400)" },
+    { tag: t.modifier, color: "var(--color-fuchsia-400)", fontStyle: "italic" },
+    { tag: t.controlKeyword, color: "var(--color-sky-300)" },
+    { tag: t.definition(t.variableName), color: "var(--color-emerald-300)", fontWeight: "600" },
+    { tag: t.typeName, color: "var(--color-amber-300)" },
+    { tag: t.variableName, color: "var(--color-zinc-100)" },
+    { tag: t.invalid, color: "var(--color-rose-300)", fontWeight: "700", backgroundColor: "color-mix(in oklab, var(--color-rose-400) 14%, transparent)", borderRadius: "3px" },
+    { tag: t.macroName, color: "var(--color-sky-400)", fontWeight: "600" },
+    { tag: t.annotation, color: "var(--color-zinc-500)" },
+    { tag: t.docComment, color: "var(--color-emerald-400)", fontStyle: "italic" },
+    { tag: t.lineComment, color: "var(--color-zinc-500)", fontStyle: "italic" },
+    { tag: t.string, color: "var(--color-amber-300)" },
+    { tag: t.character, color: "var(--color-amber-300)" },
+    { tag: t.number, color: "var(--color-sky-300)" },
+    { tag: t.operator, color: "var(--color-zinc-400)" },
+    { tag: t.bracket, color: "var(--color-zinc-400)" },
+]));

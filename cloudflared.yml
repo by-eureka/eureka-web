@@ -1,0 +1,10 @@
+# Cloudflare Tunnel for by-eureka.org: HTTPS at Cloudflare, Caddy on localhost.
+# Credentials live outside the repo in ~/.cloudflared/<tunnel id>.json.
+#   cloudflared tunnel --config cloudflared.yml run
+tunnel: 43cbbc65-1a76-4bdf-b9f2-5a939f25b660
+credentials-file: /home/debargha/.cloudflared/43cbbc65-1a76-4bdf-b9f2-5a939f25b660.json
+no-autoupdate: true
+ingress:
+  - hostname: by-eureka.org
+    service: http://127.0.0.1:8080
+  - service: http_status:404

@@ -1,0 +1,88 @@
+/* Styles the workbench cannot express as utility classes: the editor's
+   tooltip, select arrows, the rendered documentation, skeletons and scrollbars.
+   Colours are palette variables so light mode (app.css) remaps them. */
+
+.wb-select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%2371717a' stroke-width='1.5'%3E%3Cpath d='M3 4.5l3 3 3-3'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.5rem center;
+    background-size: 0.75rem;
+}
+
+/* The abbreviation candidates tooltip (editor/abbreviation-ext.js) */
+.cm-abbreviation-tooltip { padding: 4px 0; min-width: 11em; font-family: var(--font-mono); font-size: 12px; }
+.cm-abbreviation-tooltip > div { display: flex; justify-content: space-between; gap: 1.5em; padding: 1px 10px; }
+.cm-abbreviation-key { color: var(--color-zinc-400); }
+.cm-abbreviation-symbol { color: var(--color-zinc-100); }
+.cm-abbreviation-more { color: var(--color-zinc-600); font-family: var(--font-sans); font-size: 11px; }
+
+/* Thin scrollbars inside panes */
+.wb-scroll { scrollbar-width: thin; scrollbar-color: color-mix(in oklab, var(--color-white) 15%, transparent) transparent; }
+.wb-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.wb-scroll::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--color-white) 15%, transparent); border-radius: 4px; }
+
+/* Loading skeletons */
+.wb-skeleton {
+    background: linear-gradient(90deg, color-mix(in oklab, var(--color-white) 4%, transparent), color-mix(in oklab, var(--color-white) 9%, transparent), color-mix(in oklab, var(--color-white) 4%, transparent));
+    background-size: 200% 100%;
+    animation: wb-shimmer 1.4s ease-in-out infinite;
+    border-radius: 4px;
+}
+@keyframes wb-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) { .wb-skeleton { animation: none; } }
+
+/* Rendered markdown: tooltips (tools.json help) and the docs pages */
+.prose-docs { font-size: 0.9375rem; line-height: 1.7; color: var(--color-zinc-300); }
+.prose-docs > :first-child { margin-top: 0; }
+.prose-docs h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.01em; color: var(--color-white); margin: 0 0 1rem; }
+.prose-docs h2 { font-size: 1.2rem; font-weight: 600; color: var(--color-white); margin: 2.25rem 0 0.75rem; padding-top: 1rem; border-top: 1px solid color-mix(in oklab, var(--color-white) 8%, transparent); scroll-margin-top: 4.5rem; }
+.prose-docs h3 { font-size: 1rem; font-weight: 600; color: var(--color-zinc-100); margin: 1.5rem 0 0.5rem; scroll-margin-top: 4.5rem; }
+.prose-docs h4, .prose-docs h5, .prose-docs h6 { font-size: 0.9375rem; font-weight: 600; color: var(--color-zinc-100); margin: 1.25rem 0 0.5rem; }
+.prose-docs p { margin: 0.75rem 0; }
+.prose-docs a { color: var(--color-sky-300); text-decoration: underline; text-underline-offset: 2px; }
+.prose-docs a:hover { color: var(--color-sky-200); }
+.prose-docs code { font-family: var(--font-mono); font-size: 0.85em; background: color-mix(in oklab, var(--color-white) 6%, transparent); border-radius: 4px; padding: 0.1em 0.35em; color: var(--color-zinc-100); }
+.prose-docs pre { margin: 0.75rem 0; padding: 0.75rem 1rem; border-radius: 0.5rem; background: color-mix(in oklab, var(--color-zinc-950) 85%, transparent); border: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); overflow-x: auto; font-family: var(--font-mono); font-size: 0.8125rem; line-height: 1.6; color: var(--color-zinc-200); }
+.prose-docs pre code { background: none; padding: 0; font-size: inherit; color: inherit; }
+.prose-docs ul, .prose-docs ol { margin: 0.75rem 0; padding-left: 1.5rem; }
+.prose-docs ul { list-style: disc; }
+.prose-docs ol { list-style: decimal; }
+.prose-docs li { margin: 0.25rem 0; }
+.prose-docs li > ul, .prose-docs li > ol { margin: 0.25rem 0; }
+.prose-docs blockquote { margin: 0.75rem 0; padding: 0.25rem 1rem; border-left: 3px solid color-mix(in oklab, var(--color-fuchsia-400) 50%, transparent); color: var(--color-zinc-400); }
+.prose-docs strong { color: var(--color-zinc-100); font-weight: 600; }
+.prose-docs table { width: 100%; margin: 1rem 0; border-collapse: collapse; font-size: 0.875rem; display: block; overflow-x: auto; }
+.prose-docs thead th { text-align: left; font-weight: 600; color: var(--color-zinc-200); padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 12%, transparent); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.prose-docs tbody td { padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); vertical-align: top; }
+.prose-docs details.collapsible { margin: 0.5rem 0; border: 1px solid color-mix(in oklab, var(--color-white) 8%, transparent); border-radius: 0.5rem; background: color-mix(in oklab, var(--color-white) 2%, transparent); }
+.prose-docs details.collapsible > summary { cursor: pointer; padding: 0.6rem 0.9rem; font-size: 0.875rem; color: var(--color-zinc-200); list-style: none; display: flex; gap: 0.5rem; align-items: baseline; }
+.prose-docs details.collapsible > summary::-webkit-details-marker { display: none; }
+.prose-docs details.collapsible > summary::before { content: "▸"; color: var(--color-zinc-500); font-size: 0.75rem; flex: none; }
+.prose-docs details.collapsible[open] > summary::before { content: "▾"; }
+.prose-docs details.collapsible > div { padding: 0 0.9rem 0.6rem; border-top: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); font-size: 0.875rem; }
+.prose-docs details.collapsible > div > :first-child { margin-top: 0.6rem; }
+.prose-docs .admonition { margin: 1rem 0; padding: 0.75rem 1rem; border-radius: 0.5rem; border: 1px solid color-mix(in oklab, var(--color-sky-400) 30%, transparent); background: color-mix(in oklab, var(--color-sky-400) 6%, transparent); font-size: 0.875rem; }
+.prose-docs .admonition-title { font-weight: 600; color: var(--color-sky-300); margin: 0 0 0.25rem; }
+.prose-docs .admonition-warning, .prose-docs .admonition-caution { border-color: color-mix(in oklab, var(--color-amber-300) 35%, transparent); background: color-mix(in oklab, var(--color-amber-300) 6%, transparent); }
+.prose-docs .admonition-warning .admonition-title, .prose-docs .admonition-caution .admonition-title { color: var(--color-amber-300); }
+.prose-docs .admonition-danger, .prose-docs .admonition-error { border-color: color-mix(in oklab, var(--color-rose-400) 35%, transparent); background: color-mix(in oklab, var(--color-rose-400) 6%, transparent); }
+.prose-docs .admonition-danger .admonition-title, .prose-docs .admonition-error .admonition-title { color: var(--color-rose-300); }
+.prose-docs .admonition-tip, .prose-docs .admonition-success { border-color: color-mix(in oklab, var(--color-emerald-400) 35%, transparent); background: color-mix(in oklab, var(--color-emerald-400) 6%, transparent); }
+.prose-docs .admonition-tip .admonition-title, .prose-docs .admonition-success .admonition-title { color: var(--color-emerald-300); }
+.prose-docs .admonition > p:last-child { margin-bottom: 0; }
+
+/* Compact variant for tooltips and help text */
+.prose-compact { font-size: 0.8125rem; line-height: 1.6; color: var(--color-zinc-400); }
+.prose-compact h3, .prose-compact h4, .prose-compact h5 { margin: 0.75rem 0 0.25rem; font-size: 0.8125rem; border: none; padding: 0; }
+.prose-compact pre { font-size: 0.75rem; padding: 0.5rem 0.75rem; }
+.prose-compact p { margin: 0.4rem 0; }
+.prose-compact table { font-size: 0.75rem; }
+
+/* Dependency graph (projects) */
+.wb-graph-node { cursor: pointer; }
+.wb-graph-node:hover rect { stroke: var(--color-sky-400); }
+.wb-graph-edge { stroke: color-mix(in oklab, var(--color-white) 22%, transparent); fill: none; }
+.wb-graph-edge.active { stroke: var(--color-sky-400); }
+
+/* Keyboard focus for rows/cards acting as links */
+.wb-row-link:focus-visible { outline: 2px solid var(--color-sky-400); outline-offset: -2px; }

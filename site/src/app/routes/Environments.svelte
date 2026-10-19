@@ -1,0 +1,100 @@
+<script>
+    // Environments: the catalog (/v1/environments) joined with live worker
+    // counts (/v1/status.environments). Honest about cold starts.
+    import { onMount } from "svelte";
+    import { getJSON } from "../../lib/engine.js";
+    import { catalog, loadCatalog, prefs, savePrefs, toast } from "../lib/stores.svelte.js";
+    import { href, navigate } from "../lib/router.js";
+    import { copyText } from "../lib/format.js";
+    import { btn, primary, small, badge, card } from "../lib/styles.js";
+
+    let status = $state(null);
+    let full = $state(null); // /v1/catalog: every environment, with `available` and `validated`
+    let error = $state("");
+    let timer;
+
+    async function refresh() {
+        try { status = await getJSON("/v1/status"); error = ""; }
+        catch (e) { error = e.message || String(e); }
+    }
+    onMount(() => {
+        loadCatalog();
+        refresh();
+        getJSON("/v1/catalog").then((list) => (full = Array.isArray(list) ? list : null)).catch(() => (full = null));
+        timer = setInterval(refresh, 15000);
+        return () => clearInterval(timer);
+    });
+
+    // The full catalog when the gateway has it, else what /v1/environments lists (all available).
+    const envs = $derived((full ?? (catalog.environments ?? []).map((e) => ({ ...e, available: true, validated: true }))).map((e) => ({ ...e, live: status?.environments?.[e.name] ?? null })));
+    const availableCount = $derived(envs.filter((e) => e.available).length);
+
+    function workerState(live) {
+        if (!live) return { label: "unknown", tone: "zinc" };
+        if (live.busy > 0 && live.warm === 0) return { label: `${live.busy} busy`, tone: "amber" };
+        if (live.warm > 0) return { label: `${live.warm} warm${live.busy ? ` · ${live.busy} busy` : ""}`, tone: "emerald" };
+        if (live.starting > 0) return { label: `${live.starting} starting`, tone: "sky" };
+        return { label: "cold", tone: "zinc" };
+    }
+    function revision(e) {
+        if (e.repo_url) return { label: "library revision", value: (e.revision ?? "").slice(0, 12), link: e.repo_url.replace(/\.git$/, "") + (e.revision ? `/tree/${e.revision}` : "") };
+        const tag = e.lean_toolchain?.split(":")[1];
+        return { label: "Mathlib", value: tag ? `release ${tag}` : "matching release", link: tag ? `https://github.com/leanprover-community/mathlib4/tree/${tag}` : "https://github.com/leanprover-community/mathlib4" };
+    }
+    function use(name) { prefs.environment = name; savePrefs(); navigate(href("workbench")); }
+    async function copy(text) { toast((await copyText(text)) ? "Copied" : "Could not copy", { timeout: 1200 }); }
+</script>
+
+<div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
+    <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+            <h1 class="text-lg font-semibold text-white">Environments</h1>
+            <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">Every request names an environment: a Lean toolchain with a prebuilt library, usually Mathlib at the matching release, loaded into a sandboxed worker. <strong class="font-medium text-zinc-300">Warm</strong> workers answer in about a second plus Lean's own time. When none is warm, the first request starts one, and loading Mathlib takes a minute or two; the gateway then keeps a worker ready for the next request.</p>
+        </div>
+        <span class="text-xs text-zinc-500">{status ? `live · refreshed every 15 s` : error ? "status unavailable" : "loading status…"}</span>
+    </div>
+
+    {#if catalog.error}
+        <p class="mt-4 rounded-md border border-rose-400/30 bg-rose-400/[0.06] p-3 text-sm text-rose-200" role="alert">The engine isn't reachable: {catalog.error}</p>
+    {:else if !catalog.environments}
+        <div class="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{#each [1, 2, 3] as _}<div class="wb-skeleton h-44"></div>{/each}</div>
+    {:else}
+        <ul class="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+            {#each envs as e (e.name)}
+                {@const s = e.available ? workerState(e.live) : { label: "not resident", tone: "zinc" }}
+                {@const rev = revision(e)}
+                <li class="{card} flex flex-col p-4 {prefs.environment === e.name ? 'ring-1 ring-sky-400/40' : ''} {e.available ? '' : 'opacity-70'}">
+                    <div class="flex items-start justify-between gap-2">
+                        <h2 class="font-mono text-base font-semibold {e.available ? 'text-white' : 'text-zinc-400'}">{e.name}</h2>
+                        <span class={badge(s.tone)}>{s.label}</span>
+                    </div>
+                    <p class="mt-1 text-sm text-zinc-400">{e.description}</p>
+                    <dl class="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+                        <dt class="text-zinc-500">toolchain</dt><dd class="font-mono text-zinc-200">{e.lean_toolchain}</dd>
+                        <dt class="text-zinc-500">{rev.label}</dt><dd class="font-mono text-zinc-200"><a href={rev.link} target="_blank" rel="noreferrer" class="hover:text-sky-300 hover:underline">{rev.value}</a></dd>
+                        {#if e.repo_url}<dt class="text-zinc-500">repository</dt><dd class="truncate font-mono text-zinc-200"><a href={e.repo_url} target="_blank" rel="noreferrer" class="hover:text-sky-300 hover:underline">{e.repo_url.replace(/^https?:\/\/(www\.)?/, "")}</a></dd>{/if}
+                        {#if e.live}
+                            <dt class="text-zinc-500">workers</dt><dd class="font-mono text-zinc-200">{e.live.warm} warm · {e.live.busy} busy · {e.live.starting} starting{#if e.live.queued} · {e.live.queued} queued{/if}</dd>
+                        {/if}
+                    </dl>
+                    <div class="mt-3">
+                        <p class="flex items-center justify-between text-[11px] text-zinc-500">default header (substituted when <span class="font-mono">ignore_imports</span> is on)<button type="button" onclick={() => copy(e.imports)} class={small}>Copy</button></p>
+                        <pre class="mt-1 rounded-md bg-zinc-950/80 px-2.5 py-1.5 font-mono text-xs text-zinc-200 ring-1 ring-white/5">{e.imports}</pre>
+                    </div>
+                    <p class="mt-3 text-xs text-zinc-500">
+                        {#if !e.available}Not resident on this server right now. {#if e.validated} Built and tested here; rebuilt on request (<a href={href("doc", { slug: "setup/configuration" })} class="text-sky-300 underline">how environments are built</a>).{:else} Not yet built on this host.{/if}
+                        {:else if !e.live}Worker state unknown.{:else if e.live.warm > 0}Ready: your request starts at once.{:else if e.live.starting > 0}A worker is loading its imports now; a request will wait for it.{:else}Cold: the first request starts a worker and waits while it loads Mathlib (typically 1–3 minutes). Later requests reuse the warm pool.{/if}
+                    </p>
+                    <div class="mt-3 flex items-center gap-2">
+                        {#if e.available}
+                            <button type="button" onclick={() => use(e.name)} class={prefs.environment === e.name ? btn : primary}>{prefs.environment === e.name ? "Current · open workbench" : "Use in workbench"}</button>
+                        {:else}
+                            <span class={badge(e.validated ? "sky" : "zinc")}>{e.validated ? "validated here" : "never built here"}</span>
+                        {/if}
+                    </div>
+                </li>
+            {/each}
+        </ul>
+        <p class="mt-5 text-xs text-zinc-500">{availableCount} of {envs.length} catalog environments are resident on this server; the others are greyed out and can be rebuilt on request. How images are built and how to run your own copy are in the <a href={href("doc", { slug: "setup/configuration" })} class="text-sky-300 underline">configuration docs</a>.</p>
+    {/if}
+</div>

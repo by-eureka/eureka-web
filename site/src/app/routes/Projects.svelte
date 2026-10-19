@@ -1,0 +1,176 @@
+<script>
+    // Projects: named sets of saved files analysed into snapshots. Create,
+    // rename, delete, choose files, analyse; a row opens the dashboard.
+    import EmptyState from "../components/EmptyState.svelte";
+    import Modal from "../components/Modal.svelte";
+    import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
+    import { listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, projectFiles, analyzeProject } from "../data/projects.js";
+    import { listFileNames } from "../data/files.js";
+    import { myMemberships } from "../data/collab.js";
+    import { href, navigate } from "../lib/router.js";
+    import { ago, when, percent, plural } from "../lib/format.js";
+    import { btn, primary, danger, input as inputClass, textarea as textareaClass, select as selectClass, checkbox, badge, th, td, small, focus } from "../lib/styles.js";
+
+    let projects = $state(null);
+    let memberships = $state(new Map()); // project id -> my role, for projects shared with me
+    let summaries = $state(new Map());
+    const mine = $derived((projects ?? []).filter((p) => p.user_id === auth.session?.user?.id));
+    const shared = $derived((projects ?? []).filter((p) => p.user_id !== auth.session?.user?.id && memberships.has(p.id)));
+    let error = $state("");
+    let editing = $state(null); // {id?, name, description, environment, fileIds}
+    let allFiles = $state([]);
+    let analyzing = $state(null); // {id, progress}
+    let started = false;
+
+    async function load() {
+        try {
+            const [all, roles] = await Promise.all([listProjects(), myMemberships()]);
+            memberships = roles;
+            // RLS also returns public projects of strangers; keep mine and the ones shared with me.
+            projects = all.filter((p) => p.user_id === auth.session?.user?.id || roles.has(p.id));
+            summaries = await latestSummaries(projects.map((p) => p.id));
+            error = "";
+        } catch (e) { error = e.message || String(e); projects = projects ?? []; }
+    }
+    $effect(() => { if (auth.session && !started) { started = true; load(); loadCatalog(); } });
+
+    async function openEditor(p = null) {
+        try { allFiles = await listFileNames(); } catch (e) { toast(e.message, { tone: "rose" }); }
+        editing = p
+            ? { id: p.id, previousName: p.name, name: p.name, description: p.description, environment: p.environment ?? prefs.environment, fileIds: [...(p.engine_project_files ?? [])].sort((a, b) => a.position - b.position).map((f) => f.file_id) }
+            : { name: "", description: "", environment: prefs.environment, fileIds: [] };
+    }
+    async function submit(event) {
+        event.preventDefault();
+        const name = editing.name.trim();
+        if (!name) return;
+        try {
+            let p;
+            if (editing.id) p = await updateProject(editing.id, { name, description: editing.description, environment: editing.environment }, { previousName: editing.previousName });
+            else p = await createProject({ name, description: editing.description, environment: editing.environment });
+            await setProjectFiles(p.id, editing.fileIds, new Map(allFiles.map((f) => [f.id, f.name])));
+            editing = null;
+            await load();
+            toast("Saved", { tone: "emerald", timeout: 1500 });
+        } catch (e) { toast(e.message, { tone: "rose" }); }
+    }
+    async function remove(p) {
+        if (!confirm(`Delete project “${p.name}”? Its snapshots are deleted too; the files stay.`)) return;
+        try { await deleteProject(p.id); await load(); } catch (e) { toast(e.message, { tone: "rose" }); }
+    }
+    async function analyze(p) {
+        if (analyzing) return;
+        analyzing = { id: p.id, progress: { index: 0, total: 0, file: "", step: "loading files" } };
+        try {
+            const files = await projectFiles(p.id);
+            if (!files.length) { toast("Add files to the project first.", { tone: "amber" }); return; }
+            const env = p.environment && catalog.environments?.some((e) => e.name === p.environment) ? p.environment : prefs.environment;
+            await analyzeProject(p, files, env, (progress) => (analyzing = { id: p.id, progress }));
+            toast("Snapshot taken", { tone: "emerald" });
+            await load();
+        } catch (e) { toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
+        finally { analyzing = null; }
+    }
+    function moveFile(i, d) {
+        const ids = [...editing.fileIds];
+        const j = i + d;
+        if (j < 0 || j >= ids.length) return;
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+        editing.fileIds = ids;
+    }
+</script>
+
+<div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
+    <div class="flex flex-wrap items-end justify-between gap-3">
+        <div>
+            <h1 class="text-lg font-semibold text-white">Projects</h1>
+            <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">A project is a set of your saved files analysed together: every declaration with its status (proved, sorry, error), docstring, statement and dependencies, as a table, a dependency graph and a blueprint you can share read-only by link. The structure of the work, not a markdown file about it.</p>
+        </div>
+        {#if auth.session}<button type="button" onclick={() => openEditor()} class={primary}>New project</button>{/if}
+    </div>
+
+    {#if auth.session === undefined}
+        <div class="mt-5 space-y-1.5">{#each [1, 2, 3] as _}<div class="wb-skeleton h-12"></div>{/each}</div>
+    {:else if !auth.session}
+        <div class="mt-8"><EmptyState title="Projects belong to an account" body="Sign in, save a few files, then group them into a project and press Analyze to get the blueprint." signIn /></div>
+    {:else if error}
+        <p class="mt-4 rounded-md border border-rose-400/30 bg-rose-400/[0.06] p-3 text-sm text-rose-200" role="alert">{error}</p>
+    {:else if projects === null}
+        <div class="mt-5 space-y-1.5">{#each [1, 2, 3] as _}<div class="wb-skeleton h-12"></div>{/each}</div>
+    {:else if !projects.length}
+        <div class="mt-6"><EmptyState title="No projects yet" body="Create one, pick the files that belong together, and analyse. Each analysis is a snapshot, so progress between them is visible."><button type="button" onclick={() => openEditor()} class={primary}>New project</button><a href={href("files")} class={btn}>Your files</a></EmptyState></div>
+    {:else}
+        {#snippet table(list, owned)}
+        <div class="mt-3 overflow-x-auto rounded-lg border border-white/10">
+            <table class="w-full min-w-[52rem] text-sm">
+                <thead class="bg-white/[0.03]"><tr><th class={th}>Project</th><th class="{th} text-right">Files</th><th class="{th} w-64">Progress</th><th class={th}>Last snapshot</th><th class={th}>{owned ? "Sharing" : "Your role"}</th><th class={th}><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody class="divide-y divide-white/5">
+                    {#each list as p (p.id)}
+                        {@const s = summaries.get(p.id)?.summary}
+                        {@const busy = analyzing?.id === p.id}
+                        {@const myRole = owned ? "owner" : memberships.get(p.id)}
+                        <tr class="cursor-pointer hover:bg-white/[0.04]" onclick={(e) => { if (!e.target.closest("button, a")) navigate(href("project", { id: p.id })); }}>
+                            <td class="{td} py-2"><a href={href("project", { id: p.id })} class="font-medium text-zinc-100 hover:text-white {focus}">{p.name}</a>{#if p.description}<p class="mt-0.5 line-clamp-1 text-xs text-zinc-500">{p.description}</p>{/if}</td>
+                            <td class="{td} py-2 text-right font-mono text-xs">{p.engine_project_files?.length ?? 0}</td>
+                            <td class="{td} py-2">
+                                {#if s}
+                                    <div class="flex items-center gap-2 text-xs">
+                                        <div class="h-2 flex-1 overflow-hidden rounded-full bg-white/5" role="img" aria-label="{s.proved} of {s.theorems} theorems proved">
+                                            <div class="flex h-full"><div class="bg-emerald-400/80" style="width:{percent(s.proved, s.theorems)}%"></div><div class="bg-amber-300/80" style="width:{percent(s.sorries, s.theorems)}%"></div><div class="bg-rose-400/80" style="width:{percent(s.errors, s.theorems)}%"></div></div>
+                                        </div>
+                                        <span class="font-mono text-zinc-400">{s.proved}/{s.theorems}</span>
+                                    </div>
+                                {:else if busy}
+                                    <span class="text-xs text-sky-300">{analyzing.progress.step}{analyzing.progress.total ? ` · ${analyzing.progress.index + 1}/${analyzing.progress.total} ${analyzing.progress.file}` : ""}</span>
+                                {:else}<span class="text-xs text-zinc-500">not analysed</span>{/if}
+                            </td>
+                            <td class="{td} py-2 text-xs text-zinc-400" title={s?.taken_at ? when(s.taken_at) : ""}>{s?.taken_at ? ago(s.taken_at) : "—"}</td>
+                            <td class="{td} py-2">{#if !owned}<span class={badge(myRole === "editor" ? "sky" : "zinc")}>{myRole}</span>{:else if p.is_public}<a href={href("project_public", { id: p.id })} class={badge("sky")}>public</a>{:else}<span class={badge("zinc")}>private</span>{/if}</td>
+                            <td class="{td} py-2 text-right whitespace-nowrap">
+                                {#if myRole === "owner" || myRole === "editor"}<button type="button" onclick={() => analyze(p)} disabled={!!analyzing} class={small}>{busy ? "Analysing…" : "Analyze now"}</button>{/if}
+                                {#if owned}<button type="button" onclick={() => openEditor(p)} class={small} title="Add files to the project">+ file</button>
+                                <button type="button" onclick={() => openEditor(p)} class={small}>Edit</button>
+                                <button type="button" onclick={() => remove(p)} class="{small} hover:text-rose-300">Delete</button>{/if}
+                            </td>
+                        </tr>
+                    {/each}
+                </tbody>
+            </table>
+        </div>
+        {/snippet}
+        <h2 class="mt-5 text-sm font-semibold text-white">Your projects <span class="text-xs font-normal text-zinc-500">{mine.length}</span></h2>
+        {#if mine.length}{@render table(mine, true)}{:else}<p class="mt-2 text-sm text-zinc-500">You own no projects yet.</p>{/if}
+        {#if shared.length}
+            <h2 class="mt-8 text-sm font-semibold text-white">Shared with you <span class="text-xs font-normal text-zinc-500">{shared.length}</span></h2>
+            {@render table(shared, false)}
+        {/if}
+    {/if}
+</div>
+
+{#if editing}
+    <Modal title={editing.id ? "Edit project" : "New project"} onclose={() => (editing = null)}>
+        <form onsubmit={submit} class="space-y-4">
+            <div><label for="p-name" class="block text-sm text-zinc-300">Name</label><input id="p-name" type="text" bind:value={editing.name} class="mt-1 {inputClass}" maxlength="200" required /></div>
+            <div><label for="p-desc" class="block text-sm text-zinc-300">Description <span class="text-zinc-500">(optional)</span></label><textarea id="p-desc" bind:value={editing.description} rows="2" class="mt-1 {textareaClass} font-sans"></textarea></div>
+            <div><label for="p-env" class="block text-sm text-zinc-300">Environment for analysis</label><select id="p-env" bind:value={editing.environment} class="mt-1 {selectClass} font-mono text-xs">{#each catalog.environments ?? [] as e}<option value={e.name}>{e.name}</option>{/each}</select></div>
+            <fieldset>
+                <legend class="text-sm text-zinc-300">Files <span class="text-zinc-500">({plural(editing.fileIds.length, "chosen file")}, in order)</span></legend>
+                {#if !allFiles.length}
+                    <p class="mt-1 text-xs text-zinc-500">No saved files yet. Save some from the workbench first.</p>
+                {:else}
+                    <ul class="mt-1 max-h-48 divide-y divide-white/5 overflow-auto rounded-md border border-white/10">
+                        {#each [...editing.fileIds.map((id) => allFiles.find((f) => f.id === id)).filter(Boolean), ...allFiles.filter((f) => !editing.fileIds.includes(f.id))] as f (f.id)}
+                            {@const i = editing.fileIds.indexOf(f.id)}
+                            <li class="flex items-center gap-2 px-2 py-1 text-sm">
+                                <input type="checkbox" class={checkbox} checked={i >= 0} onchange={() => (editing.fileIds = i >= 0 ? editing.fileIds.filter((x) => x !== f.id) : [...editing.fileIds, f.id])} aria-label="Include {f.name}" />
+                                <span class="min-w-0 flex-1 truncate font-mono text-xs text-zinc-200">{f.name}</span>
+                                {#if i >= 0}<button type="button" onclick={() => moveFile(i, -1)} class={small} aria-label="Move up">↑</button><button type="button" onclick={() => moveFile(i, 1)} class={small} aria-label="Move down">↓</button>{/if}
+                            </li>
+                        {/each}
+                    </ul>
+                {/if}
+            </fieldset>
+            <div class="flex justify-end gap-2"><button type="button" onclick={() => (editing = null)} class={btn}>Cancel</button><button type="submit" class={primary} disabled={!editing.name.trim()}>{editing.id ? "Save" : "Create"}</button></div>
+        </form>
+    </Modal>
+{/if}

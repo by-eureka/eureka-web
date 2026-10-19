@@ -1,0 +1,8 @@
+node_modules/
+site/dist/
+.secrets/
+runs/
+logs/
+__pycache__/
+*.log
+vista.env

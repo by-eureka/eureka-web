@@ -1,0 +1,17 @@
+# Serves site/dist over HTTPS with an automatic Let's Encrypt certificate.
+# by-eureka.org must have an A record for this machine (129.114.35.57), and
+# ports 80 and 443 must be reachable from the internet, for Let's Encrypt.
+# Runs in Docker so it can bind 80/443 without root (from this directory):
+#   docker run -d --name eureka-web --restart unless-stopped -p 80:80 -p 443:443 \
+#     -v $PWD/Caddyfile:/etc/caddy/Caddyfile:ro -v $PWD/site/dist:/srv/site/dist:ro \
+#     -v eureka-caddy-data:/data caddy:2.11
+by-eureka.org {
+    root * site/dist
+    file_server
+    encode gzip
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+    }
+}

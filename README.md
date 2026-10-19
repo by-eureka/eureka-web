@@ -1,0 +1,112 @@
+# eureka-web
+
+The website for Eureka at https://by-eureka.org: a landing page, a page where
+signed-in users submit Lean theorems, and a worker that runs those jobs with
+the Eureka harness. This is kept separate from the harness repository
+(`~/eureka`), which it only calls; it never writes there.
+
+```
+browser ── HTTPS ── Cloudflare ── tunnel ──> Caddy (127.0.0.1:8080) ──> site/dist
+   │  supabase-js: email sign-in, insert/read own jobs (row-level security)        └─ /api/*, /v1/* ──> Eureka Engine gateway (127.0.0.1:8420)
+   ▼
+Supabase `jobs` table  <── service key ── worker.py ──> ~/eureka/scripts/new-problem.sh
+                                                        ~/eureka/scripts/run-tapis.sh
+```
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `site/` | Svelte 5 + Vite + Tailwind v4. Pages: `index.html` (landing), `app/index.html` (submit and view jobs), `404.html`. Build output in `site/dist/`. |
+| `site/src/lib/supabase.js` | Supabase project URL and publishable key (public by design). |
+| `site/src/lib/lean.js` | Client-side checks that mirror the worker's rules. |
+| `site/src/app/`, `site/src/lib/engine.js` | The portal at `/app/` (workbench, prover, history, projects, docs) and its client for the engine API (below). |
+| `worker.py` | Claims queued jobs and runs the harness. Standard library only. |
+| `schema-workbench.sql` | The `engine_runs`, `engine_files` and `engine_file_versions` tables behind the workbench (run history written by the gateway; saved files and versions). Applied. |
+| `schema-projects.sql` | Projects: named sets of files analyzed into shareable snapshots (`engine_projects`, `engine_project_files`, `engine_project_snapshots`). Applied. |
+| `schema.sql` | The `jobs` and `allowed` tables and their row-level security. |
+| `schema-engine.sql` | The `engine_api_keys` table for the Lean tools API keys. |
+| `Caddyfile.local` | Serves `site/dist` on localhost for the tunnel and proxies the engine API. |
+| `cloudflared.yml` | The `eureka-web` tunnel: `by-eureka.org` → `127.0.0.1:8080`. |
+| `Caddyfile` | Alternative without Cloudflare (Caddy's own certificate; needs ports 80/443). |
+| `start.sh`, `stop.sh` | Start or stop Caddy, the tunnel and the worker. |
+| `vista.env` | Current Vista `BASE_URL` and `API_KEY_FILE` for the worker. |
+| `.secrets/` | `supabase-service.key`, `supabase-db.password`, `cloudflare-tunnel.token`. Never commit. |
+| `runs/<job id>/`, `logs/` | Job files and service logs. |
+
+## Running
+
+```bash
+./start.sh     # builds the site, then starts caddy, tunnel and worker (logs/ has logs and PIDs)
+./stop.sh
+```
+
+Tools are in `~/.local/bin`: `node`/`npm` (22 LTS), `caddy`, `cloudflared`.
+After editing the site, `./start.sh` (or `cd site && npm run build`) is enough;
+Caddy serves `site/dist` directly. For local development, `cd site && npm run dev`.
+`/app/?preview` shows the signed-in page with sample jobs and sends nothing.
+
+The worker needs the harness ready in `EUREKA_ROOT` (default `~/eureka`): built,
+with `scripts/connect-tapis.sh` run.
+
+**When Vista moves.** The Vista port changes whenever the deployment restarts, so
+nothing has a default for it. `vista.env` (not committed) sets `BASE_URL` and
+`API_KEY_FILE`; `start.sh` reads it and the worker won't start without them.
+When the endpoint changes, save the new key, edit both lines, and run
+`./stop.sh && ./start.sh` once no job is running.
+
+The worker runs up to `MAX_JOBS` jobs at once (default 16, the Tapis pool's slot
+count) with `LOGPROBS=false`, and stops a run after `JOB_TIMEOUT` (default 2 h).
+Restarting it is safe: harness runs carry on in the background, and on start-up
+the worker resumes every job still marked running. See the settings at the top
+of `worker.py`.
+
+## The portal (`/app/`)
+
+One single-page app for everything a mathematician does here: the **workbench** (CodeMirror
+editor with Lean highlighting, VS Code-style unicode abbreviations and a symbol palette,
+diagnostics and goal states in place, every Lean tool of [Eureka Engine](../eureka-engine/) a
+keystroke away), **Prove with Eureka** (`/app/prove`: submit a file with `sorry`s to the prover,
+follow the jobs live, verify and reuse the proofs), **Runs** (every API call of the account, web or
+API key), **Proofs** (verified by you, proved by Eureka), **Files** (saved with versions and public
+links), **Projects** (sets of files analyzed into shareable blueprint-like dashboards with
+dependency graphs and progress), **Environments**, **Docs**, **Status**, **API** keys, and sign-in
+(`/app/signin`: magic link or GitHub, returning to the page you came from). Routes live under
+`/app/*` (`Caddyfile.local` serves `app/index.html` for all of them; the old `/tools/*` addresses
+redirect). Same-origin API: Caddy proxies `/api/*` and `/v1/*` to the gateway on 127.0.0.1:8420
+(for development against another gateway set `localStorage.engineBase`). Anonymous visitors can
+use the editor and every tool; history, files, projects and proving need an account. The gateway
+records each signed-in or API-key request in `engine_runs` (see `~/eureka-engine/gateway/README.md`).
+`/app/prove?preview` shows sample jobs and sends nothing.
+
+## Supabase
+
+- **Schema.** `schema.sql` has been applied to project `oqbbhjzhxcjpbaajvvzn`. To
+  reapply or change it, connect through the IPv4 pooler (the direct host is
+  IPv6-only): `host=aws-0-us-east-1.pooler.supabase.com port=5432
+  user=postgres.oqbbhjzhxcjpbaajvvzn dbname=postgres sslmode=require`, with the
+  password in `.secrets/supabase-db.password`.
+- **Who can submit.** Everyone who signs up: the `allowed` table holds `*`.
+  To restrict it later, delete that row and list domains or addresses instead,
+  e.g. `insert into public.allowed values ('case.edu');`. There is no per-user
+  job limit.
+- **Auth URLs.** Site URL `https://by-eureka.org/`; Redirect URLs include
+  `https://by-eureka.org/app/`. Supabase's built-in email sender allows only a
+  few sign-in emails per hour; set up SMTP under Authentication → Emails before
+  inviting many people. GitHub sign-in is enabled (OAuth app "by eureka", callback
+  `https://oqbbhjzhxcjpbaajvvzn.supabase.co/auth/v1/callback`).
+
+## Cloudflare
+
+`by-eureka.org` uses Cloudflare nameservers. The tunnel `eureka-web` was created
+from the CLI (`cloudflared tunnel login`, `tunnel create eureka-web`,
+`tunnel route dns eureka-web by-eureka.org`); its credentials are in
+`~/.cloudflared/`. HTML pages are sent with `Cache-Control: no-cache` and hashed
+assets as immutable, so a rebuild is live immediately.
+
+## Limits
+
+- Submitted Lean is untrusted. Agents run in the harness's Docker sandboxes and
+  Comparator builds under landrun. There is no per-user quota or rate limit.
+- Files must build against the harness template's Lean and Mathlib versions.
+- No cancel button: stop a run with `~/eureka/scripts/stop.sh runs/<id>/<time>/run`.
