@@ -100,13 +100,31 @@ export async function getSnapshot(id) {
     return data;
 }
 
-// Latest snapshot summary per project (for the list page).
+// Latest snapshot summary per project (for the list page). One query for the recent
+// rows, then one per project that it missed (a project with many snapshots can crowd
+// the others out of the first page).
 export async function latestSummaries(projectIds) {
-    if (!projectIds.length) return new Map();
-    const { data, error } = await db.from("engine_project_snapshots").select("project_id, created_at, summary").in("project_id", projectIds).order("created_at", { ascending: false }).limit(projectIds.length * 3);
-    if (error) throw error;
     const map = new Map();
+    if (!projectIds.length) return map;
+    const { data, error } = await db.from("engine_project_snapshots").select("project_id, created_at, summary").in("project_id", projectIds).order("created_at", { ascending: false }).limit(500);
+    if (error) throw error;
     for (const row of data ?? []) if (!map.has(row.project_id)) map.set(row.project_id, row);
+    if ((data ?? []).length >= 500) {
+        await Promise.all(projectIds.filter((id) => !map.has(id)).map(async (id) => {
+            const { data: one } = await db.from("engine_project_snapshots").select("project_id, created_at, summary").eq("project_id", id).order("created_at", { ascending: false }).limit(1).maybeSingle();
+            if (one) map.set(id, one);
+        }));
+    }
+    return map;
+}
+
+// Files per project (ids), without relying on an embedded select under RLS.
+export async function fileCounts(projectIds) {
+    const map = new Map();
+    if (!projectIds.length) return map;
+    const { data, error } = await db.from("engine_project_files").select("project_id, file_id").in("project_id", projectIds);
+    if (error) throw error;
+    for (const row of data ?? []) map.set(row.project_id, (map.get(row.project_id) ?? 0) + 1);
     return map;
 }
 

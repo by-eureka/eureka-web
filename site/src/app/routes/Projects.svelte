@@ -4,7 +4,9 @@
     import EmptyState from "../components/EmptyState.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
-    import { listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, projectFiles, analyzeProject } from "../data/projects.js";
+    import { onMount } from "svelte";
+    import { db } from "../../lib/supabase.js";
+    import { listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
     import { listFileNames } from "../data/files.js";
     import { myMemberships } from "../data/collab.js";
     import { href, navigate } from "../lib/router.js";
@@ -14,6 +16,8 @@
     let projects = $state(null);
     let memberships = $state(new Map()); // project id -> my role, for projects shared with me
     let summaries = $state(new Map());
+    let counts = $state(new Map()); // project id -> number of files
+    let refreshedAt = $state(null);
     const mine = $derived((projects ?? []).filter((p) => p.user_id === auth.session?.user?.id));
     const shared = $derived((projects ?? []).filter((p) => p.user_id !== auth.session?.user?.id && memberships.has(p.id)));
     let error = $state("");
@@ -27,12 +31,28 @@
             const [all, roles] = await Promise.all([listProjects(), myMemberships()]);
             memberships = roles;
             // RLS also returns public projects of strangers; keep mine and the ones shared with me.
-            projects = all.filter((p) => p.user_id === auth.session?.user?.id || roles.has(p.id));
-            summaries = await latestSummaries(projects.map((p) => p.id));
+            const visible = all.filter((p) => p.user_id === auth.session?.user?.id || roles.has(p.id));
+            const ids = visible.map((p) => p.id);
+            // Files and snapshots are read in their own queries (RLS does the scoping), the
+            // same way for owned and shared projects.
+            const [s, c] = await Promise.all([latestSummaries(ids), fileCounts(ids)]);
+            summaries = s; counts = c; projects = visible;
+            refreshedAt = Date.now();
             error = "";
         } catch (e) { error = e.message || String(e); projects = projects ?? []; }
     }
     $effect(() => { if (auth.session && !started) { started = true; load(); loadCatalog(); } });
+    // Collaborators' changes (files attached, analyses, invitations) have no realtime
+    // channel for files and snapshots, so the list refreshes when the tab comes back
+    // into view, every 30 s while visible, and when my memberships change.
+    onMount(() => {
+        const onVisible = () => { if (document.visibilityState === "visible" && auth.session) load(); };
+        document.addEventListener("visibilitychange", onVisible);
+        window.addEventListener("focus", onVisible);
+        const poll = setInterval(() => { if (document.visibilityState === "visible" && auth.session && !analyzing) load(); }, 30000);
+        const channel = db.channel("my-memberships").on("postgres_changes", { event: "*", schema: "public", table: "engine_project_members" }, () => { if (auth.session) load(); }).subscribe();
+        return () => { document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("focus", onVisible); clearInterval(poll); db.removeChannel(channel); };
+    });
 
     async function openEditor(p = null) {
         try { allFiles = await listFileNames(); } catch (e) { toast(e.message, { tone: "rose" }); }
@@ -86,7 +106,7 @@
             <h1 class="text-lg font-semibold text-white">Projects</h1>
             <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">A project is a set of your saved files analysed together: every declaration with its status (proved, sorry, error), docstring, statement and dependencies, as a table, a dependency graph and a blueprint you can share read-only by link. The structure of the work, not a markdown file about it.</p>
         </div>
-        {#if auth.session}<button type="button" onclick={() => openEditor()} class={primary}>New project</button>{/if}
+        {#if auth.session}<span class="flex items-center gap-2"><button type="button" onclick={() => load()} class={btn} title="Reload the list">Refresh</button><button type="button" onclick={() => openEditor()} class={primary}>New project</button></span>{/if}
     </div>
 
     {#if auth.session === undefined}
@@ -111,7 +131,7 @@
                         {@const myRole = owned ? "owner" : memberships.get(p.id)}
                         <tr class="cursor-pointer hover:bg-white/[0.04]" onclick={(e) => { if (!e.target.closest("button, a")) navigate(href("project", { id: p.id })); }}>
                             <td class="{td} py-2"><a href={href("project", { id: p.id })} class="font-medium text-zinc-100 hover:text-white {focus}">{p.name}</a>{#if p.description}<p class="mt-0.5 line-clamp-1 text-xs text-zinc-500">{p.description}</p>{/if}</td>
-                            <td class="{td} py-2 text-right font-mono text-xs">{p.engine_project_files?.length ?? 0}</td>
+                            <td class="{td} py-2 text-right font-mono text-xs">{counts.get(p.id) ?? p.engine_project_files?.length ?? 0}</td>
                             <td class="{td} py-2">
                                 {#if s}
                                     <div class="flex items-center gap-2 text-xs">
@@ -162,8 +182,8 @@
                         {#each [...editing.fileIds.map((id) => allFiles.find((f) => f.id === id)).filter(Boolean), ...allFiles.filter((f) => !editing.fileIds.includes(f.id))] as f (f.id)}
                             {@const i = editing.fileIds.indexOf(f.id)}
                             <li class="flex items-center gap-2 px-2 py-1 text-sm">
-                                <input type="checkbox" class={checkbox} checked={i >= 0} onchange={() => (editing.fileIds = i >= 0 ? editing.fileIds.filter((x) => x !== f.id) : [...editing.fileIds, f.id])} aria-label="Include {f.name}" />
-                                <span class="min-w-0 flex-1 truncate font-mono text-xs text-zinc-200">{f.name}</span>
+                                <input type="checkbox" id="pick-{f.id}" class={checkbox} checked={i >= 0} onchange={() => (editing.fileIds = i >= 0 ? editing.fileIds.filter((x) => x !== f.id) : [...editing.fileIds, f.id])} aria-label="Include {f.name}" />
+                                <label for="pick-{f.id}" class="min-w-0 flex-1 cursor-pointer truncate font-mono text-xs text-zinc-200">{f.name}</label>
                                 {#if i >= 0}<button type="button" onclick={() => moveFile(i, -1)} class={small} aria-label="Move up">↑</button><button type="button" onclick={() => moveFile(i, 1)} class={small} aria-label="Move down">↓</button>{/if}
                             </li>
                         {/each}

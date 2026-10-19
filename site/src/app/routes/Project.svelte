@@ -75,24 +75,38 @@
     });
 
     // -- loading --------------------------------------------------------------------
+    // Everything is fetched at once and shown as each query returns (the snapshot
+    // first of all); every query goes through RLS the same way for owners and members.
     async function load(id) {
         project = undefined; snapshot = undefined; error = ""; compare = null; selected = null;
+        const settle = (promise, assign, fallback) => promise.then(assign).catch((e) => { assign(fallback); if (fallback === null) error = e.message || String(e); });
+        const projectReq = getProject(id);
+        const snapshotReq = settle(latestSnapshot(id), (v) => (snapshot = v ?? null), null);
+        const rest = Promise.all([
+            settle(projectFiles(id), (v) => (files = v), []),
+            settle(listSnapshots(id), (v) => (history = v), []),
+            settle(listMembers(id), (v) => (members = v), []),
+            settle(listNotes(id), (v) => (notes = v), []),
+            settle(listEvents(id), (v) => (events = v), []),
+        ]);
         try {
-            project = await getProject(id);
-            if (!project) return;
-            const results = await Promise.allSettled([projectFiles(id), latestSnapshot(id), listSnapshots(id), listMembers(id), listNotes(id), listEvents(id)]);
-            const value = (i, fallback) => (results[i].status === "fulfilled" ? results[i].value : fallback);
-            files = value(0, []); snapshot = value(1, null) ?? null; history = value(2, []); members = value(3, []); notes = value(4, []); events = value(5, []);
-            if (results[1].status === "rejected") error = results[1].reason?.message || String(results[1].reason);
-            unsubscribe?.();
-            unsubscribe = subscribeProject(id, async (table) => {
-                try {
-                    if (table === "engine_project_notes") notes = await listNotes(id);
-                    else if (table === "engine_project_events") events = await listEvents(id);
-                    else members = await listMembers(id);
-                } catch { /* lost access */ }
-            });
-        } catch (e) { error = e.message || String(e); project = project ?? null; snapshot = snapshot ?? null; }
+            project = await projectReq;
+            if (!project) { snapshot = null; return; }
+        } catch (e) { error = e.message || String(e); project = null; snapshot = null; return; }
+        await Promise.all([snapshotReq, rest]);
+        unsubscribe?.();
+        unsubscribe = subscribeProject(id, async (table, payload) => {
+            try {
+                if (table === "engine_project_notes") notes = await listNotes(id);
+                else if (table === "engine_project_events") {
+                    events = await listEvents(id);
+                    // Files and snapshots have no realtime channel; the events say when they changed.
+                    const type = payload?.new?.type;
+                    if (type === "analyzed") { snapshot = (await latestSnapshot(id)) ?? snapshot; history = await listSnapshots(id); }
+                    if (type === "file_added" || type === "file_removed" || type === "file_saved") files = await projectFiles(id);
+                } else members = await listMembers(id);
+            } catch { /* lost access */ }
+        });
     }
     $effect(() => {
         const id = route.params.id;
