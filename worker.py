@@ -46,6 +46,10 @@ Settings (environment):
                  pool is unreachable, and stop it again when Tapis is back; 0 to only wait
   LOCAL_WORKERS  workers in that pool, which is also how many jobs run at once on it (default 4)
   LOCAL_POOL_TOKEN_FILE  its token (default .secrets/local-pool.token, created if missing)
+  RETRIEVAL      auto (default): give the agents the Lean search tools (Loogle, LeanSearch, Lean
+                 Finder, premise selection, local search; tools/retrieval in the harness) whenever
+                 the eureka-agent:local image exists and the retrieval service is healthy; 1 to
+                 require them; 0 to never use them
 """
 
 import glob
@@ -92,6 +96,8 @@ LOCAL_POOL_TOKEN_FILE = Path(os.environ.get("LOCAL_POOL_TOKEN_FILE", HERE / ".se
 LOCAL_COMPOSE = ["docker", "compose", "-f", str(EUREKA / "lean-beam/deploy/beam-pool/compose.yaml"),
                  "-f", str(EUREKA / "harness/deploy/pool-override.yaml")]
 TAPIS_ENDPOINT, LOCAL_ENDPOINT = "tapis-gateway:9000", "gateway:9000"
+RETRIEVAL = os.environ.get("RETRIEVAL", "auto")
+RETRIEVAL_IMAGE = "eureka-agent:local"
 # Theorem names go to the harness config; keep them to plain Lean identifiers.
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.!?]*$")
 
@@ -142,6 +148,7 @@ pool = {"active": None, "tapis": None, "tapis_detail": "not checked yet", "local
         "checked": 0.0, "probing": False, "local_started": 0.0, "tapis_ok_since": 0.0}
 LOCAL_HOLD = 600  # seconds Tapis must stay reachable before the local pool is stopped
 local_jobs: set[str] = set()  # jobs running on the local pool (its workers are its slots)
+retrieval = {"on": False, "detail": "not checked yet", "checked": 0.0}
 
 
 def probe_vista() -> tuple[bool, str]:
@@ -259,6 +266,22 @@ def pool_probe_thread() -> None:
         publish_status()
 
 
+def probe_retrieval() -> tuple[bool, str]:
+    """Are the search tools usable: the agent image present and the retrieval service healthy?"""
+    if RETRIEVAL == "0":
+        return False, "disabled"
+    try:
+        if subprocess.run(["docker", "image", "inspect", RETRIEVAL_IMAGE], capture_output=True, timeout=30).returncode:
+            return False, f"{RETRIEVAL_IMAGE} not built (scripts/setup-retrieval.sh)"
+        ps = subprocess.run(["docker", "ps", "--filter", "name=eureka-retrieval", "--filter", "health=healthy", "-q"],
+                            capture_output=True, text=True, timeout=30)
+        if not ps.stdout.strip():
+            return False, "retrieval service not running or not healthy"
+        return True, "Loogle, LeanSearch, Lean Finder, premise selection, local search"
+    except Exception as error:
+        return False, f"{type(error).__name__}: {str(error)[:120]}"
+
+
 def refresh_status() -> None:
     """Probe VISTA (inline, a few seconds at most) and the pool (in a thread) every
     STATUS_EVERY seconds; publish prover_status on change and at least once a minute."""
@@ -273,6 +296,13 @@ def refresh_status() -> None:
     if not pool["probing"] and time.time() - pool["checked"] >= STATUS_EVERY:
         pool["probing"] = True
         threading.Thread(target=pool_probe_thread, daemon=True).start()
+    if time.time() - retrieval["checked"] >= STATUS_EVERY:
+        on, detail = probe_retrieval()
+        if on != retrieval["on"] or retrieval["checked"] == 0:
+            print("search tools:", "on" if on else f"off ({detail})", flush=True)
+            retrieval.update(on=on, detail=detail, checked=time.time())
+            publish_status()
+        retrieval.update(checked=time.time())
 
 
 def vista_online() -> bool:
@@ -302,6 +332,7 @@ def publish_status() -> None:
         rest("prover_status", "POST", "", {
             "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
             "pool_online": pool["active"] is not None, "pool": pool["active"] or "", "pool_detail": pool_detail(),
+            "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"],
             "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", BASE_URL or ""), "model": VISTA_MODEL,
             "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
         }, prefer="resolution=merge-duplicates,return=minimal")
@@ -672,6 +703,11 @@ def run(job: dict) -> None:
         return finish(job, "failed", setup.stdout + setup.stderr)
     env = {**os.environ, "LOGPROBS": "false", "MAX_TURNS": MAX_TURNS,
            "BASE_URL": BASE_URL, "API_KEY_FILE": API_KEY_FILE, "MODEL": VISTA_MODEL}
+    if RETRIEVAL == "1" or (RETRIEVAL == "auto" and retrieval["on"]):
+        env["RETRIEVAL"] = "1"   # run.sh: --image eureka-agent:local --mcp tools/retrieval/mcp.json
+    else:
+        env.pop("RETRIEVAL", None)
+    job["retrieval"] = env.get("RETRIEVAL") == "1"
     key_file = None
     if provider == DEEPSEEK["provider"]:
         # The user's key goes to the harness through a file only it can read, removed as
@@ -683,7 +719,8 @@ def run(job: dict) -> None:
         env.update(BASE_URL=DEEPSEEK["base_url"], API_KEY_FILE=str(key_file), MODEL=model)
     else:
         model = VISTA_MODEL
-    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool")})
+    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"),
+                                        "retrieval": job.get("retrieval", False)})
     if job.get("pool") == "local":
         # scripts/run.sh against the local pool, with the Tapis image and packages (identical).
         script = EUREKA / "scripts/run.sh"

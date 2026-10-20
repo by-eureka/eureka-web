@@ -5,7 +5,7 @@ import { db } from "../../lib/supabase.js";
 export async function listJobs(limit = 100) {
     const { data, error } = await db
         .from("jobs")
-        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress")
+        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval")
         .order("created_at", { ascending: false })
         .limit(limit);
     if (error) throw error;
@@ -19,7 +19,7 @@ export function jobElapsed(job) {
     return end - start;
 }
 
-const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress";
+const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval";
 
 export async function getJob(id) {
     const { data, error } = await db.from("jobs").select(JOB_COLUMNS).eq("id", id).maybeSingle();

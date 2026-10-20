@@ -37,6 +37,12 @@
         <span class="size-2 rounded-full {TONE[state.kind]}" aria-hidden="true"></span>{state.label}
         {#if status?.checked_at}<span class="font-normal text-zinc-500" title={state.detail}>checked {ago(status.checked_at, now)}</span>{/if}
     </span>
+    {#if state.search}
+        <span class="text-zinc-700" aria-hidden="true">·</span>
+        <span class="inline-flex items-center gap-1.5 {state.search.on ? 'text-zinc-400' : 'text-amber-300'}" title={state.search.detail || ""}>
+            <span class="size-2 rounded-full {state.search.on ? 'bg-emerald-400' : 'bg-amber-400'}" aria-hidden="true"></span>search tools {state.search.on ? "on" : "off"}
+        </span>
+    {/if}
     {#if state.sandboxes}
         <span class="text-zinc-700" aria-hidden="true">·</span>
         <span class="inline-flex items-center gap-1.5 {state.sandboxes === 'local failsafe pool' ? 'text-amber-300' : 'text-zinc-400'}" title={state.sandboxDetail || ""}>

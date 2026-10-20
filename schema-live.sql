@@ -29,3 +29,8 @@ create policy "submit own jobs" on public.jobs
         and provider is null and model is null and usage is null and cost_usd is null and pool is null
         and progress is null
     );
+
+-- Search tools (tools/retrieval in the harness): whether the prover offers them, and per job
+-- whether the run had them.
+alter table public.prover_status add column retrieval boolean not null default false, add column retrieval_detail text not null default '';
+alter table public.jobs add column retrieval boolean;

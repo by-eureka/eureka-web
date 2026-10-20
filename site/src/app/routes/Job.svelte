@@ -71,7 +71,9 @@
             return `${ok}/${r.length} succeeded${errors ? `, ${errors} error${errors === 1 ? "" : "s"}` : ""}`;
         } catch { return null; }
     }
-    const TOOL_TONE = { lean_check: "sky", write_file: "amber", read_file: "zinc", shell: "zinc", submit: "emerald" };
+    const TOOL_TONE = { lean_check: "sky", lean_sync: "sky", write_file: "amber", read_file: "zinc", shell: "zinc", submit: "emerald", spawn_subagents: "violet",
+        mcp_retrieval_lean_loogle: "emerald", mcp_retrieval_lean_leansearch: "emerald", mcp_retrieval_lean_leanfinder: "emerald", mcp_retrieval_lean_hammer_premise: "emerald", mcp_retrieval_lean_local_search: "emerald" };
+    const isSearch = (name) => String(name ?? "").startsWith("mcp_retrieval_");
     function toggleOutput(seq) { const s = new Set(openOutputs); s.has(seq) ? s.delete(seq) : s.add(seq); openOutputs = s; }
     function openInWorkbench(text) { handoff.request = { tool: "check", body: { content: text, environment: prefs.environment } }; navigate(href("workbench")); }
     async function copy(text) { toast((await copyText(text)) ? "Copied" : "Could not copy", { timeout: 1500 }); }
@@ -167,9 +169,16 @@
             case "lean_check": return s?.total > 1 ? `tried ${s.total} Lean commands` : s?.total === 1 ? "tried a Lean snippet" : "Lean check";
             case "shell": return "shell";
             case "spawn_subagents": return `spawned ${(a.tasks ?? []).length} subagent${(a.tasks ?? []).length === 1 ? "" : "s"}: ${(a.tasks ?? []).map((x) => x.label).join(", ")}`;
-            case "lean_todo": return "noted a to-do";
+            case "lean_todo": return "listed the remaining sorries";
+            case "lean_goals": return "read the goals";
+            case "lean_workspace_symbols": return `looked up symbols${a.query ? ` for ${a.query}` : ""}`;
             case "submit": return "submitted the candidate";
-            default: return c.name ?? "tool";
+            case "mcp_retrieval_lean_loogle": return `searched Loogle for ${a.query ?? ""}`;
+            case "mcp_retrieval_lean_leansearch": return `searched LeanSearch for ${a.query ?? ""}`;
+            case "mcp_retrieval_lean_leanfinder": return `searched Lean Finder for ${a.query ?? ""}`;
+            case "mcp_retrieval_lean_hammer_premise": return "asked premise selection for lemmas for a goal";
+            case "mcp_retrieval_lean_local_search": return `searched the sources for ${a.query ?? ""}`;
+            default: return (c.name ?? "tool").replace(/^mcp_retrieval_/, "search: ");
         }
     }
     function callVerdict(c) {
@@ -200,7 +209,7 @@
                 <p class="text-xs text-zinc-500"><a href={href("prove")} class={link}>Your theorems</a> / job</p>
                 <h1 class="mt-0.5 truncate font-mono text-lg font-semibold text-white" title={theoremsText}>{theoremsText}</h1>
                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
-                    Submitted {ago(job.created_at, now)}{#if running} · running for {elapsed}{/if}{#if job.finished_at} · took {elapsed}{/if}{#if job.provider} · {providerLabel(job)}{#if job.model} (<span class="font-mono">{job.model}</span>){/if}{/if}{#if job.pool === "local"} · local sandboxes{/if}
+                    Submitted {ago(job.created_at, now)}{#if running} · running for {elapsed}{/if}{#if job.finished_at} · took {elapsed}{/if}{#if job.provider} · {providerLabel(job)}{#if job.model} (<span class="font-mono">{job.model}</span>){/if}{/if}{#if job.pool === "local"} · local sandboxes{/if}{#if job.retrieval === true} · <span class="text-emerald-300" title="Loogle, LeanSearch, Lean Finder, premise selection and local search were available to the agent">search tools on</span>{:else if job.retrieval === false} · <span class="text-zinc-500" title="The run had only lean_check and grep to find lemmas">no search tools</span>{/if}
                 </p>
             </div>
             <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
@@ -346,12 +355,12 @@
                                             {@const a = callArgs(c)}
                                             <li class="rounded px-2 py-1 text-xs {c.end ? '' : 'bg-sky-400/[0.05]'}">
                                                 <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                                                    <span class={badge(d.error ? "rose" : TOOL_TONE[c.name] ?? "zinc")}>{c.name}</span>
+                                                    <span class={badge(d.error ? "rose" : TOOL_TONE[c.name] ?? "zinc")}>{isSearch(c.name) ? "search" : c.name}</span>
                                                     <span class="min-w-0 truncate text-zinc-300">{callLabel(c)}</span>
                                                     {#if !c.end}<span class="inline-flex items-center gap-1.5 text-sky-200"><span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>running</span>{/if}
                                                     {#if v}<span class={VERDICT[v.tone]}>{v.text}</span>{/if}
                                                     {#if c.end?.data?.ms >= 1000}<span class="text-zinc-600">{ms(c.end.data.ms)}</span>{/if}
-                                                    {#if (c.name === "shell" || c.name === "write_file" || c.name === "read_file" || c.name === "spawn_subagents" || c.name === "lean_todo") && (d.output || d.content || a.command || a.tasks)}<button type="button" onclick={() => toggleCall(k)} class="rounded px-1 text-[11px] text-zinc-500 hover:bg-white/5 hover:text-white {focus}" aria-expanded={openCall.has(k)}>{openCall.has(k) ? "hide" : c.name === "write_file" ? "file" : c.name === "spawn_subagents" ? "tasks" : "output"}</button>{/if}
+                                                    {#if (c.name === "shell" || c.name === "write_file" || c.name === "read_file" || c.name === "spawn_subagents" || c.name === "lean_todo" || isSearch(c.name)) && (d.output || d.content || a.command || a.tasks)}<button type="button" onclick={() => toggleCall(k)} class="rounded px-1 text-[11px] text-zinc-500 hover:bg-white/5 hover:text-white {focus}" aria-expanded={openCall.has(k)}>{openCall.has(k) ? "hide" : c.name === "write_file" ? "file" : c.name === "spawn_subagents" ? "tasks" : isSearch(c.name) ? "results" : "output"}</button>{/if}
                                                 </div>
                                                 {#if c.name === "shell"}<p class="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={a.command}>$ {a.command}</p>{/if}
                                                 {#if c.name === "lean_check" && d.summary?.commands?.length}
