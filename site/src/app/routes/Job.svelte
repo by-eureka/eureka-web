@@ -6,7 +6,7 @@
     import LeanEditor from "../editor/LeanEditor.svelte";
     import SignInPanel from "../components/SignInPanel.svelte";
     import { auth, handoff, prefs, toast } from "../lib/stores.svelte.js";
-    import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel, cancelJob, JOB_STATUS, stoppable } from "../data/jobs.js";
+    import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel, cancelJob, JOB_STATUS, stoppable, jobStatus, startError } from "../data/jobs.js";
     import { usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import { ms, ago, when, timeOnly, bytes, copyText } from "../lib/format.js";
     import { href, navigate } from "../lib/router.js";
@@ -22,7 +22,6 @@
     let showAll = $state(false);
     let unwatch = null;
 
-    const STATUS = Object.fromEntries(Object.entries(JOB_STATUS).map(([k, v]) => [k, [v.label, v.tone]]));
     async function stop() {
         if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
         try { await cancelJob(job.id); job = { ...job, cancel_requested_at: new Date().toISOString() }; toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); }
@@ -208,7 +207,8 @@
     {:else if !job}
         <div class="mt-6 space-y-3"><div class="wb-skeleton h-16"></div><div class="wb-skeleton h-64"></div></div>
     {:else}
-        {@const [label, tone] = STATUS[job.status] ?? STATUS.queued}
+        {@const { label, tone } = jobStatus(job)}
+        {@const notStarted = startError(job)}
         <div class="flex flex-wrap items-start justify-between gap-3">
             <div class="min-w-0">
                 <p class="text-xs text-zinc-500"><a href={href("prove")} class={link}>Your theorems</a> / job</p>
@@ -223,6 +223,13 @@
             </span>
         </div>
 
+        {#if notStarted}
+            <div class="mt-4 rounded-lg border border-amber-400/25 bg-amber-400/[0.06] p-4" role="alert">
+                <h2 class="text-sm font-semibold text-amber-100">The prover could not start this job</h2>
+                <p class="mt-1 font-mono text-xs leading-5 whitespace-pre-wrap text-amber-100/90">{notStarted}</p>
+                <p class="mt-2 text-xs text-zinc-400">Nothing was run and nothing was charged. Fix the file or the theorem list and submit again.</p>
+            </div>
+        {/if}
         <!-- Now -->
         <section class="{card} mt-4 p-4" aria-label="Current state">
             <div class="flex flex-wrap items-baseline justify-between gap-2">

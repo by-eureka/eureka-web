@@ -12,7 +12,7 @@
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
     import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
-    import { listJobs, jobElapsed, progressLine, cancelJob, JOB_STATUS, stoppable } from "../data/jobs.js";
+    import { listJobs, jobElapsed, progressLine, cancelJob, JOB_STATUS, stoppable, jobStatus, startError } from "../data/jobs.js";
     import { getProverStatus, watchProverStatus, getModelKey, usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import ProverStatus from "../components/ProverStatus.svelte";
     import ModelKey from "../components/ModelKey.svelte";
@@ -263,7 +263,8 @@
                 {:else}
                     <ul class="mt-3 space-y-2">
                         {#each jobs as job (job.id)}
-                            {@const status = STATUS[job.status] ?? STATUS.queued}
+                            {@const status = jobStatus(job)}
+                            {@const notStarted = startError(job)}
                             {@const expanded = open.has(job.id)}
                             <li class="{card} p-3">
                                 <div class="flex items-start justify-between gap-3">
@@ -273,6 +274,9 @@
                                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
                                     Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at && job.started_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}{#if job.pool === "local"} · <span class="text-amber-300" title="The Tapis sandbox pool was unreachable; the sandboxes ran on the server's failsafe pool">local sandboxes</span>{/if}
                                 </p>
+                                {#if notStarted}
+                                    <p class="mt-1 rounded border border-amber-400/25 bg-amber-400/[0.06] px-2 py-1 text-xs text-amber-100" role="alert">{notStarted}</p>
+                                {/if}
                                 {#if job.status === "running" && job.progress}
                                     <p class="mt-0.5 text-xs text-sky-200/90" title="What the agent is doing">{progressLine(job.progress, now) || "starting"}</p>
                                 {/if}

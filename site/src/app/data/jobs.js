@@ -91,3 +91,21 @@ export const JOB_STATUS = {
     cancelled: { label: "Stopped", tone: "zinc" },
 };
 export const stoppable = (job) => job && (job.status === "queued" || job.status === "running");
+
+// A failed job that never ran an agent (the harness refused to start: a theorem name not found
+// in the file, a toolchain problem) is "could not start", with the harness's error, not "no
+// proof found".
+export function startError(job) {
+    if (!job || job.status !== "failed") return null;
+    const usage = job.usage;
+    if (usage && (usage.turns > 0 || (usage.attempts ?? []).length)) return null;
+    const m = /^(?:Error|error): ?(.+)$/m.exec(job.log ?? "");
+    if (m) return m[1].trim();
+    if (job.log && !/pool:/.test(job.log)) return job.log.trim().split("\n")[0].slice(0, 400);
+    return null;
+}
+
+export function jobStatus(job) {
+    if (startError(job)) return { label: "Could not start", tone: "amber" };
+    return JOB_STATUS[job?.status] ?? JOB_STATUS.queued;
+}
