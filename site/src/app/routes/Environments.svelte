@@ -7,7 +7,7 @@
     import { href, navigate } from "../lib/router.js";
     import { copyText } from "../lib/format.js";
     import { btn, primary, small, badge, card, focus } from "../lib/styles.js";
-    import { describeEnvironment, mathlibLabel, mathlibUrl, libraryName, libraryUrl, leanLabel, recorded, packages } from "../lib/environment.js";
+    import { describeEnvironment, mathlibLabel, mathlibUrl, libraryName, libraryUrl, leanLabel, recorded, packages, excludedModules, excludedCount } from "../lib/environment.js";
 
     let status = $state(null);
     let full = $state(null); // /v1/catalog: every environment, with `available` and `validated`
@@ -85,6 +85,17 @@
                                     <dd class="min-w-0 truncate font-mono text-zinc-200"><a href={libraryUrl(e)} target="_blank" rel="noreferrer" class="hover:text-sky-300 hover:underline" title={e.revision}>@ {(e.revision ?? "").slice(0, 7) || "HEAD"}</a>{#if e.subdir} <span class="text-zinc-500">/{e.subdir}</span>{/if}</dd>
                                 {/if}
                             </dl>
+                            {#if excludedModules(e).length}
+                                <details class="mt-2 text-xs">
+                                    <summary class="cursor-pointer text-amber-300/90 hover:text-amber-200 {focus}">{excludedCount(e)} of the library's modules are not in the default header</summary>
+                                    <p class="mt-1 text-zinc-400">Each defines a name that Mathlib also defines, so it cannot be imported together with <span class="font-mono">import Mathlib</span>. Modules importing them are left out too.</p>
+                                    <ul class="mt-1 space-y-1 font-mono text-[11px]">
+                                        {#each excludedModules(e) as x (x.module)}
+                                            <li><span class="text-zinc-200">{x.module}</span> <span class="text-zinc-500">· {x.declaration} is in {x.conflicts_with}</span>{#if x.dependents?.length}<span class="text-zinc-500"> · with {x.dependents.length} dependent{x.dependents.length === 1 ? "" : "s"}: {x.dependents.join(", ")}</span>{/if}</li>
+                                        {/each}
+                                    </ul>
+                                </details>
+                            {/if}
                             {#if packages(e).length}
                                 <button type="button" onclick={() => togglePackages(e.name)} aria-expanded={open.has(e.name)} class="mt-2 text-xs text-zinc-400 hover:text-white {focus}">{open.has(e.name) ? "▾" : "▸"} All packages ({packages(e).length})</button>
                                 {#if open.has(e.name)}

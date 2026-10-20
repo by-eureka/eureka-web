@@ -76,6 +76,17 @@ export function optionLabel(env) {
     return suffix ? `${env.name} — ${suffix}` : env.name;
 }
 
+// Umbrella libraries (TauCeti): modules left out of the default header because a name they
+// define already exists in Mathlib; each entry has module, declaration, conflicts_with and the
+// library modules importing it (dependents), which are left out as well.
+export function excludedModules(env) {
+    return Array.isArray(env?.excluded_modules) ? env.excluded_modules : [];
+}
+
+export function excludedCount(env) {
+    return excludedModules(env).reduce((n, x) => n + 1 + (x.dependents?.length ?? 0), 0);
+}
+
 // Packages in the image, Mathlib first, each with a short rev and its input (tag or branch).
 export function packages(env) {
     const deps = Array.isArray(env?.dependencies) ? env.dependencies : [];
