@@ -13,8 +13,8 @@ let authStarted = false;
 export function startAuth() {
     if (authStarted) return;
     authStarted = true;
-    db.auth.getSession().then(({ data }) => (auth.session = data.session));
-    db.auth.onAuthStateChange((_event, s) => (auth.session = s));
+    db.auth.getSession().then(({ data }) => { auth.session = data.session; });
+    db.auth.onAuthStateChange((_event, s) => { auth.session = s; });
 }
 
 export async function signOut() {
@@ -59,8 +59,16 @@ export function savePrefs() {
 // tools: {name: spec} from /v1/tools; environments: [] from /v1/environments.
 export const catalog = $state({ tools: null, environments: null, error: "", loading: false });
 
-export async function loadCatalog(force = false) {
-    if (catalog.loading || (catalog.tools && catalog.environments && !force)) return catalog;
+// One request at a time: callers that arrive while it is in flight wait for the
+// same promise (the shell and the workbench both ask at start-up).
+let inflight = null;
+export function loadCatalog(force = false) {
+    if (inflight) return inflight;
+    if (catalog.tools && catalog.environments && !force) return Promise.resolve(catalog);
+    inflight = fetchCatalog().finally(() => (inflight = null));
+    return inflight;
+}
+async function fetchCatalog() {
     catalog.loading = true;
     catalog.error = "";
     try {

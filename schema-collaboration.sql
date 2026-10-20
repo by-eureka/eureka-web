@@ -80,10 +80,13 @@ create policy "create snapshots as owner or editor" on public.engine_project_sna
 create policy "read files of shared projects" on public.engine_files for select using (
     exists (select 1 from public.engine_project_files pf where pf.file_id = engine_files.id
             and public.engine_project_role(pf.project_id) is not null));
+-- The owner of a file, for policies on engine_files itself (a policy that queries its own table recurses).
+create or replace function public.engine_file_owner(fid uuid) returns uuid
+language sql stable security definer set search_path = public as $$ select user_id from engine_files where id = fid $$;
 create policy "edit files of projects I edit" on public.engine_files for update using (
     exists (select 1 from public.engine_project_files pf where pf.file_id = engine_files.id
             and public.engine_project_role(pf.project_id) in ('owner', 'editor')))
-    with check (user_id = (select f.user_id from public.engine_files f where f.id = engine_files.id));
+    with check (user_id = public.engine_file_owner(id));
 create policy "read versions of files I can read" on public.engine_file_versions for select using (
     exists (select 1 from public.engine_files f where f.id = file_id));
 
