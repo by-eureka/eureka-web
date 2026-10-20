@@ -6,6 +6,7 @@
     import Results from "../components/Results.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
     import EmptyState from "../components/EmptyState.svelte";
+    import EnvName from "../components/EnvName.svelte";
     import { auth, handoff, toast } from "../lib/stores.svelte.js";
     import { getRun, deleteRuns } from "../data/runs.js";
     import { db } from "../../lib/supabase.js";
@@ -59,7 +60,7 @@
         <div class="mt-2 flex flex-wrap items-center gap-3">
             <h1 class="font-mono text-lg font-semibold text-white">{run.tool}</h1>
             <span class={badge(o.tone)}><span aria-hidden="true">{o.glyph}</span> {o.label}</span>
-            <span class="font-mono text-xs text-zinc-400">{run.environment}</span>
+            <span class="text-xs text-zinc-400"><EnvName name={run.environment} /></span>
             <span class="text-xs text-zinc-500">{when(run.created_at)}</span>
             <span class={badge(run.source === "web" ? "zinc" : "sky")}>{run.source === "web" ? "web" : key ? (key.label || `${key.key_prefix}…`) : run.source}</span>
             <div class="ml-auto flex items-center gap-2">

@@ -4,6 +4,7 @@
     // bulk actions. Row click opens /app/runs/<id>.
     import { onMount } from "svelte";
     import EmptyState from "../components/EmptyState.svelte";
+    import EnvName from "../components/EnvName.svelte";
     import { auth } from "../lib/stores.svelte.js";
     import { toast } from "../lib/stores.svelte.js";
     import { listRuns, allRuns, deleteRuns, clearRuns, runFacets, subscribeRuns, PAGE } from "../data/runs.js";
@@ -159,7 +160,7 @@
                                 <td class="px-3 py-1.5"><input type="checkbox" class={checkbox} checked={selected.has(row.id)} onchange={() => toggle(row.id)} aria-label="Select run" /></td>
                                 <td class="{td} py-1.5 whitespace-nowrap text-zinc-400" title={when(row.created_at)}>{ago(row.created_at)}</td>
                                 <td class="{td} py-1.5 font-mono text-zinc-100">{row.tool}</td>
-                                <td class="{td} py-1.5 font-mono text-xs text-zinc-400">{row.environment ?? ""}</td>
+                                <td class="{td} py-1.5 text-xs text-zinc-400"><EnvName name={row.environment} /></td>
                                 <td class="{td} py-1.5"><span class={badge(o.tone)}><span aria-hidden="true">{o.glyph}</span> {o.label}</span>{#if row.truncated}<span class="ml-1 text-[10px] text-zinc-500" title="Request or response was cut down for storage">trunc.</span>{/if}</td>
                                 <td class="{td} py-1.5 text-right font-mono text-xs whitespace-nowrap">{ms(row.duration_ms)}{#if row.queue_ms > 500}<span class="text-zinc-600"> +{ms(row.queue_ms)} q</span>{/if}</td>
                                 <td class="{td} py-1.5 text-xs"><span class={badge(row.source === "web" ? "zinc" : "sky")}>{sourceLabel(row)}</span></td>

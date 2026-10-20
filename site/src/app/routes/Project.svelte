@@ -10,6 +10,7 @@
     import Markdown from "../components/Markdown.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
     import EmptyState from "../components/EmptyState.svelte";
+    import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog, handoff } from "../lib/stores.svelte.js";
     import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addProjectFiles, removeProjectFile } from "../data/projects.js";
@@ -284,7 +285,7 @@
                     {#if project.is_public}<span class={badge("sky")}>public</span>{:else}<span class={badge("zinc")}>private</span>{/if}
                     {#if role}<span class={badge(role === "owner" ? "fuchsia" : "zinc")}>{role === "owner" ? "you own this" : `you are ${role === "editor" ? "an editor" : "a viewer"}`}</span>{/if}
                     <span>{plural(files.length, "file")} · {plural(members.length + 1, "person", "people")}</span>
-                    {#if summary}<span>· analysed {ago(summary.taken_at)} on <span class="font-mono">{summary.environment}</span></span>{/if}
+                    {#if summary}<span>· analysed {ago(summary.taken_at)} on <EnvName name={summary.environment} /></span>{/if}
                     {#if publicView}<span>· read-only view</span>{/if}
                 </p>
             </div>

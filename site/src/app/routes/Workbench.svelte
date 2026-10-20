@@ -26,6 +26,7 @@
     import { getFile, createFile, saveFile, deleteFile, listFileNames, listVersions, forkFile, loadDraft, saveDraft, loadDrafts, saveDrafts } from "../data/files.js";
     import { getProject, projectFiles, latestSnapshot, addProjectFiles, analyzeProject } from "../data/projects.js";
     import { fuzzy, fileStatus as statusOf } from "../data/explorer.js";
+    import { optionLabel, describeEnvironment } from "../lib/environment.js";
     import { EXAMPLES, DEFAULT_CONTENT } from "../lib/examples.js";
     import { ms, when, ago, byteLength, bytes, declaredNames, download, copyText, outcome } from "../lib/format.js";
     import { focus, btn, primary, ghost, icon, small, select as selectClass, input as inputClass, menuItem, badge, kbd } from "../lib/styles.js";
@@ -777,9 +778,9 @@
 
         <div class="ml-auto flex shrink-0 flex-wrap items-center gap-2 xl:flex-nowrap">
             <label class="sr-only" for="wb-env">Environment</label>
-            <select id="wb-env" bind:value={prefs.environment} class="{selectClass} w-auto max-w-40 font-mono text-xs" title="Lean environment">
+            <select id="wb-env" bind:value={prefs.environment} class="{selectClass} w-auto max-w-56 font-mono text-xs" title={describeEnvironment(environments.find((e) => e.name === prefs.environment)) || "Lean environment"}>
                 {#if !environments.length}<option value="">{catalog.error ? "engine unreachable" : "loading…"}</option>{/if}
-                {#each environments as env}<option value={env.name}>{env.name}</option>{/each}
+                {#each environments as env}<option value={env.name} title={describeEnvironment(env)}>{optionLabel(env)}</option>{/each}
             </select>
             {#if running || checkingAll}
                 <button type="button" onclick={cancel} class={btn}>Cancel <span class="text-xs text-zinc-500">{checkingAll ? `${checkingAll.index + 1}/${checkingAll.total}` : `${elapsed} s`}</span></button>

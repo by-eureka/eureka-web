@@ -2,6 +2,7 @@
     // Projects: named sets of saved files analysed into snapshots. Create,
     // rename, delete, choose files, analyse; a row opens the dashboard.
     import EmptyState from "../components/EmptyState.svelte";
+    import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
     import { onMount } from "svelte";
@@ -130,7 +131,7 @@
                         {@const busy = analyzing?.id === p.id}
                         {@const myRole = owned ? "owner" : memberships.get(p.id)}
                         <tr class="cursor-pointer hover:bg-white/[0.04]" onclick={(e) => { if (!e.target.closest("button, a")) navigate(href("project", { id: p.id })); }}>
-                            <td class="{td} py-2"><a href={href("project", { id: p.id })} class="font-medium text-zinc-100 hover:text-white {focus}">{p.name}</a>{#if p.description}<p class="mt-0.5 line-clamp-1 text-xs text-zinc-500">{p.description}</p>{/if}</td>
+                            <td class="{td} py-2"><a href={href("project", { id: p.id })} class="font-medium text-zinc-100 hover:text-white {focus}">{p.name}</a>{#if p.description}<p class="mt-0.5 line-clamp-1 text-xs text-zinc-500">{p.description}</p>{/if}{#if p.environment}<p class="mt-0.5 text-xs text-zinc-500"><EnvName name={p.environment} /></p>{/if}</td>
                             <td class="{td} py-2 text-right font-mono text-xs">{counts.get(p.id) ?? p.engine_project_files?.length ?? 0}</td>
                             <td class="{td} py-2">
                                 {#if s}

@@ -9,7 +9,8 @@
     import Menu from "./Menu.svelte";
     import { loadExplorer, fileStatus, toTree, fuzzy } from "../data/explorer.js";
     import { href } from "../lib/router.js";
-    import { auth, toast } from "../lib/stores.svelte.js";
+    import { auth, environmentInfo, catalog } from "../lib/stores.svelte.js";
+    import { describeEnvironment } from "../lib/environment.js";
     import { focus, small, menuItem, badge, input as inputClass, icon } from "../lib/styles.js";
     import { rememberReturn, signInHref } from "../lib/auth.js";
 
@@ -182,7 +183,7 @@
                         {#each projectsShown as p (p.id)}
                             {@const isOpen = filtering || expanded.has(p.id)}
                             <li role="treeitem" aria-expanded={isOpen} aria-selected="false" aria-label={p.name} data-project-id={p.id} class="group/project relative">
-                                <button type="button" onclick={() => toggleProject(p.id)} class="flex h-7 w-full items-center gap-1 pr-7 pl-2.5 text-left text-zinc-200 hover:bg-white/[0.06] {focus}" title="{p.name} · {p.role}">
+                                <button type="button" onclick={() => toggleProject(p.id)} class="flex h-7 w-full items-center gap-1 pr-7 pl-2.5 text-left text-zinc-200 hover:bg-white/[0.06] {focus}" title="{p.name} · {p.role}{p.environment ? ` · ${p.environment}${(void catalog.environments, environmentInfo(p.environment)) ? ' (' + describeEnvironment(environmentInfo(p.environment)) + ')' : ''}` : ''}">
                                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" class="size-3 shrink-0 text-zinc-500 transition-transform {isOpen ? 'rotate-90' : ''}" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>
                                     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" class="size-3.5 shrink-0 text-fuchsia-400/80" aria-hidden="true"><path d="M2 4.5h4l1.5 1.5H14v7H2z"/></svg>
                                     <span class="min-w-0 flex-1 truncate font-medium">{p.name}</span>

@@ -7,6 +7,7 @@
     import Modal from "../components/Modal.svelte";
     import EmptyState from "../components/EmptyState.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
+    import EnvName from "../components/EnvName.svelte";
     import { auth, handoff, catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
     import { verifiedProofs, proofCounts } from "../data/runs.js";
     import { listJobs, jobElapsed } from "../data/jobs.js";
@@ -89,7 +90,7 @@
                                     <td class="{td} max-w-sm py-1.5 font-mono text-xs text-zinc-100"><span class="block truncate" title={r.request?.formal_statement}>{headline(r.request?.formal_statement)}</span></td>
                                     <td class="{td} max-w-xs py-1.5 font-mono text-xs text-zinc-400"><span class="block truncate" title={r.request?.content}>{headline(r.request?.content)}</span></td>
                                     <td class="{td} py-1.5 font-mono text-xs text-zinc-400">{g.fp.slice(0, 8)}{#if g.runs.length > 1}<span class="ml-1 {badge('zinc')}">×{g.runs.length}</span>{/if}</td>
-                                    <td class="{td} py-1.5 font-mono text-xs text-zinc-400">{r.environment}</td>
+                                    <td class="{td} py-1.5 text-xs text-zinc-400"><EnvName name={r.environment} /></td>
                                     <td class="{td} py-1.5">{#if r.response?.comparator}<span class={badge(r.response.comparator.okay === true ? "emerald" : r.response.comparator.okay === false ? "rose" : "zinc")}>{r.response.comparator.verdict ?? (r.response.comparator.okay ? "accepted" : "unavailable")}</span>{:else}<span class="text-xs text-zinc-600">—</span>{/if}</td>
                                     <td class="{td} py-1.5 text-xs whitespace-nowrap text-zinc-400" title={when(r.created_at)}>{ago(r.created_at)}</td>
                                     <td class="{td} py-1.5 text-right"><button type="button" onclick={() => (detail = r)} class="text-xs text-zinc-500 hover:text-white {focus}">Open →</button></td>
@@ -137,7 +138,7 @@
 {#if detail}
     <Modal title="Verified proof · {detail.fp.slice(0, 10)}" onclose={() => (detail = null)} wide>
         <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
-            <span class={badge("emerald")}>✓ okay</span><span class="font-mono">{detail.environment}</span><span>{when(detail.created_at)}</span><span>{ms(detail.duration_ms)}</span>
+            <span class={badge("emerald")}>✓ okay</span><EnvName name={detail.environment} /><span>{when(detail.created_at)}</span><span>{ms(detail.duration_ms)}</span>
             <span class="ml-auto flex gap-2"><a href={href("run", { id: detail.id })} class={btn}>Run details</a><button type="button" onclick={() => verifyAgain(detail.request.formal_statement, detail.request.content, detail.environment)} class={primary}>Verify again in workbench</button></span>
         </div>
         <div class="mt-3 grid gap-3 lg:grid-cols-2">

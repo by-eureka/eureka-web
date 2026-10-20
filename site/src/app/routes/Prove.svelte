@@ -7,7 +7,8 @@
     import LeanEditor from "../editor/LeanEditor.svelte";
     import SignInPanel from "../components/SignInPanel.svelte";
     import EmptyState from "../components/EmptyState.svelte";
-    import { auth, handoff, takeHandoff, prefs, catalog, loadCatalog, toast } from "../lib/stores.svelte.js";
+    import { auth, handoff, takeHandoff, prefs, catalog, loadCatalog, loadFullCatalog, environmentInfo, toast } from "../lib/stores.svelte.js";
+    import { describeEnvironment } from "../lib/environment.js";
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
     import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
@@ -139,13 +140,18 @@
         return () => { clearInterval(tick); if (channel) db.removeChannel(channel); };
     });
     const signedIn = $derived(preview || !!auth.session);
+    // The harness toolchain (lean-4.33.0) as the catalog records it.
+    const HARNESS = "lean-4.33.0";
+    const harness = $derived.by(() => { void catalog.environments; void catalog.full; return environmentInfo(HARNESS); });
+    const harnessText = $derived(harness ? describeEnvironment(harness) : "Lean 4.33.0 and Mathlib");
+    $effect(() => { if (!harness) loadFullCatalog(); });
 </script>
 
 <div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
     <div class="flex flex-wrap items-end justify-between gap-3">
         <div>
             <h1 class="text-lg font-semibold text-white">Prove with Eureka</h1>
-            <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">Hand a Lean file with <code class="font-mono text-zinc-400">sorry</code> where you want proofs to Eureka's AI prover. It works in the harness's sandbox against Lean 4.33.0 and Mathlib, and every proof it returns has been checked by Lean. Jobs take minutes to hours; you can leave and come back.</p>
+            <p class="mt-0.5 max-w-3xl text-sm leading-6 text-zinc-500">Hand a Lean file with <code class="font-mono text-zinc-400">sorry</code> where you want proofs to Eureka's AI prover. It works in the harness's sandbox against <span class="font-mono text-zinc-400">{harnessText}</span>, and every proof it returns has been checked by Lean. Jobs take minutes to hours; you can leave and come back.</p>
         </div>
         {#if preview}<span class={badge("amber")}>preview: nothing is sent</span>{/if}
     </div>
@@ -177,7 +183,7 @@
                         <div id="prove-lean" class="mt-1.5 h-80 rounded-lg border border-white/10 bg-zinc-950/40">
                             <LeanEditor bind:value={source} minHeight="20rem" placeholder={"import Mathlib\n\ntheorem my_result (n : ℕ) : n + 0 = n := by\n  sorry"} onrun={send} />
                         </div>
-                        <p class="mt-1.5 text-xs text-zinc-500">Checked against the Lean and Mathlib versions on our servers (lean-4.33.0). The statements are exactly what Lean will verify, so read them carefully.</p>
+                        <p class="mt-1.5 text-xs text-zinc-500">Checked against the harness toolchain ({HARNESS}: {harnessText}). The statements are exactly what Lean will verify, so read them carefully.</p>
                     </div>
 
                     <div>

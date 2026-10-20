@@ -57,7 +57,21 @@ export function savePrefs() {
 
 // -- engine catalogs -------------------------------------------------------------
 // tools: {name: spec} from /v1/tools; environments: [] from /v1/environments.
-export const catalog = $state({ tools: null, environments: null, error: "", loading: false });
+export const catalog = $state({ tools: null, environments: null, full: null, error: "", loading: false });
+
+// Every catalog environment (resident or not) with what it contains, fetched once.
+let fullInflight = null;
+export function loadFullCatalog() {
+    if (catalog.full) return Promise.resolve(catalog.full);
+    if (fullInflight) return fullInflight;
+    fullInflight = getJSON("/v1/catalog").then((list) => { catalog.full = Array.isArray(list) ? list : []; return catalog.full; }).catch(() => (catalog.full = [])).finally(() => (fullInflight = null));
+    return fullInflight;
+}
+// The catalog entry for an environment name, from the available list or the full catalog.
+export function environmentInfo(name) {
+    if (!name) return null;
+    return catalog.environments?.find((e) => e.name === name) ?? catalog.full?.find((e) => e.name === name) ?? null;
+}
 
 // One request at a time: callers that arrive while it is in flight wait for the
 // same promise (the shell and the workbench both ask at start-up).
