@@ -97,6 +97,8 @@
     async function loadJobs() {
         if (preview) return;
         try { jobs = await listJobs(50); jobsError = ""; } catch (e) { jobsError = e.message || String(e); jobs = jobs ?? []; }
+        // A finished job also moved the key's counters.
+        if (keyLoaded) loadModelKey();
     }
     const STATUS = {
         queued: { label: "Queued", tone: "zinc" },
