@@ -5,7 +5,7 @@ import { db } from "../../lib/supabase.js";
 export async function listJobs(limit = 100) {
     const { data, error } = await db
         .from("jobs")
-        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval")
+        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval, cancel_requested_at")
         .order("created_at", { ascending: false })
         .limit(limit);
     if (error) throw error;
@@ -19,7 +19,7 @@ export function jobElapsed(job) {
     return end - start;
 }
 
-const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval";
+const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval, cancel_requested_at";
 
 export async function getJob(id) {
     const { data, error } = await db.from("jobs").select(JOB_COLUMNS).eq("id", id).maybeSingle();
@@ -76,3 +76,18 @@ export function phaseLabel(a) {
         default: return a.phase ?? "";
     }
 }
+
+// Ask the worker to stop a queued or running job (the only change a user may make to a job).
+export async function cancelJob(id) {
+    const { error } = await db.from("jobs").update({ cancel_requested_at: new Date().toISOString() }).eq("id", id);
+    if (error) throw error;
+}
+
+export const JOB_STATUS = {
+    queued: { label: "Queued", tone: "zinc" },
+    running: { label: "Working on it", tone: "sky" },
+    verified: { label: "Proved", tone: "emerald" },
+    failed: { label: "No proof found", tone: "rose" },
+    cancelled: { label: "Stopped", tone: "zinc" },
+};
+export const stoppable = (job) => job && (job.status === "queued" || job.status === "running");

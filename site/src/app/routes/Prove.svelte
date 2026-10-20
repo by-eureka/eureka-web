@@ -12,7 +12,7 @@
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
     import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
-    import { listJobs, jobElapsed, progressLine } from "../data/jobs.js";
+    import { listJobs, jobElapsed, progressLine, cancelJob, JOB_STATUS, stoppable } from "../data/jobs.js";
     import { getProverStatus, watchProverStatus, getModelKey, usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import ProverStatus from "../components/ProverStatus.svelte";
     import ModelKey from "../components/ModelKey.svelte";
@@ -102,12 +102,12 @@
         // A finished job also moved the key's counters.
         if (keyLoaded) loadModelKey();
     }
-    const STATUS = {
-        queued: { label: "Queued", tone: "zinc" },
-        running: { label: "Working on it", tone: "sky" },
-        verified: { label: "Proved", tone: "emerald" },
-        failed: { label: "No proof found", tone: "rose" },
-    };
+    const STATUS = JOB_STATUS;
+    async function stop(job) {
+        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
+        try { await cancelJob(job.id); toast(job.status === "queued" ? "Removed from the queue." : "Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); loadJobs(); }
+        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+    }
     function elapsed(job) { const e = jobElapsed(job); return e == null ? "" : ms(e); }
     function toggle(id) { const s = new Set(open); s.has(id) ? s.delete(id) : s.add(id); open = s; }
 
@@ -271,7 +271,7 @@
                                     <span class={badge(status.tone)}>{#if job.status === "running"}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{status.label}</span>
                                 </div>
                                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
-                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}{#if job.pool === "local"} · <span class="text-amber-300" title="The Tapis sandbox pool was unreachable; the sandboxes ran on the server's failsafe pool">local sandboxes</span>{/if}
+                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at && job.started_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}{#if job.pool === "local"} · <span class="text-amber-300" title="The Tapis sandbox pool was unreachable; the sandboxes ran on the server's failsafe pool">local sandboxes</span>{/if}
                                 </p>
                                 {#if job.status === "running" && job.progress}
                                     <p class="mt-0.5 text-xs text-sky-200/90" title="What the agent is doing">{progressLine(job.progress, now) || "starting"}</p>
@@ -292,6 +292,7 @@
                                 {/if}
                                 <div class="mt-2 flex flex-wrap items-center gap-1">
                                     {#if job.status !== "queued"}<a href={href("job", { id: job.id })} class="{small} {job.status === 'running' ? 'text-sky-200' : ''}">{job.status === "running" ? "Watch live" : "What the agent did"}</a>{/if}
+                                    {#if stoppable(job)}{#if job.cancel_requested_at}<span class="{small} cursor-default text-amber-300">stopping…</span>{:else}<button type="button" onclick={() => stop(job)} class="{small} text-rose-300 hover:text-rose-200">Stop</button>{/if}{/if}
                                     <button type="button" onclick={() => openInWorkbench(job)} class={small}>Open in workbench</button>
                                     {#if job.proof}<button type="button" onclick={() => verify(job)} class={small} title="Run verify_proof with the statement and this proof">Verify</button>{/if}
                                     <button type="button" onclick={() => useAgain(job)} class={small}>Edit and submit again</button>

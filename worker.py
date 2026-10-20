@@ -648,20 +648,23 @@ def push_events(job: dict, state: dict) -> None:
 # -- Jobs --------------------------------------------------------------------------------
 
 def claim(online: bool, keys: dict) -> dict | None:
+    # Jobs stopped from the site before they started.
+    api("PATCH", "?status=eq.queued&cancel_requested_at=not.is.null",
+        {"status": "cancelled", "finished_at": now(), "log": "stopped by you before it started"})
     if online:
-        queued = api("GET", "?status=eq.queued&order=created_at.asc&limit=1")
+        queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=1")
     else:
         if not keys:
             return None
         ids = ",".join(keys)
-        queued = api("GET", f"?status=eq.queued&user_id=in.({ids})&order=created_at.asc&limit=1")
+        queued = api("GET", f"?status=eq.queued&cancel_requested_at=is.null&user_id=in.({ids})&order=created_at.asc&limit=1")
     if not queued:
         return None
     route = route_for(queued[0], online, keys)
     if route is None:
         return None
     # Conditional update: if another worker took it first, nothing is returned.
-    taken = api("PATCH", f"?id=eq.{queued[0]['id']}&status=eq.queued",
+    taken = api("PATCH", f"?id=eq.{queued[0]['id']}&status=eq.queued&cancel_requested_at=is.null",
                 {"status": "running", "started_at": now()})
     if not taken:
         return None
@@ -765,10 +768,23 @@ def wait(job: dict, out: Path) -> None:
         except Exception as error:
             print("job", job["id"], "live update failed:", error, flush=True)
 
+    cancel_checked = 0.0
+    cancelled = False
     while alive(pid, launched):
         read_trace(out / "trace.jsonl", trace)
         publish()
-        if time.time() > deadline:
+        if time.time() - cancel_checked >= 10:
+            cancel_checked = time.time()
+            try:
+                row = api("GET", f"?id=eq.{job['id']}&select=cancel_requested_at")
+                if row and row[0].get("cancel_requested_at"):
+                    cancelled = True
+                    stopped = "stopped by you"
+            except Exception as error:
+                print("job", job["id"], "cancel check failed:", error, flush=True)
+        if cancelled:
+            pass
+        elif time.time() > deadline:
             stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
         elif metered and time.time() - budget_checked >= 30:
             budget_checked = time.time()
@@ -801,7 +817,7 @@ def wait(job: dict, out: Path) -> None:
     if winners:
         finish(job, "verified", log, Path(winners[0]).read_text(), usage=usage)
     else:
-        finish(job, "failed", log, usage=usage)
+        finish(job, "cancelled" if cancelled else "failed", log, usage=usage)
     if metered:
         error = None
         if not winners:

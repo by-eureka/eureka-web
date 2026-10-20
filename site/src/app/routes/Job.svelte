@@ -6,7 +6,7 @@
     import LeanEditor from "../editor/LeanEditor.svelte";
     import SignInPanel from "../components/SignInPanel.svelte";
     import { auth, handoff, prefs, toast } from "../lib/stores.svelte.js";
-    import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel } from "../data/jobs.js";
+    import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel, cancelJob, JOB_STATUS, stoppable } from "../data/jobs.js";
     import { usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import { ms, ago, when, timeOnly, bytes, copyText } from "../lib/format.js";
     import { href, navigate } from "../lib/router.js";
@@ -22,7 +22,12 @@
     let showAll = $state(false);
     let unwatch = null;
 
-    const STATUS = { queued: ["Queued", "zinc"], running: ["Working on it", "sky"], verified: ["Proved", "emerald"], failed: ["No proof found", "rose"] };
+    const STATUS = Object.fromEntries(Object.entries(JOB_STATUS).map(([k, v]) => [k, [v.label, v.tone]]));
+    async function stop() {
+        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
+        try { await cancelJob(job.id); job = { ...job, cancel_requested_at: new Date().toISOString() }; toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); }
+        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+    }
     const progress = $derived(job?.progress ?? null);
     const agents = $derived(progress?.agents ?? []);
     const running = $derived(job?.status === "running");
@@ -209,10 +214,13 @@
                 <p class="text-xs text-zinc-500"><a href={href("prove")} class={link}>Your theorems</a> / job</p>
                 <h1 class="mt-0.5 truncate font-mono text-lg font-semibold text-white" title={theoremsText}>{theoremsText}</h1>
                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
-                    Submitted {ago(job.created_at, now)}{#if running} · running for {elapsed}{/if}{#if job.finished_at} · took {elapsed}{/if}{#if job.provider} · {providerLabel(job)}{#if job.model} (<span class="font-mono">{job.model}</span>){/if}{/if}{#if job.pool === "local"} · local sandboxes{/if}{#if job.retrieval === true} · <span class="text-emerald-300" title="Loogle, LeanSearch, Lean Finder, premise selection and local search were available to the agent">search tools on</span>{:else if job.retrieval === false} · <span class="text-zinc-500" title="The run had only lean_check and grep to find lemmas">no search tools</span>{/if}
+                    Submitted {ago(job.created_at, now)}{#if running} · running for {elapsed}{/if}{#if job.finished_at && job.started_at} · took {elapsed}{/if}{#if job.provider} · {providerLabel(job)}{#if job.model} (<span class="font-mono">{job.model}</span>){/if}{/if}{#if job.pool === "local"} · local sandboxes{/if}{#if job.retrieval === true} · <span class="text-emerald-300" title="Loogle, LeanSearch, Lean Finder, premise selection and local search were available to the agent">search tools on</span>{:else if job.retrieval === false} · <span class="text-zinc-500" title="The run had only lean_check and grep to find lemmas">no search tools</span>{/if}
                 </p>
             </div>
-            <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
+            <span class="flex items-center gap-2">
+                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else}<button type="button" onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
+                <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
+            </span>
         </div>
 
         <!-- Now -->

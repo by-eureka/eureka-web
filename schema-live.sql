@@ -34,3 +34,15 @@ create policy "submit own jobs" on public.jobs
 -- whether the run had them.
 alter table public.prover_status add column retrieval boolean not null default false, add column retrieval_detail text not null default '';
 alter table public.jobs add column retrieval boolean;
+
+-- Stopping a job from the site: the owner may set cancel_requested_at on a queued or running job
+-- (the only column users can update); the worker stops the run and marks the job 'cancelled'.
+alter table public.jobs add column cancel_requested_at timestamptz;
+alter table public.jobs drop constraint jobs_status_check;
+alter table public.jobs add constraint jobs_status_check
+    check (status in ('queued', 'running', 'verified', 'failed', 'cancelled'));
+revoke update on public.jobs from anon, authenticated;
+grant update (cancel_requested_at) on public.jobs to authenticated;
+create policy "stop own jobs" on public.jobs
+    for update using (auth.uid() = user_id and status in ('queued', 'running'))
+    with check (auth.uid() = user_id and cancel_requested_at is not null);

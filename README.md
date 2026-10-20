@@ -71,6 +71,15 @@ subagent with its turn, phase and the tail of what it is streaming (from `stream
 tool counts, and the latest candidate. `/app/prove/<job>` renders this live through Supabase
 realtime: agents, thinking, what worked and what did not, proof versions, and the timeline.
 
+**Search tools.** The harness's optional retrieval server (`tools/retrieval`: Loogle over this
+exact Mathlib, LeanSearch, Lean Finder, premise selection, local source search) is built and
+started with the harness's own `scripts/setup-retrieval.sh` (the agent image `eureka-agent:local`
+on the Tapis image, so sandboxes still match the Tapis snapshot, and the `eureka-retrieval`
+service, about 12 GB). The worker checks both every 30 s and, when they are usable, launches
+runs with `RETRIEVAL=1` (the harness then adds `--image eureka-agent:local --mcp
+tools/retrieval/mcp.json`); `prover_status.retrieval` and `jobs.retrieval` record it, the status
+bar shows "search tools on", and the live view names each search. `RETRIEVAL=0` turns it off.
+
 **When the Tapis sandbox pool is unreachable.** The worker probes it every 30 s as well (its
 `beam_pool status`, usable when at least one worker is ready). While it is unreachable the worker
 starts the same Beam pool on this machine as a failsafe (`LOCAL_POOL=1`, `LOCAL_WORKERS=4`: the
