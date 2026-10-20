@@ -46,3 +46,7 @@ grant update (cancel_requested_at) on public.jobs to authenticated;
 create policy "stop own jobs" on public.jobs
     for update using (auth.uid() = user_id and status in ('queued', 'running'))
     with check (auth.uid() = user_id and cancel_requested_at is not null);
+
+-- Up to 200 theorems per job (was 20).
+alter table public.jobs drop constraint jobs_theorems_check;
+alter table public.jobs add constraint jobs_theorems_check check (cardinality(theorems) between 1 and 200);

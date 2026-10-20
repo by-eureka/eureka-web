@@ -5,7 +5,7 @@ create table public.jobs (
     user_id uuid not null default auth.uid() references auth.users on delete cascade,
     created_at timestamptz not null default now(),
     lean text not null check (length(lean) between 1 and 100000),
-    theorems text[] not null check (cardinality(theorems) between 1 and 20),
+    theorems text[] not null check (cardinality(theorems) between 1 and 200),
     status text not null default 'queued'
         check (status in ('queued', 'running', 'verified', 'failed')),
     started_at timestamptz,

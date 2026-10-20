@@ -4,7 +4,7 @@
 // worker.py accepts only plain Lean identifiers as theorem names.
 export const NAME = /^[A-Za-z_][A-Za-z0-9_'.!?]*$/;
 export const MAX_FILE = 100_000; // jobs.lean length check
-export const MAX_NAMES = 20; // jobs.theorems cardinality check
+export const MAX_NAMES = 200; // jobs.theorems cardinality check (schema-live.sql)
 
 // Fully qualified names of the theorems and lemmas declared in a file, tracking
 // `namespace X` / `end X`. A best guess the user can edit, not a Lean parser.
