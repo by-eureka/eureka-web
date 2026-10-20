@@ -91,7 +91,7 @@
                                     <p class="mt-1 text-zinc-400">Each defines a name that Mathlib also defines, so it cannot be imported together with <span class="font-mono">import Mathlib</span>. Modules importing them are left out too.</p>
                                     <ul class="mt-1 space-y-1 font-mono text-[11px]">
                                         {#each excludedModules(e) as x (x.module)}
-                                            <li><span class="text-zinc-200">{x.module}</span> <span class="text-zinc-500">· {x.declaration} is in {x.conflicts_with}</span>{#if x.dependents?.length}<span class="text-zinc-500"> · with {x.dependents.length} dependent{x.dependents.length === 1 ? "" : "s"}: {x.dependents.join(", ")}</span>{/if}</li>
+                                            <li><span class="text-zinc-200">{x.module}</span> <span class="text-zinc-500">· {x.declaration} is in {x.conflicts_with}</span>{#if x.dependents?.length}<span class="text-zinc-500">{" · with "}{x.dependents.length} dependent{x.dependents.length === 1 ? "" : "s"}: {x.dependents.join(", ")}</span>{/if}</li>
                                         {/each}
                                     </ul>
                                 </details>
