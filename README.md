@@ -31,6 +31,8 @@ Supabase `jobs` table  <── service key ── worker.py ──> ~/eureka/scr
 | `Caddyfile` | Alternative without Cloudflare (Caddy's own certificate; needs ports 80/443). |
 | `start.sh`, `stop.sh` | Start or stop Caddy, the tunnel and the worker. |
 | `vista.env` | Current Vista `BASE_URL` and `API_KEY_FILE` for the worker. |
+| `schema-byok.sql` | Bring your own model key: `prover_status` (is VISTA answering), `model_keys` (a user's DeepSeek key, spend limit and usage; the key column is unreadable from the browser) and the usage columns on `jobs`. |
+| `tests/test_worker.py` | Unit tests for the worker's routing, pricing and trace reading. |
 | `.secrets/` | `supabase-service.key`, `supabase-db.password`, `cloudflare-tunnel.token`. Never commit. |
 | `runs/<job id>/`, `logs/` | Job files and service logs. |
 
@@ -48,6 +50,17 @@ Caddy serves `site/dist` directly. For local development, `cd site && npm run de
 
 The worker needs the harness ready in `EUREKA_ROOT` (default `~/eureka`): built,
 with `scripts/connect-tapis.sh` run.
+
+**When Vista is offline.** The worker probes `BASE_URL/models` every 30 s and publishes the
+result in `prover_status` (the status bar on `/app/prove` and the card on `/app/status`). While
+it is offline, jobs of users who saved their own DeepSeek key (`/app/prove`, "Your own model key")
+run on DeepSeek's public API with that key: the harness's own defaults (`https://api.deepseek.com`,
+model `deepseek-flash`, DeepSeek V4.1 Flash), the key passed through a private file for the start
+of the run. Users must set a spend limit; the worker will not start a job past it and stops a
+running job whose estimated cost (DeepSeek's peak list prices, an upper bound) reaches it. A
+user may also choose "always" to run on their own key even when Vista is up. Other users' jobs
+wait in the queue. Every job records the tokens its harness run used (`jobs.usage`, from the
+trace: totals, turns and per-agent figures), shown under each job.
 
 **When Vista moves.** The Vista port changes whenever the deployment restarts, so
 nothing has a default for it. `vista.env` (not committed) sets `BASE_URL` and

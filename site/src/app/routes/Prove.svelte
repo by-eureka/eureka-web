@@ -13,6 +13,9 @@
     import { runTool, fatal } from "../../lib/engine.js";
     import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
     import { listJobs, jobElapsed } from "../data/jobs.js";
+    import { getProverStatus, watchProverStatus, getModelKey, usageLine, usd, tokens, providerLabel } from "../data/prover.js";
+    import ProverStatus from "../components/ProverStatus.svelte";
+    import ModelKey from "../components/ModelKey.svelte";
     import { href, navigate } from "../lib/router.js";
     import { ms, ago, when, copyText } from "../lib/format.js";
     import { focus, btn, primary, input as inputClass, badge, card, small, link } from "../lib/styles.js";
@@ -71,6 +74,21 @@
         loadJobs();
     }
 
+    // Prover status and the user's own model key
+    let proverStatus = $state(null);
+    let modelKey = $state(null);
+    let keyLoaded = $state(false);
+    let showKey = $state(false);
+    async function loadProverStatus() {
+        try { proverStatus = await getProverStatus(); } catch (e) { console.warn("prover status:", e.message); }
+    }
+    async function loadModelKey() {
+        if (preview) { keyLoaded = true; return; }
+        try { modelKey = await getModelKey(); } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        keyLoaded = true;
+    }
+    function manageKey() { showKey = !showKey; if (showKey) queueMicrotask(() => document.getElementById("model-key-title")?.scrollIntoView({ behavior: "smooth", block: "center" })); }
+
     // Jobs
     let jobs = $state(null);
     let jobsError = $state("");
@@ -119,25 +137,29 @@
 
     let started = false;
     $effect(() => {
-        if (auth.session && !started && !preview) { started = true; loadJobs(); }
+        if (auth.session && !started && !preview) { started = true; loadJobs(); loadModelKey(); }
     });
 
     onMount(() => {
         loadCatalog();
         const tick = setInterval(() => (now = Date.now()), 30000);
         let channel = null;
+        loadProverStatus();
+        const unwatch = watchProverStatus(loadProverStatus);
         if (preview) {
+            keyLoaded = true;
+            proverStatus = { vista_online: false, checked_at: new Date().toISOString(), worker_alive_at: new Date().toISOString(), detail: "unreachable (preview)", endpoint: "vista.tacc.utexas.edu", model: "DeepSeek-V4.1-Flash", fallback_model: "deepseek-flash" };
             const t = (m) => new Date(Date.now() - m * 60000).toISOString();
             jobs = [
-                { id: "a", status: "running", theorems: ["Demo.sum_sq_nonneg"], created_at: t(6), started_at: t(4), lean: EXAMPLE },
-                { id: "b", status: "verified", theorems: ["two_mul_eq"], created_at: t(90), started_at: t(88), finished_at: t(81), lean: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  sorry\n", proof: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  exact Nat.two_mul n\n", log: "Lean default kernel accepts the solution\nYour solution is okay!" },
+                { id: "a", status: "running", theorems: ["Demo.sum_sq_nonneg"], created_at: t(6), started_at: t(4), lean: EXAMPLE, provider: "vista", model: "DeepSeek-V4.1-Flash" },
+                { id: "b", status: "verified", theorems: ["two_mul_eq"], created_at: t(90), started_at: t(88), finished_at: t(81), provider: "deepseek", model: "deepseek-flash", cost_usd: 0.0132, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900, turns: 6, cost_usd: 0.0132, attempts: [{ label: "agent-1", status: "verified", turns: 6, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900 } }] }, lean: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  sorry\n", proof: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  exact Nat.two_mul n\n", log: "Lean default kernel accepts the solution\nYour solution is okay!" },
                 { id: "c", status: "failed", theorems: ["hard_one"], created_at: t(1500), started_at: t(1499), finished_at: t(1380), lean: "theorem hard_one : False := by\n  sorry\n", log: "no agent produced a verified proof" },
                 { id: "d", status: "queued", theorems: ["next_one"], created_at: t(1), lean: "theorem next_one : True := by\n  sorry\n" },
             ];
         } else {
             channel = db.channel("jobs").on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, loadJobs).subscribe();
         }
-        return () => { clearInterval(tick); if (channel) db.removeChannel(channel); };
+        return () => { clearInterval(tick); unwatch(); if (channel) db.removeChannel(channel); };
     });
     const signedIn = $derived(preview || !!auth.session);
     // The harness toolchain (lean-4.33.0) as the catalog records it.
@@ -168,6 +190,12 @@
             <SignInPanel title="Sign in to prove" intro="Use GitHub or your email. There's no password to set." />
         </div>
     {:else}
+        <div class="mt-4">
+            <ProverStatus status={proverStatus} {modelKey} {keyLoaded} {now} onmanage={manageKey} />
+        </div>
+        {#if showKey}
+            <div class="mt-4"><ModelKey {modelKey} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+        {/if}
         <div class="mt-5 grid gap-6 lg:grid-cols-5">
             <!-- New job -->
             <section aria-labelledby="new-title" class="min-w-0 lg:col-span-3">
@@ -239,8 +267,13 @@
                                     <span class={badge(status.tone)}>{#if job.status === "running"}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{status.label}</span>
                                 </div>
                                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
-                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}
+                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}
                                 </p>
+                                {#if job.usage}
+                                    <p class="mt-0.5 text-xs text-zinc-500" title="Tokens used by the harness run">
+                                        {usageLine(job.usage)}{#if job.provider === "deepseek"} · <span class="text-zinc-300">{usd(job.cost_usd ?? job.usage.cost_usd, 4)}</span>{/if}
+                                    </p>
+                                {/if}
                                 {#if job.proof}
                                     <div class="mt-2 rounded-md border border-emerald-400/20 bg-zinc-950/40">
                                         <div class="flex items-center justify-between px-2 pt-1">
@@ -260,6 +293,20 @@
                                         <details class="mt-2" open={job.status === "failed"}>
                                             <summary class="cursor-pointer text-xs text-zinc-400 hover:text-white {focus}">{job.status === "failed" ? "See how far it got" : "Run log"}</summary>
                                             <pre class="wb-scroll mt-1.5 max-h-60 overflow-auto rounded-md bg-zinc-950/80 p-2.5 font-mono text-[11px] leading-4 text-zinc-400 ring-1 ring-white/5">{job.log}</pre>
+                                        </details>
+                                    {/if}
+                                    {#if job.usage?.attempts?.length}
+                                        <details class="mt-2">
+                                            <summary class="cursor-pointer text-xs text-zinc-400 hover:text-white {focus}">Tokens per agent ({job.usage.attempts.length})</summary>
+                                            <table class="mt-1.5 w-full text-[11px]">
+                                                <thead><tr class="text-left text-zinc-500"><th class="py-0.5 pr-2 font-medium">agent</th><th class="py-0.5 pr-2 font-medium">outcome</th><th class="py-0.5 pr-2 font-medium">turns</th><th class="py-0.5 pr-2 font-medium">in</th><th class="py-0.5 pr-2 font-medium">cached</th><th class="py-0.5 pr-2 font-medium">out</th><th class="py-0.5 font-medium">reasoning</th></tr></thead>
+                                                <tbody class="font-mono text-zinc-300">
+                                                    {#each job.usage.attempts as a, i (i)}
+                                                        <tr><td class="py-0.5 pr-2">{a.label ?? "—"}</td><td class="py-0.5 pr-2 font-sans">{a.status ?? a.termination ?? "—"}</td><td class="py-0.5 pr-2">{a.turns ?? "—"}</td><td class="py-0.5 pr-2">{tokens(a.usage?.input_tokens)}</td><td class="py-0.5 pr-2">{tokens(a.usage?.cached_input_tokens)}</td><td class="py-0.5 pr-2">{tokens(a.usage?.output_tokens)}</td><td class="py-0.5">{tokens(a.usage?.reasoning_tokens)}</td></tr>
+                                                    {/each}
+                                                </tbody>
+                                            </table>
+                                            {#if job.usage.pricing}<p class="mt-1 text-[11px] text-zinc-500">Cost {job.usage.pricing}.</p>{/if}
                                         </details>
                                     {/if}
                                     <details class="mt-2">

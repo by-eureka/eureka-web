@@ -3,10 +3,14 @@
     // queue, capacity, workers per environment, request totals by tool, cache.
     import { onMount } from "svelte";
     import { getJSON } from "../../lib/engine.js";
-    import { ms, percent } from "../lib/format.js";
+    import { getProverStatus, watchProverStatus, proverState } from "../data/prover.js";
+    import { ago, ms, percent } from "../lib/format.js";
     import { card, badge, th, td } from "../lib/styles.js";
 
     let status = $state(null);
+    let prover = $state(null);
+    const proverView = $derived(proverState(prover));
+    async function loadProver() { try { prover = await getProverStatus(); } catch { /* shown as unknown */ } }
     let error = $state("");
     let fetchedAt = $state(null);
     let timer;
@@ -15,7 +19,7 @@
         try { status = await getJSON("/v1/status"); error = ""; fetchedAt = new Date(); }
         catch (e) { error = e.message || String(e); }
     }
-    onMount(() => { refresh(); timer = setInterval(refresh, 15000); return () => clearInterval(timer); });
+    onMount(() => { refresh(); loadProver(); const unwatch = watchProverStatus(loadProver); timer = setInterval(refresh, 15000); return () => { clearInterval(timer); unwatch(); }; });
 
     function uptime(iso) {
         if (!iso) return "";
@@ -44,7 +48,8 @@
         <div class="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{#each [1, 2, 3, 4] as _}<div class="wb-skeleton h-20"></div>{/each}</div>
     {:else}
         {#if error}<p class="mt-3 text-xs text-amber-300">Last refresh failed ({error}); showing the previous numbers.</p>{/if}
-        <dl class="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <dl class="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div class="{card} p-4" aria-label="Prover"><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Prover</dt><dd class="mt-1 flex items-center gap-2 text-lg font-semibold text-white"><span class="size-2.5 rounded-full {proverView.kind === 'online' ? 'bg-emerald-400' : proverView.kind === 'offline' ? 'bg-amber-400' : proverView.kind === 'down' || proverView.kind === 'pool' ? 'bg-rose-400' : 'bg-zinc-500'}" aria-hidden="true"></span>{proverView.label}</dd><dd class="text-xs text-zinc-500" title={proverView.detail}>{prover?.checked_at ? `checked ${ago(prover.checked_at)}` : "not reported"}{#if proverView.kind === "offline"} · own DeepSeek keys take over{/if}</dd></div>
             <div class="{card} p-4"><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Health</dt><dd class="mt-1 flex items-center gap-2 text-lg font-semibold text-white"><span class="size-2.5 rounded-full {healthy ? 'bg-emerald-400' : 'bg-rose-400'}" aria-hidden="true"></span>{status.status}</dd><dd class="text-xs text-zinc-500">up {uptime(status.up_since)}</dd></div>
             <div class="{card} p-4"><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Queue</dt><dd class="mt-1 text-lg font-semibold text-white">{status.queue?.current_size ?? 0} waiting</dd><dd class="text-xs text-zinc-500">{status.queue?.total_active ?? 0} active · avg wait {ms(status.queue?.avg_wait_time_ms)}</dd></div>
             <div class="{card} p-4"><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Capacity</dt><dd class="mt-1 text-lg font-semibold text-white">{status.capacity?.healthy_available ?? 0} <span class="text-sm font-normal text-zinc-500">/ {status.capacity?.total_capacity ?? 0} slots free</span></dd><dd class="text-xs text-zinc-500">{status.capacity?.healthy_in_flight ?? 0} in flight</dd></div>
