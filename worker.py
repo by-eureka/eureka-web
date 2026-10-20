@@ -393,7 +393,7 @@ CANDIDATE_LIMIT = 40000
 def new_trace_state() -> dict:
     return {"offset": 0, "seq": 0, "usage": dict.fromkeys(USAGE_KEYS, 0), "turns": 0, "attempts": [],
             "run_end": None, "pending": [], "agents": {}, "tools": {}, "last_text": "", "candidate": None,
-            "candidate_at": None, "last_ts": None}
+            "candidate_at": None, "last_ts": None, "submitted": set()}
 
 
 def iso_ms(ts_ms) -> str:
@@ -497,6 +497,7 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(phase="thinking", tool=None, since=ts)
     elif kind == "submit" and agent:
         agent.update(phase="submitted", since=ts)
+        state["submitted"].add(attempt)
     elif kind == "verification_start" and agent:
         agent.update(phase="verifying", since=ts)
     elif kind == "attempt_end" and agent:
@@ -814,6 +815,12 @@ def wait(job: dict, out: Path) -> None:
     log = tail(out / "run.log")
     if stopped:
         log = (log + "\n" + stopped).strip()
+    if not winners and stopped and trace["submitted"]:
+        proof = reverify(job, out, trace)
+        if proof:
+            winners = [None]
+            log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
+            return finish(job, "verified", log, proof, usage=usage) or (metered and account(job, provider, usage, None))
     if winners:
         finish(job, "verified", log, Path(winners[0]).read_text(), usage=usage)
     else:
@@ -826,17 +833,49 @@ def wait(job: dict, out: Path) -> None:
             failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
             if failed:
                 error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
-        try:
-            rest("rpc/model_key_add_usage", "POST", "", {
-                "uid": job["user_id"], "prov": provider, "input": usage["input_tokens"],
-                "cached": usage["cached_input_tokens"], "output": usage["output_tokens"],
-                "reasoning": usage["reasoning_tokens"], "cost": usage.get("cost_usd", 0), "error": error,
-            }, prefer="return=minimal")
-        except Exception as err:
-            print("job", job["id"], "usage accounting failed:", err, flush=True)
+        account(job, provider, usage, error)
+
+
+def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
+    """Add a finished job's tokens and cost to the user's key counters."""
+    try:
+        rest("rpc/model_key_add_usage", "POST", "", {
+            "uid": job["user_id"], "prov": provider, "input": usage["input_tokens"],
+            "cached": usage["cached_input_tokens"], "output": usage["output_tokens"],
+            "reasoning": usage["reasoning_tokens"], "cost": usage.get("cost_usd", 0), "error": error,
+        }, prefer="return=minimal")
+    except Exception as err:
+        print("job", job["id"], "usage accounting failed:", err, flush=True)
 
 
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
+
+
+def reverify(job: dict, out: Path, trace: dict) -> str | None:
+    """A candidate that was submitted but whose verification the harness did not finish (stopped
+    by the user, or out of time) is re-checked with the harness's own reverify.sh. Returns the
+    verified proof text, or None."""
+    for attempt in sorted(trace["submitted"]):
+        agent = trace["agents"].get(attempt) or {}
+        candidate = Path(agent["artifacts"]) / "candidate.lean" if agent.get("artifacts") else None
+        if not candidate or not candidate.is_file():
+            continue
+        recheck = out.parent / f"recheck-{attempt}"
+        if recheck.exists():
+            continue
+        env = {**os.environ, "PACKAGES": str(EUREKA / "pool-packages-tapis")}
+        env["POOL_TOKEN_FILE"] = str(LOCAL_POOL_TOKEN_FILE if job.get("pool") == "local" else POOL_TOKEN_FILE)
+        print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
+        try:
+            subprocess.run([EUREKA / "scripts/reverify.sh", out.parent / "problem", candidate, recheck],
+                           capture_output=True, text=True, timeout=1800, env=env)
+        except subprocess.TimeoutExpired:
+            print("job", job["id"], "re-verification timed out", flush=True)
+            continue
+        winners = glob.glob(str(recheck / "store/**/winner/project/Proofs/Solution.lean"), recursive=True)
+        if winners:
+            return Path(winners[0]).read_text()
+    return None
 
 
 def alive(pid: int, started: float | None = None) -> bool:
