@@ -35,6 +35,35 @@ class Routing(unittest.TestCase):
         self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": KEY}))
 
 
+class Pools(unittest.TestCase):
+    def setUp(self):
+        self.saved = dict(worker.pool); worker.local_jobs.clear()
+
+    def tearDown(self):
+        worker.pool.update(self.saved); worker.local_jobs.clear()
+
+    def test_waits_before_the_first_probe(self):
+        worker.pool.update(active=None, checked=0)
+        self.assertIsNone(worker.pool_available())
+        self.assertEqual(worker.pool_detail(), "not checked yet")
+
+    def test_tapis(self):
+        worker.pool.update(active="tapis", checked=1)
+        self.assertEqual(worker.pool_available(), "tapis")
+
+    def test_local_pool_has_as_many_slots_as_workers(self):
+        worker.pool.update(active="local", checked=1, tapis_detail="cannot reach worker")
+        self.assertEqual(worker.pool_available(), "local")
+        worker.local_jobs.update(str(i) for i in range(worker.LOCAL_WORKERS))
+        self.assertIsNone(worker.pool_available())
+        self.assertIn("failsafe", worker.pool_detail())
+
+    def test_nothing_reachable(self):
+        worker.pool.update(active=None, checked=1, tapis_detail="cannot reach worker", local_detail="no answer")
+        self.assertIsNone(worker.pool_available())
+        self.assertIn("Tapis pool: cannot reach worker", worker.pool_detail())
+
+
 class Pricing(unittest.TestCase):
     def test_cost_counts_cache_hits_separately(self):
         usage = {"input_tokens": 1_000_000, "cached_input_tokens": 500_000, "output_tokens": 100_000}

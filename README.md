@@ -62,6 +62,15 @@ user may also choose "always" to run on their own key even when Vista is up. Oth
 wait in the queue. Every job records the tokens its harness run used (`jobs.usage`, from the
 trace: totals, turns and per-agent figures), shown under each job.
 
+**When the Tapis sandbox pool is unreachable.** The worker probes it every 30 s as well (its
+`beam_pool status`, usable when at least one worker is ready). While it is unreachable the worker
+starts the same Beam pool on this machine as a failsafe (`LOCAL_POOL=1`, `LOCAL_WORKERS=4`: the
+Tapis image and packages, so sandboxes attach to either; gateway on `harness-agents` as `gateway`,
+token in `.secrets/local-pool.token`), runs jobs there through `scripts/run.sh` with at most
+`LOCAL_WORKERS` at once, and stops it again once Tapis has been back for ten minutes with nothing
+running on it. The status bar says "sandboxes: local failsafe pool" and each such job is marked
+"local sandboxes". With `LOCAL_POOL=0`, jobs simply wait.
+
 **When Vista moves.** The Vista port changes whenever the deployment restarts, so
 nothing has a default for it. `vista.env` (not committed) sets `BASE_URL` and
 `API_KEY_FILE`; `start.sh` reads it and the worker won't start without them.

@@ -267,7 +267,7 @@
                                     <span class={badge(status.tone)}>{#if job.status === "running"}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{status.label}</span>
                                 </div>
                                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
-                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}
+                                    Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}{#if job.pool === "local"} · <span class="text-amber-300" title="The Tapis sandbox pool was unreachable; the sandboxes ran on the server's failsafe pool">local sandboxes</span>{/if}
                                 </p>
                                 {#if job.usage}
                                     <p class="mt-0.5 text-xs text-zinc-500" title="Tokens used by the harness run">

@@ -37,8 +37,12 @@ Settings (environment):
   JOB_TIMEOUT    seconds before a run is stopped (default 7200)
   POLL           seconds between queue checks (default 10)
   STATUS_EVERY   seconds between VISTA and sandbox-pool probes (default 30)
-  POOL_PROBE     command printing the Beam pool's status JSON (default: the harness's own
-                 `beam_pool status` through the Tapis bridge; empty disables the probe)
+  POOL_PROBE     command printing a Beam pool's status JSON, with {endpoint} (default: the
+                 harness's own `beam_pool status`; empty disables the probes)
+  LOCAL_POOL     1 (default) to start a Beam pool on this machine as a failsafe while the Tapis
+                 pool is unreachable, and stop it again when Tapis is back; 0 to only wait
+  LOCAL_WORKERS  workers in that pool, which is also how many jobs run at once on it (default 4)
+  LOCAL_POOL_TOKEN_FILE  its token (default .secrets/local-pool.token, created if missing)
 """
 
 import glob
@@ -74,8 +78,17 @@ STATUS_EVERY = int(os.environ.get("STATUS_EVERY", "30"))
 # command, run the way connect-tapis.sh runs it (the token passed by name, not on the command line).
 POOL_PROBE = os.environ.get("POOL_PROBE", "docker run --rm --network harness-agents -w /opt/beam -e PYTHONPATH=/opt/beam "
                             "-e BEAM_POOL_TOKEN --entrypoint python3 beam-pool:local -m scripts.beam_pool status "
-                            "--endpoint tapis-gateway:9000")
+                            "--endpoint {endpoint}")
 POOL_TOKEN_FILE = Path(os.environ.get("TAPIS_POOL_TOKEN_FILE", EUREKA / ".secrets/tapis-pool.token"))
+# Failsafe: the same Beam pool on this machine (the image and packages the Tapis workers use,
+# so sandboxes attach to either), started while Tapis is unreachable. Its gateway joins
+# harness-agents as `gateway`, which is scripts/run.sh's default endpoint.
+LOCAL_POOL = os.environ.get("LOCAL_POOL", "1") == "1"
+LOCAL_WORKERS = int(os.environ.get("LOCAL_WORKERS", "4"))
+LOCAL_POOL_TOKEN_FILE = Path(os.environ.get("LOCAL_POOL_TOKEN_FILE", HERE / ".secrets/local-pool.token"))
+LOCAL_COMPOSE = ["docker", "compose", "-f", str(EUREKA / "lean-beam/deploy/beam-pool/compose.yaml"),
+                 "-f", str(EUREKA / "harness/deploy/pool-override.yaml")]
+TAPIS_ENDPOINT, LOCAL_ENDPOINT = "tapis-gateway:9000", "gateway:9000"
 # Theorem names go to the harness config; keep them to plain Lean identifiers.
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.!?]*$")
 
@@ -122,7 +135,10 @@ def now() -> str:
 # -- VISTA status ------------------------------------------------------------------------
 
 vista = {"online": None, "detail": "not checked yet", "checked": 0.0, "published": 0.0}
-pool = {"online": None, "detail": "not checked yet", "checked": 0.0, "probing": False}
+pool = {"active": None, "tapis": None, "tapis_detail": "not checked yet", "local": None, "local_detail": "",
+        "checked": 0.0, "probing": False, "local_started": 0.0, "tapis_ok_since": 0.0}
+LOCAL_HOLD = 600  # seconds Tapis must stay reachable before the local pool is stopped
+local_jobs: set[str] = set()  # jobs running on the local pool (its workers are its slots)
 
 
 def probe_vista() -> tuple[bool, str]:
@@ -140,13 +156,14 @@ def probe_vista() -> tuple[bool, str]:
         return False, f"unreachable ({type(error).__name__}: {str(error)[:120]})"
 
 
-def probe_pool() -> tuple[bool, str]:
-    """Does the sandbox pool answer? Its status command prints {"ok": true, ...} when it does."""
+def probe_pool(endpoint: str, token_file: Path) -> tuple[bool, str]:
+    """Does a Beam pool answer? Its status command prints {"ok": true, ...} when it does."""
     if not POOL_PROBE:
         return True, ""
     try:
-        env = {**os.environ, "BEAM_POOL_TOKEN": POOL_TOKEN_FILE.read_text().strip()}
-        result = subprocess.run(POOL_PROBE.split(), capture_output=True, text=True, timeout=45, env=env)
+        env = {**os.environ, "BEAM_POOL_TOKEN": token_file.read_text().strip()}
+        result = subprocess.run(POOL_PROBE.format(endpoint=endpoint).split(), capture_output=True, text=True,
+                                timeout=45, env=env)
         # The status JSON is the last line, on stdout or (for errors) stderr.
         lines = [l for l in (result.stdout + "\n" + result.stderr).splitlines() if l.strip()]
         line = next((l for l in reversed(lines) if l.startswith("{")), lines[-1] if lines else "")
@@ -154,23 +171,88 @@ def probe_pool() -> tuple[bool, str]:
             status = json.loads(line) if line.startswith("{") else {}
         except ValueError:
             status = {}
+        # Errors look like {"ok": false, "error": {...}}; a status has "workers" with "ready" flags.
+        if status.get("ok") is False or "error" in status:
+            error = status.get("error") or {}
+            detail = error.get("message") if isinstance(error, dict) else str(error)
+            return False, detail or "error"
+        workers = status.get("workers")
+        if isinstance(workers, list):
+            ready = sum(1 for w in workers if w.get("ready"))
+            if ready:
+                return True, f"{ready} of {len(workers)} workers ready"
+            return False, f"{len(workers)} workers, none ready" if workers else "no workers"
         if status.get("ok"):
             return True, ""
-        error = status.get("error") or {}
-        detail = error.get("message") if isinstance(error, dict) else str(error)
-        return False, f"sandbox pool: {detail or line or result.stderr.strip()[-160:] or 'no answer'}"
+        return False, (line or result.stderr.strip())[-160:] or "no answer"
     except subprocess.TimeoutExpired:
-        return False, "sandbox pool: status probe timed out"
+        return False, "status probe timed out"
     except Exception as error:
-        return False, f"sandbox pool: {type(error).__name__}: {str(error)[:120]}"
+        return False, f"{type(error).__name__}: {str(error)[:120]}"
+
+
+def local_token() -> str:
+    if not LOCAL_POOL_TOKEN_FILE.exists():
+        import secrets
+        LOCAL_POOL_TOKEN_FILE.parent.mkdir(mode=0o700, exist_ok=True)
+        LOCAL_POOL_TOKEN_FILE.touch(mode=0o600)
+        LOCAL_POOL_TOKEN_FILE.write_text(secrets.token_hex(32) + "\n")
+    return LOCAL_POOL_TOKEN_FILE.read_text().strip()
+
+
+def local_compose(*args: str) -> None:
+    env = {**os.environ, "BEAM_POOL_TOKEN": local_token()}
+    result = subprocess.run([*LOCAL_COMPOSE, *args], capture_output=True, text=True, timeout=600, env=env)
+    if result.returncode:
+        raise RuntimeError(f"docker compose {' '.join(args)}: {result.stderr.strip()[-300:]}")
+
+
+def local_pool_running() -> bool:
+    try:
+        env = {**os.environ, "BEAM_POOL_TOKEN": local_token()}
+        result = subprocess.run([*LOCAL_COMPOSE, "ps", "-q", "--status", "running"], capture_output=True, text=True,
+                                timeout=60, env=env)
+        return bool(result.stdout.strip())
+    except Exception:
+        return False
 
 
 def pool_probe_thread() -> None:
-    online, detail = probe_pool()
-    changed = online != pool["online"]
-    pool.update(online=online, detail=detail, checked=time.time(), probing=False)
-    if changed:
-        print("pool", "online" if online else f"offline: {detail}", flush=True)
+    before = pool["active"]
+    tapis_ok, tapis_detail = probe_pool(TAPIS_ENDPOINT, POOL_TOKEN_FILE)
+    pool.update(tapis=tapis_ok, tapis_detail=tapis_detail)
+    if tapis_ok:
+        active = "tapis"
+        pool["tapis_ok_since"] = pool["tapis_ok_since"] or time.time()
+        # Stop the failsafe pool (this or an earlier worker may have started it) once Tapis has
+        # been back for LOCAL_HOLD and nothing runs on it.
+        if LOCAL_POOL and not local_jobs and time.time() - pool["tapis_ok_since"] >= LOCAL_HOLD and local_pool_running():
+            try:
+                local_compose("stop")
+                pool.update(local=False, local_detail="stopped: Tapis is back")
+                print("local pool stopped: Tapis is back", flush=True)
+            except Exception as error:
+                print("stopping the local pool failed:", error, flush=True)
+        elif LOCAL_POOL and pool["local"] is None and local_pool_running():
+            pool["local"] = True  # found running (started by an earlier worker)
+    elif LOCAL_POOL:
+        pool["tapis_ok_since"] = 0.0
+        if not pool["local"] and time.time() - pool["local_started"] >= 120:
+            pool["local_started"] = time.time()
+            print(f"Tapis pool unreachable ({tapis_detail}); starting the local pool ({LOCAL_WORKERS} workers)", flush=True)
+            try:
+                local_compose("up", "-d", "--scale", f"worker={LOCAL_WORKERS}")
+            except Exception as error:
+                print("starting the local pool failed:", error, flush=True)
+        local_ok, local_detail = probe_pool(LOCAL_ENDPOINT, LOCAL_POOL_TOKEN_FILE)
+        pool.update(local=local_ok, local_detail=local_detail)
+        active = "local" if local_ok else None
+    else:
+        pool["tapis_ok_since"] = 0.0
+        active = None
+    pool.update(active=active, checked=time.time(), probing=False)
+    if active != before:
+        print("sandboxes:", active or f"none (Tapis: {tapis_detail}; local: {pool['local_detail']})", flush=True)
         publish_status()
 
 
@@ -195,15 +277,28 @@ def vista_online() -> bool:
     return bool(vista["online"])
 
 
-def pool_online() -> bool:
-    return pool["online"] is not False  # unknown counts as online until the first probe answers
+def pool_available() -> str | None:
+    """Which pool new jobs go to: 'tapis', 'local' (if it has a free worker), or None (wait)."""
+    if pool["active"] == "local" and len(local_jobs) >= LOCAL_WORKERS:
+        return None
+    return pool["active"]
+
+
+def pool_detail() -> str:
+    if pool["active"] == "tapis":
+        return f"Tapis pool: {pool['tapis_detail']}" + ("; the local failsafe pool is still up" if pool["local"] else "")
+    if pool["active"] == "local":
+        return f"Tapis pool: {pool['tapis_detail']}; running on this server's failsafe pool ({LOCAL_WORKERS} workers)"
+    if pool["checked"] == 0:
+        return "not checked yet"
+    return f"Tapis pool: {pool['tapis_detail']}" + (f"; local pool: {pool['local_detail']}" if LOCAL_POOL else "")
 
 
 def publish_status() -> None:
     try:
         rest("prover_status", "POST", "", {
             "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
-            "pool_online": pool_online(), "pool_detail": pool["detail"] if pool["online"] is False else "",
+            "pool_online": pool["active"] is not None, "pool": pool["active"] or "", "pool_detail": pool_detail(),
             "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", BASE_URL or ""), "model": VISTA_MODEL,
             "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
         }, prefer="resolution=merge-duplicates,return=minimal")
@@ -319,6 +414,9 @@ def claim(online: bool, keys: dict) -> dict | None:
     if not taken:
         return None
     taken[0]["route"] = route
+    taken[0]["pool"] = pool["active"]
+    if taken[0]["pool"] == "local":
+        local_jobs.add(taken[0]["id"])
     return taken[0]
 
 
@@ -364,14 +462,21 @@ def run(job: dict) -> None:
         env.update(BASE_URL=DEEPSEEK["base_url"], API_KEY_FILE=str(key_file), MODEL=model)
     else:
         model = VISTA_MODEL
-    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model})
+    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool")})
+    if job.get("pool") == "local":
+        # scripts/run.sh against the local pool, with the Tapis image and packages (identical).
+        script = EUREKA / "scripts/run.sh"
+        env.update(PACKAGES=str(EUREKA / "pool-packages-tapis"), IMAGE="eureka-tapis:local",
+                   POOL_ENDPOINT=LOCAL_ENDPOINT, POOL_TOKEN_FILE=str(LOCAL_POOL_TOKEN_FILE))
+    else:
+        script = EUREKA / "scripts/run-tapis.sh"
     try:
-        start = subprocess.run([EUREKA / "scripts/run-tapis.sh", problem, out],
-                               capture_output=True, text=True, env=env)
+        start = subprocess.run([script, problem, out], capture_output=True, text=True, env=env)
     finally:
         if key_file:
             key_file.unlink(missing_ok=True)
     if start.returncode:
+        local_jobs.discard(job["id"])
         return finish(job, "failed", start.stdout + start.stderr, usage=usage_record(new_trace_state(), model))
     job["provider"], job["model"] = provider, model
     wait(job, out)
@@ -410,6 +515,7 @@ def wait(job: dict, out: Path) -> None:
                 time.sleep(2)
             break
         time.sleep(5)
+    local_jobs.discard(job["id"])
     read_trace(out / "trace.jsonl", trace)
     usage = usage_record(trace, model)
     winners = glob.glob(str(out / "store/pool-*/results/**/winner/project/Proofs/Solution.lean"),
@@ -452,10 +558,12 @@ def resume(job: dict) -> None:
     attempts = sorted((HERE / "runs" / job["id"]).glob("*/run/pid"))
     if not attempts:
         # Claimed, but the harness never started: run it again.
-        api("PATCH", f"?id=eq.{job['id']}", {"status": "queued", "started_at": None, "provider": None, "model": None})
+        api("PATCH", f"?id=eq.{job['id']}", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
         print("job", job["id"], "requeued (never started)", flush=True)
         return
     print("job", job["id"], "resumed", flush=True)
+    if job.get("pool") == "local":
+        local_jobs.add(job["id"])
     wait(job, attempts[-1].parent)
 
 
@@ -464,6 +572,7 @@ def guarded(action, job: dict) -> None:
     try:
         action(job)
     except Exception as error:
+        local_jobs.discard(job["id"])
         print("job", job["id"], "crashed:", error, flush=True)
         try:
             finish(job, "failed", f"worker error: {error}")
@@ -503,7 +612,7 @@ def main() -> None:
             del active[id]
         job = None
         online = vista_online()
-        if len(active) < MAX_JOBS and pool_online():
+        if len(active) < MAX_JOBS and pool_available():
             try:
                 job = claim(online, usable_keys())
             except Exception as error:  # network blips shouldn't kill the worker
@@ -511,7 +620,7 @@ def main() -> None:
         if not job:
             time.sleep(POLL)
             continue
-        print("job", job["id"], job["theorems"], "via", job["route"][0], flush=True)
+        print("job", job["id"], job["theorems"], "via", job["route"][0], "on", job["pool"], flush=True)
         start(run, job)
 
 

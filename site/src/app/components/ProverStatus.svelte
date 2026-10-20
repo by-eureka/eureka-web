@@ -17,6 +17,7 @@
         if (budget.exhausted) return { tone: "rose", text: `your DeepSeek key: limit reached (${usd(budget.spent)} of ${usd(budget.limit)})` };
         return { tone: "emerald", text: `your DeepSeek key ·${modelKey.key_hint ? ` …${modelKey.key_hint} ·` : ""} ${usd(budget.spent)} of ${usd(budget.limit)} used · ${modelKey.use_when === "always" ? "always used" : "used when VISTA is offline"}` };
     });
+    const failsafe = $derived(state.sandboxes === "local failsafe pool" ? " The Tapis sandbox pool is unreachable, so sandboxes run on this server for now (fewer jobs at once)." : "");
     const summary = $derived.by(() => {
         if (state.kind === "online") return modelKey?.use_when === "always" ? `Your jobs run on your DeepSeek key (${FALLBACK_MODEL_LABEL}); VISTA is available too.` : "Your jobs run on Eureka's VISTA deployment at no cost to you.";
         if (state.kind === "offline") {
@@ -36,10 +37,16 @@
         <span class="size-2 rounded-full {TONE[state.kind]}" aria-hidden="true"></span>{state.label}
         {#if status?.checked_at}<span class="font-normal text-zinc-500" title={state.detail}>checked {ago(status.checked_at, now)}</span>{/if}
     </span>
+    {#if state.sandboxes}
+        <span class="text-zinc-700" aria-hidden="true">·</span>
+        <span class="inline-flex items-center gap-1.5 {state.sandboxes === 'local failsafe pool' ? 'text-amber-300' : 'text-zinc-400'}" title={state.sandboxDetail || ""}>
+            <span class="size-2 rounded-full {state.sandboxes === 'local failsafe pool' ? 'bg-amber-400' : 'bg-emerald-400'}" aria-hidden="true"></span>sandboxes: {state.sandboxes}
+        </span>
+    {/if}
     <span class="text-zinc-700" aria-hidden="true">·</span>
     <span class="inline-flex items-center gap-1.5 {KEY_TEXT[keyState.tone]}">
         <span class="size-2 rounded-full {KEY_DOT[keyState.tone]}" aria-hidden="true"></span>{keyState.text}
     </span>
     <button type="button" onclick={onmanage} class="{small} ml-auto h-6 border border-white/10">{modelKey ? "Manage key" : "Add your DeepSeek key"}</button>
-    <p class="basis-full text-zinc-500">{summary}</p>
+    <p class="basis-full text-zinc-500">{summary}{failsafe}</p>
 </div>

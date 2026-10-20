@@ -107,3 +107,14 @@ create policy "submit own jobs" on public.jobs
 alter table public.prover_status
     add column pool_online boolean not null default true,
     add column pool_detail text not null default '';
+
+-- Which pool the sandboxes ran in: 'tapis', or 'local' (the failsafe pool on the server).
+alter table public.prover_status add column pool text not null default '';
+alter table public.jobs add column pool text check (pool in ('tapis', 'local'));
+drop policy "submit own jobs" on public.jobs;
+create policy "submit own jobs" on public.jobs
+    for insert with check (
+        auth.uid() = user_id and public.may_submit() and status = 'queued'
+        and proof is null and log is null and started_at is null and finished_at is null
+        and provider is null and model is null and usage is null and cost_usd is null and pool is null
+    );

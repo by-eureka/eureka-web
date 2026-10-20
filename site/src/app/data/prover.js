@@ -30,9 +30,10 @@ export function proverState(status, now = Date.now()) {
     if (!status) return { kind: "unknown", label: "Prover status unknown", detail: "The prover has not reported yet." };
     const age = now - new Date(status.worker_alive_at ?? status.checked_at).getTime();
     if (age > 5 * 60 * 1000) return { kind: "down", label: "Prover worker not running", detail: `Last heard from ${Math.round(age / 60000)} min ago.` };
-    if (status.pool_online === false) return { kind: "pool", label: "Sandbox pool unreachable", detail: status.pool_detail || "The Lean sandboxes on Tapis are not answering.", vista: status.vista_online };
-    if (status.vista_online) return { kind: "online", label: "VISTA online", detail: `${status.model || "the model"} on ${status.endpoint || "VISTA"}.` };
-    return { kind: "offline", label: "VISTA offline", detail: status.detail || "The deployment is not answering." };
+    const sandboxes = status.pool === "local" ? "local failsafe pool" : status.pool === "tapis" ? "Tapis pool" : "";
+    if (status.pool_online === false) return { kind: "pool", label: "Sandbox pool unreachable", detail: status.pool_detail || "The Lean sandboxes on Tapis are not answering.", vista: status.vista_online, sandboxes };
+    if (status.vista_online) return { kind: "online", label: "VISTA online", detail: `${status.model || "the model"} on ${status.endpoint || "VISTA"}.`, sandboxes, sandboxDetail: status.pool_detail };
+    return { kind: "offline", label: "VISTA offline", detail: status.detail || "The deployment is not answering.", sandboxes, sandboxDetail: status.pool_detail };
 }
 
 const KEY_COLUMNS = "user_id, provider, key_hint, model, spend_limit_usd, use_when, spent_usd, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, jobs_run, last_used_at, last_error, created_at, updated_at";
