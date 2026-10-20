@@ -746,6 +746,7 @@ def wait(job: dict, out: Path) -> None:
     provider, model = job.get("provider") or "vista", job.get("model")
     metered = provider == DEEPSEEK["provider"]
     started = datetime.fromisoformat(job["started_at"]).timestamp() if job.get("started_at") else time.time()
+    launched = (out / "pid").stat().st_mtime
     deadline = started + JOB_TIMEOUT
     trace = new_trace_state()
     stopped = ""
@@ -764,7 +765,7 @@ def wait(job: dict, out: Path) -> None:
         except Exception as error:
             print("job", job["id"], "live update failed:", error, flush=True)
 
-    while alive(pid):
+    while alive(pid, launched):
         read_trace(out / "trace.jsonl", trace)
         publish()
         if time.time() > deadline:
@@ -784,7 +785,7 @@ def wait(job: dict, out: Path) -> None:
         if stopped:
             print("job", job["id"], stopped, flush=True)
             subprocess.run([EUREKA / "scripts/stop.sh", out])
-            while alive(pid):
+            while alive(pid, launched):
                 time.sleep(2)
             break
         time.sleep(5)
@@ -819,12 +820,20 @@ def wait(job: dict, out: Path) -> None:
             print("job", job["id"], "usage accounting failed:", err, flush=True)
 
 
-def alive(pid: int) -> bool:
-    # The PID must still be a harness, not an unrelated process that reused it.
+EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
+
+
+def alive(pid: int, started: float | None = None) -> bool:
+    """Is the harness run still going? The PID must be a harness process, not an unrelated one
+    that reused the number. Right after launch the PID can still be the backgrounded shell that
+    has not exec'd the binary yet (seen under heavy load), so a young process gets a grace period."""
     try:
-        return b"harness" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
+    if b"harness" in cmdline:
+        return True
+    return started is not None and time.time() - started < EXEC_GRACE
 
 
 def resume(job: dict) -> None:

@@ -107,6 +107,16 @@ class Live(unittest.TestCase):
         self.assertIn("cost_usd", progress)
 
 
+class Alive(unittest.TestCase):
+    def test_grace_for_a_pid_that_has_not_exec_d_yet(self):
+        import time
+        me = os.getpid()  # a python process, not a harness
+        self.assertFalse(worker.alive(me))
+        self.assertTrue(worker.alive(me, time.time()))                       # just launched: still allowed
+        self.assertFalse(worker.alive(me, time.time() - worker.EXEC_GRACE - 1))  # too old to be the launch shell
+        self.assertFalse(worker.alive(2 ** 22 - 1, time.time()))             # no such process
+
+
 class Summaries(unittest.TestCase):
     def test_lean_check(self):
         out = json.dumps([{"command": "#check foo", "success": True, "messages": []},
