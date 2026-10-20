@@ -46,7 +46,9 @@
         if (!source.trim() || detecting) return;
         detecting = true;
         try {
-            const result = await runTool("extract_decls", { content: source, environment: prefs.environment, elaborate_proofs: false });
+            // dependencies_only keeps elaboration (so is_sorry is real) and skips the expensive
+            // pretty-printing; elaborate_proofs=false would report is_sorry=false for every theorem.
+            const result = await runTool("extract_decls", { content: source, environment: prefs.environment, dependencies_only: true });
             const f = fatal(result);
             if (f) { toast(f.message, { tone: "amber" }); return; }
             const found = Object.entries(result.documents ?? {}).filter(([, d]) => (d.kind === "theorem" || d.kind === "lemma") && d.is_sorry).map(([name]) => name);
