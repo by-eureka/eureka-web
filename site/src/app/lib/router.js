@@ -10,6 +10,7 @@ export const BASE = "/app";
 const ROUTES = [
     { name: "workbench", pattern: "/" },
     { name: "prove", pattern: "/prove" },
+    { name: "job", pattern: "/prove/:id" },
     { name: "signin", pattern: "/signin" },
     { name: "runs", pattern: "/runs" },
     { name: "run", pattern: "/runs/:id" },

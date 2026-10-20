@@ -31,6 +31,7 @@ Supabase `jobs` table  <── service key ── worker.py ──> ~/eureka/scr
 | `Caddyfile` | Alternative without Cloudflare (Caddy's own certificate; needs ports 80/443). |
 | `start.sh`, `stop.sh` | Start or stop Caddy, the tunnel and the worker. |
 | `vista.env` | Current Vista `BASE_URL` and `API_KEY_FILE` for the worker. |
+| `schema-live.sql` | Live view of a job: `job_events` (the harness trace, streamed by the worker) and `jobs.progress` (agents, what each is doing, the model's reasoning as it streams, the candidate proof). |
 | `schema-byok.sql` | Bring your own model key: `prover_status` (is VISTA answering), `model_keys` (a user's DeepSeek key, spend limit and usage; the key column is unreadable from the browser) and the usage columns on `jobs`. |
 | `tests/test_worker.py` | Unit tests for the worker's routing, pricing and trace reading. |
 | `.secrets/` | `supabase-service.key`, `supabase-db.password`, `cloudflare-tunnel.token`. Never commit. |
@@ -61,6 +62,14 @@ running job whose estimated cost (DeepSeek's peak list prices, an upper bound) r
 user may also choose "always" to run on their own key even when Vista is up. Other users' jobs
 wait in the queue. Every job records the tokens its harness run used (`jobs.usage`, from the
 trace: totals, turns and per-agent figures), shown under each job.
+
+**Live view.** While a job runs, the worker reads its `trace.jsonl` every 5 s, appends new
+events to `job_events` (long strings trimmed, written solution files kept whole, each model
+turn's reasoning taken from `response-NNNN.json`, Lean tool outputs summarised: which `#check`s
+succeeded, how many errors a `lean_sync` found) and updates `jobs.progress`: every agent and
+subagent with its turn, phase and the tail of what it is streaming (from `stream-NNNN.jsonl`),
+tool counts, and the latest candidate. `/app/prove/<job>` renders this live through Supabase
+realtime: agents, thinking, what worked and what did not, proof versions, and the timeline.
 
 **When the Tapis sandbox pool is unreachable.** The worker probes it every 30 s as well (its
 `beam_pool status`, usable when at least one worker is ready). While it is unreachable the worker

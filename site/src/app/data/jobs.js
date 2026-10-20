@@ -5,7 +5,7 @@ import { db } from "../../lib/supabase.js";
 export async function listJobs(limit = 100) {
     const { data, error } = await db
         .from("jobs")
-        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool")
+        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress")
         .order("created_at", { ascending: false })
         .limit(limit);
     if (error) throw error;
@@ -17,4 +17,62 @@ export function jobElapsed(job) {
     if (!start) return null;
     const end = job.finished_at ? new Date(job.finished_at).getTime() : Date.now();
     return end - start;
+}
+
+const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress";
+
+export async function getJob(id) {
+    const { data, error } = await db.from("jobs").select(JOB_COLUMNS).eq("id", id).maybeSingle();
+    if (error) throw error;
+    return data;
+}
+
+// The harness trace of a job as the worker streamed it (schema-live.sql), in order.
+export async function listJobEvents(jobId) {
+    const { data, error } = await db.from("job_events").select("seq, ts, attempt, event, turn, data").eq("job_id", jobId).order("seq").limit(5000);
+    if (error) throw error;
+    return data ?? [];
+}
+
+// Live updates for one job: its row and new events. Returns the unsubscribe function.
+export function watchJob(jobId, { onJob, onEvent }) {
+    const channel = db.channel(`job-${jobId}`)
+        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` }, (p) => onJob?.(p.new))
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: "job_events", filter: `job_id=eq.${jobId}` }, (p) => onEvent?.(p.new))
+        .subscribe();
+    return () => db.removeChannel(channel);
+}
+
+// One line on what a running job is doing: "turn 3 · thinking for 4.2 min · 2 lean_check".
+export function progressLine(progress, now = Date.now()) {
+    if (!progress) return "";
+    const live = (progress.agents ?? []).filter((a) => a.status === "running");
+    const a = live[0];
+    const parts = [];
+    if (a) {
+        parts.push(`turn ${a.turns || progress.turns || 0}`);
+        const since = a.since ? now - new Date(a.since).getTime() : null;
+        const forHow = since != null && since > 15000 ? ` for ${since >= 60000 ? (since / 60000).toFixed(1) + " min" : Math.round(since / 1000) + " s"}` : "";
+        parts.push(phaseLabel(a) + forHow);
+        if (live.length > 1) parts.push(`${live.length} agents`);
+    }
+    const tools = Object.entries(progress.tools ?? {}).sort((x, y) => y[1] - x[1]).slice(0, 3).map(([n, c]) => `${c} ${n}`);
+    if (tools.length) parts.push(tools.join(", "));
+    return parts.join(" · ");
+}
+
+export function phaseLabel(a) {
+    if (!a) return "";
+    switch (a.phase) {
+        case "thinking": return a.streaming === "reasoning" ? "reasoning" : a.streaming === "answer" ? "writing its answer" : a.streaming === "tool call" ? "preparing a tool call" : "waiting for the model";
+        case "tool": return `running ${a.tool ?? "a tool"}`;
+        case "deciding": return "deciding the next step";
+        case "attaching sandbox": return "attaching a sandbox to the Lean pool";
+        case "starting": return "starting";
+        case "submitted": return "submitted a candidate";
+        case "verifying": return "verifying with Lean";
+        case "retrying": return "retrying the model request";
+        case "error": return "model error";
+        default: return a.phase ?? "";
+    }
 }

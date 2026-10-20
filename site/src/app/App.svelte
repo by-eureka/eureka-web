@@ -17,6 +17,7 @@
         workbench: () => import("./routes/Workbench.svelte"),
         file: () => import("./routes/Workbench.svelte"),
         prove: () => import("./routes/Prove.svelte"),
+        job: () => import("./routes/Job.svelte"),
         signin: () => import("./routes/SignIn.svelte"),
         runs: () => import("./routes/Runs.svelte"),
         run: () => import("./routes/RunDetail.svelte"),
@@ -31,7 +32,7 @@
         project: () => import("./routes/Project.svelte"),
         project_public: () => import("./routes/Project.svelte"),
     };
-    const TITLES = { workbench: "Workbench", file: "Workbench", prove: "Prove with Eureka", signin: "Sign in", runs: "Runs", run: "Run", proofs: "Proofs", files: "Files", environments: "Environments", docs: "Docs", doc: "Docs", status: "Status", api: "API", projects: "Projects", project: "Project", project_public: "Project" };
+    const TITLES = { workbench: "Workbench", file: "Workbench", prove: "Prove with Eureka", job: "Job", signin: "Sign in", runs: "Runs", run: "Run", proofs: "Proofs", files: "Files", environments: "Environments", docs: "Docs", doc: "Docs", status: "Status", api: "API", projects: "Projects", project: "Project", project_public: "Project" };
 
     let route = $state({ name: "workbench", params: {}, path: "/", search: "", hash: "" });
     let Route = $state(null);

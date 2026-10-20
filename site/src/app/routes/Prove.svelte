@@ -12,7 +12,7 @@
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
     import { declaredTheorems, parseNames, problems, EXAMPLE, MAX_NAMES } from "../../lib/lean.js";
-    import { listJobs, jobElapsed } from "../data/jobs.js";
+    import { listJobs, jobElapsed, progressLine } from "../data/jobs.js";
     import { getProverStatus, watchProverStatus, getModelKey, usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import ProverStatus from "../components/ProverStatus.svelte";
     import ModelKey from "../components/ModelKey.svelte";
@@ -146,7 +146,7 @@
 
     onMount(() => {
         loadCatalog();
-        const tick = setInterval(() => (now = Date.now()), 30000);
+        const tick = setInterval(() => (now = Date.now()), 5000);
         let channel = null;
         loadProverStatus();
         const unwatch = watchProverStatus(loadProverStatus);
@@ -273,6 +273,9 @@
                                 <p class="mt-1 text-xs text-zinc-500" title={when(job.created_at)}>
                                     Submitted {ago(job.created_at, now)}{#if job.status === "running"} · running for {elapsed(job)}{/if}{#if job.finished_at} · took {elapsed(job)}{/if}{#if job.provider} · <span class={job.provider === "deepseek" ? "text-sky-300" : ""} title={job.model ?? ""}>{providerLabel(job)}</span>{/if}{#if job.pool === "local"} · <span class="text-amber-300" title="The Tapis sandbox pool was unreachable; the sandboxes ran on the server's failsafe pool">local sandboxes</span>{/if}
                                 </p>
+                                {#if job.status === "running" && job.progress}
+                                    <p class="mt-0.5 text-xs text-sky-200/90" title="What the agent is doing">{progressLine(job.progress, now) || "starting"}</p>
+                                {/if}
                                 {#if job.usage}
                                     <p class="mt-0.5 text-xs text-zinc-500" title="Tokens used by the harness run">
                                         {usageLine(job.usage)}{#if job.provider === "deepseek"} · <span class="text-zinc-300">{usd(job.cost_usd ?? job.usage.cost_usd, 4)}</span>{/if}
@@ -288,6 +291,7 @@
                                     </div>
                                 {/if}
                                 <div class="mt-2 flex flex-wrap items-center gap-1">
+                                    {#if job.status !== "queued"}<a href={href("job", { id: job.id })} class="{small} {job.status === 'running' ? 'text-sky-200' : ''}">{job.status === "running" ? "Watch live" : "What the agent did"}</a>{/if}
                                     <button type="button" onclick={() => openInWorkbench(job)} class={small}>Open in workbench</button>
                                     {#if job.proof}<button type="button" onclick={() => verify(job)} class={small} title="Run verify_proof with the statement and this proof">Verify</button>{/if}
                                     <button type="button" onclick={() => useAgain(job)} class={small}>Edit and submit again</button>

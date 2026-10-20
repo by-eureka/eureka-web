@@ -13,7 +13,7 @@
 
     const NAV = [
         ["workbench", "Workbench", ["workbench", "file"]],
-        ["prove", "Prove", ["prove"]],
+        ["prove", "Prove", ["prove", "job"]],
         ["runs", "Runs", ["runs", "run"]],
         ["proofs", "Proofs", ["proofs"]],
         ["files", "Files", ["files"]],
@@ -24,7 +24,7 @@
         ["api", "API", ["api"]],
     ];
     const current = (names) => names.includes(route.name);
-    const CRUMB = { workbench: "Workbench", file: "Workbench", prove: "Prove", signin: "Sign in", runs: "Runs", run: "Runs", proofs: "Proofs", files: "Files", projects: "Projects", project: "Projects", project_public: "Project", environments: "Environments", docs: "Docs", doc: "Docs", status: "Status", api: "API", notfound: "Not found" };
+    const CRUMB = { workbench: "Workbench", file: "Workbench", prove: "Prove", job: "Prove", signin: "Sign in", runs: "Runs", run: "Runs", proofs: "Proofs", files: "Files", projects: "Projects", project: "Projects", project_public: "Project", environments: "Environments", docs: "Docs", doc: "Docs", status: "Status", api: "API", notfound: "Not found" };
     const crumb = $derived(CRUMB[route.name] ?? "Workbench");
     const onWorkbench = $derived(route.name === "workbench" || route.name === "file");
 </script>

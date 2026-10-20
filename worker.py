@@ -19,6 +19,9 @@ Where a job's model requests go:
     cost (DeepSeek's peak list prices) would cross it. With VISTA offline, jobs of users without
     a usable key simply wait in the queue.
 Every finished job records the tokens its harness run used (`jobs.usage`, from the trace).
+While a job runs, the trace's events are streamed into `job_events` and a summary of the
+current state (turn, what the agent is doing, candidate proof) into `jobs.progress`, both
+live on the site (schema-live.sql).
 
 Restarting the worker is safe: each harness run is its own background process,
 and on start-up the worker picks back up every job still marked running. Runs
@@ -350,8 +353,128 @@ def cost_usd(usage: dict, model: str) -> float:
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens")
 
 
+EVENT_SKIP = {"request_start", "request_end"}   # per-try plumbing; retries and errors are kept
+TRIM = {"text": 4000, "arguments": 6000, "output": 6000, "detail": 4000, "last_message": 2000,
+        "note": 2000, "error": 2000, "reason": 1000, "from": 1000, "to": 1000}
+CANDIDATE_LIMIT = 40000
+
+
 def new_trace_state() -> dict:
-    return {"offset": 0, "usage": dict.fromkeys(USAGE_KEYS, 0), "turns": 0, "attempts": [], "run_end": None}
+    return {"offset": 0, "seq": 0, "usage": dict.fromkeys(USAGE_KEYS, 0), "turns": 0, "attempts": [],
+            "run_end": None, "pending": [], "agents": {}, "tools": {}, "last_text": "", "candidate": None,
+            "candidate_at": None, "last_ts": None}
+
+
+def iso_ms(ts_ms) -> str:
+    return datetime.fromtimestamp(int(ts_ms) / 1000, timezone.utc).isoformat()
+
+
+def normalize_event(seq: int, event: dict) -> dict:
+    """A job_events row: the trace event minus paths, long strings trimmed."""
+    data = {k: v for k, v in event.items()
+            if k not in ("event", "attempt", "ts_ms", "turn", "artifacts", "request", "candidate")}
+    for key, limit in TRIM.items():
+        value = data.get(key)
+        if isinstance(value, str) and len(value) > limit:
+            data[key] = value[:limit] + f"… [{len(value)} chars]"
+    return {"seq": seq, "ts": iso_ms(event.get("ts_ms") or 0), "attempt": event.get("attempt"),
+            "event": event["event"], "turn": event.get("turn"), "data": data}
+
+
+def tool_summary(name: str, arguments: str, output: str) -> dict | None:
+    """What a tool call found, structured for the live view (the raw output may be trimmed)."""
+    try:
+        if name == "lean_check":
+            results = json.loads(output or "[]")
+            commands = []
+            for r in results if isinstance(results, list) else []:
+                msgs = r.get("messages") or []
+                errors = [m.get("text", "")[:400] for m in msgs if m.get("severity") == "error"]
+                commands.append({"command": str(r.get("command", ""))[:300], "success": bool(r.get("success")), "errors": errors[:3]})
+            return {"commands": commands[:40], "succeeded": sum(c["success"] for c in commands), "total": len(commands)}
+        if name == "lean_sync":
+            r = json.loads(output or "{}")
+            counts = (r.get("diagnostics") or {}).get("counts") or {}
+            diags = [{"line": (d.get("range") or {}).get("start", {}).get("line"), "severity": d.get("severity"),
+                      "message": str(d.get("message", ""))[:400]}
+                     for d in ((r.get("readiness") or {}).get("blocking_diagnostics") or [])]
+            return {"errors": counts.get("error", 0), "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
+                    "path": r.get("path"), "diagnostics": diags[:20]}
+        if name == "shell":
+            m = re.search(r"--- exit status: (\d+) ---", output or "")
+            return {"exit": int(m.group(1)) if m else None, "command": str(json.loads(arguments or "{}").get("command", ""))[:400]}
+        if name == "write_file":
+            args = json.loads(arguments or "{}")
+            content = args.get("content") if isinstance(args.get("content"), str) else ""
+            return {"path": args.get("path"), "bytes": len(content.encode()), "sorries": len(re.findall(r"\bsorry\b", content)),
+                     "lines": content.count("\n") + 1 if content else 0}
+    except (ValueError, AttributeError, TypeError):
+        return None
+    return None
+
+
+def turn_reasoning(agent: dict, turn) -> str | None:
+    """The model's reasoning for a completed turn, from the saved response-NNNN.json."""
+    try:
+        if not agent or not agent.get("artifacts") or not turn:
+            return None
+        path = Path(agent["artifacts"]) / f"response-{int(turn):04d}.json"
+        if not path.is_file():
+            return None
+        items = json.load(path.open()).get("items") or []
+        texts = [c.get("text", "") for it in items if it.get("type") == "reasoning" for c in (it.get("content") or []) if isinstance(c, dict)]
+        text = "\n".join(t for t in texts if t)
+        return text or None
+    except (OSError, ValueError):
+        return None
+
+
+def note_event(state: dict, event: dict) -> None:
+    """Fold one event into the live summary (agents, current activity, candidate proof)."""
+    kind, attempt, ts = event.get("event"), event.get("attempt"), event.get("ts_ms")
+    state["last_ts"] = ts
+    if attempt and attempt != "harness":
+        agent = state["agents"].setdefault(attempt, {"label": attempt, "role": "", "status": "running", "turns": 0,
+                                                     "started": ts, "ended": None, "phase": "starting", "since": ts,
+                                                     "tool": None, "artifacts": None, "usage": dict.fromkeys(USAGE_KEYS, 0)})
+    else:
+        agent = None
+    if kind == "attempt_start" and agent:
+        agent.update(label=event.get("label") or attempt, role=event.get("role") or "", artifacts=event.get("artifacts"),
+                     phase="attaching sandbox", since=ts)
+    elif kind == "model_start" and agent:
+        agent.update(phase="thinking", since=ts, tool=None, turns=max(agent["turns"], int(event.get("turn") or 0)))
+    elif kind == "model" and agent:
+        for k in USAGE_KEYS:
+            agent["usage"][k] += int((event.get("usage") or {}).get(k, 0))
+        agent.update(phase="deciding", since=ts)
+        if event.get("text"):
+            state["last_text"] = event["text"][:2000]
+    elif kind == "tool_start" and agent:
+        name = event.get("name") or "tool"
+        agent.update(phase="tool", tool=name, since=ts)
+        state["tools"][name] = state["tools"].get(name, 0) + 1
+        if name == "write_file":
+            try:
+                args = json.loads(event.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            if str(args.get("path", "")).endswith("Solution.lean") and isinstance(args.get("content"), str):
+                state["candidate"] = args["content"][:CANDIDATE_LIMIT]
+                state["candidate_at"] = iso_ms(ts)
+    elif kind == "tool" and agent:
+        agent.update(phase="thinking", tool=None, since=ts)
+    elif kind == "submit" and agent:
+        agent.update(phase="submitted", since=ts)
+    elif kind == "verification_start" and agent:
+        agent.update(phase="verifying", since=ts)
+    elif kind == "attempt_end" and agent:
+        agent.update(status=event.get("status") or "finished", phase=event.get("status") or "finished", since=ts,
+                     ended=ts, turns=event.get("turns") or agent["turns"])
+    elif kind == "agent_error" and agent:
+        agent.update(phase="error", since=ts)
+    elif kind == "request_retry" and agent:
+        agent.update(phase="retrying", since=ts)
 
 
 def read_trace(path: Path, state: dict) -> dict:
@@ -364,11 +487,34 @@ def read_trace(path: Path, state: dict) -> dict:
             if not line.endswith(b"\n"):
                 break
             state["offset"] += len(line)
+            state["seq"] += 1
             try:
                 event = json.loads(line)
             except ValueError:
                 continue
             kind = event.get("event")
+            note_event(state, event)
+            if kind not in EVENT_SKIP:
+                row = normalize_event(state["seq"], event)
+                if kind == "tool":
+                    summary = tool_summary(event.get("name") or "", event.get("arguments") or "", event.get("output") or "")
+                    if summary is not None:
+                        row["data"]["summary"] = summary
+                elif event.get("name") == "write_file" and kind in ("tool_start", "tool"):
+                    # The arguments are trimmed above; keep the written file itself (the proof as
+                    # it evolves) whole, within CANDIDATE_LIMIT.
+                    row["data"]["summary"] = tool_summary("write_file", event.get("arguments") or "", "")
+                    try:
+                        content = json.loads(event.get("arguments") or "{}").get("content")
+                        if isinstance(content, str):
+                            row["data"]["content"] = content[:CANDIDATE_LIMIT]
+                    except ValueError:
+                        pass
+                elif kind == "model":
+                    reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), event.get("turn"))
+                    if reasoning:
+                        row["data"]["reasoning"] = reasoning[:20000] + (f"\n… [{len(reasoning)} chars in all]" if len(reasoning) > 20000 else "")
+                state["pending"].append(row)
             if kind == "model":
                 state["turns"] += 1
                 for k in USAGE_KEYS:
@@ -391,6 +537,81 @@ def usage_record(state: dict, model: str | None) -> dict:
         record["cost_usd"] = round(cost_usd(record, model), 6)
         record["pricing"] = PRICING_NOTE
     return record
+
+
+def stream_activity(agent: dict) -> dict:
+    """What the model has streamed so far in the current turn: the newest stream-NNNN.jsonl in
+    the attempt's artifacts (bytes, and whether the last delta was reasoning or output text)."""
+    out = {}
+    try:
+        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
+        if not arts or not arts.is_dir():
+            return out
+        streams = sorted(arts.glob("stream-*.jsonl"))
+        if not streams:
+            return out
+        latest = streams[-1]
+        size = latest.stat().st_size
+        out = {"stream_bytes": size, "stream_turn": int(latest.stem.split("-")[-1])}
+        with latest.open("rb") as f:
+            f.seek(max(size - 65536, 0))
+            tail = f.read().decode("utf-8", "replace")
+        lines = tail.splitlines()[1:] if size > 65536 else tail.splitlines()
+        text, last_type = [], ""
+        for line in lines:
+            try:
+                data = json.loads(json.loads(line).get("data") or "{}")
+            except ValueError:
+                continue
+            kind = data.get("type", "")
+            if kind.endswith(".delta"):
+                last_type = kind
+            if kind == "response.reasoning_text.delta":
+                text.append(data.get("delta", ""))
+            elif kind == "response.output_text.delta":
+                text.append(data.get("delta", ""))
+        if "reasoning_text" in last_type:
+            out["streaming"] = "reasoning"
+        elif "output_text" in last_type:
+            out["streaming"] = "answer"
+        elif "function_call_arguments" in last_type:
+            out["streaming"] = "tool call"
+        joined = "".join(text)
+        if joined:
+            out["thinking"] = joined[-1500:]
+    except OSError:
+        pass
+    return out
+
+
+def progress_record(state: dict, model: str | None) -> dict:
+    """jobs.progress: the live summary the site renders."""
+    agents = []
+    for attempt, a in state["agents"].items():
+        row = {"attempt": attempt, "label": a["label"], "role": a["role"], "status": a["status"], "turns": a["turns"],
+               "phase": a["phase"], "since": iso_ms(a["since"]) if a["since"] else None, "tool": a["tool"],
+               "started": iso_ms(a["started"]) if a["started"] else None, "ended": iso_ms(a["ended"]) if a["ended"] else None,
+               "usage": a["usage"]}
+        if a["status"] == "running" and a["phase"] == "thinking":
+            row.update(stream_activity(a))
+        agents.append(row)
+    usage = {k: int(state["usage"].get(k, 0)) for k in USAGE_KEYS}
+    record = {"updated_at": now(), "turns": state["turns"], "usage": usage, "tools": state["tools"],
+              "agents": agents, "last_text": state["last_text"], "candidate": state["candidate"],
+              "candidate_at": state["candidate_at"], "events": state["seq"],
+              "last_event_at": iso_ms(state["last_ts"]) if state["last_ts"] else None}
+    if model in PRICING:
+        record["cost_usd"] = round(cost_usd(usage, model), 6)
+    return record
+
+
+def push_events(job: dict, state: dict) -> None:
+    """Append the trace events read since the last call to job_events (idempotent by seq)."""
+    if not state["pending"]:
+        return
+    rows = [{"job_id": job["id"], **e} for e in state["pending"]]
+    rest("job_events", "POST", "?on_conflict=job_id,seq", rows, prefer="resolution=merge-duplicates,return=minimal")
+    state["pending"] = []
 
 
 # -- Jobs --------------------------------------------------------------------------------
@@ -492,8 +713,23 @@ def wait(job: dict, out: Path) -> None:
     trace = new_trace_state()
     stopped = ""
     budget_checked = 0.0
+    last_progress = None
+
+    def publish() -> None:
+        nonlocal last_progress
+        try:
+            push_events(job, trace)
+            progress = progress_record(trace, model)
+            key = json.dumps({k: v for k, v in progress.items() if k != "updated_at"}, sort_keys=True)
+            if key != last_progress:
+                api("PATCH", f"?id=eq.{job['id']}", {"progress": progress})
+                last_progress = key
+        except Exception as error:
+            print("job", job["id"], "live update failed:", error, flush=True)
+
     while alive(pid):
         read_trace(out / "trace.jsonl", trace)
+        publish()
         if time.time() > deadline:
             stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
         elif metered and time.time() - budget_checked >= 30:
@@ -517,6 +753,7 @@ def wait(job: dict, out: Path) -> None:
         time.sleep(5)
     local_jobs.discard(job["id"])
     read_trace(out / "trace.jsonl", trace)
+    publish()
     usage = usage_record(trace, model)
     winners = glob.glob(str(out / "store/pool-*/results/**/winner/project/Proofs/Solution.lean"),
                         recursive=True)

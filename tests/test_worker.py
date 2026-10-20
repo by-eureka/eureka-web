@@ -74,6 +74,63 @@ class Pricing(unittest.TestCase):
         self.assertEqual(worker.cost_usd({"input_tokens": 10}, "DeepSeek-V4.1-Flash"), 0.0)
 
 
+class Live(unittest.TestCase):
+    def test_events_are_trimmed_and_numbered(self):
+        state = worker.new_trace_state()
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "trace.jsonl"
+            big = "x" * 10000
+            events = [
+                {"event": "attempt_start", "attempt": "a1", "label": "agent-1", "role": "Lead", "ts_ms": 1000, "artifacts": d},
+                {"event": "request_start", "attempt": "a1", "try": 1, "ts_ms": 1001},
+                {"event": "model_start", "attempt": "a1", "turn": 1, "ts_ms": 1002, "request": "/x"},
+                {"event": "model", "attempt": "a1", "turn": 1, "ts_ms": 2000, "text": big, "usage": {"input_tokens": 5, "cached_input_tokens": 0, "output_tokens": 2, "reasoning_tokens": 0}},
+                {"event": "tool_start", "attempt": "a1", "name": "write_file", "call_id": "c1", "ts_ms": 2100,
+                 "arguments": json.dumps({"path": "Proofs/Solution.lean", "content": "theorem t : True := trivial"})},
+                {"event": "tool", "attempt": "a1", "name": "write_file", "call_id": "c1", "ts_ms": 2200, "error": False, "ms": 1, "output": "ok"},
+                {"event": "tool_start", "attempt": "a1", "name": "lean_check", "call_id": "c2", "ts_ms": 2300, "arguments": "{}"},
+            ]
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            worker.read_trace(path, state)
+        kinds = [e["event"] for e in state["pending"]]
+        self.assertNotIn("request_start", kinds)
+        self.assertEqual([e["seq"] for e in state["pending"]], [1, 3, 4, 5, 6, 7])
+        model = next(e for e in state["pending"] if e["event"] == "model")
+        self.assertTrue(model["data"]["text"].endswith("[10000 chars]"))
+        self.assertNotIn("request", next(e for e in state["pending"] if e["event"] == "model_start")["data"])
+        progress = worker.progress_record(state, "deepseek-flash")
+        agent = progress["agents"][0]
+        self.assertEqual((agent["label"], agent["role"], agent["phase"], agent["tool"], agent["turns"]), ("agent-1", "Lead", "tool", "lean_check", 1))
+        self.assertEqual(progress["candidate"], "theorem t : True := trivial")
+        self.assertEqual(progress["tools"], {"write_file": 1, "lean_check": 1})
+        self.assertEqual(progress["events"], 7)
+        self.assertIn("cost_usd", progress)
+
+
+class Summaries(unittest.TestCase):
+    def test_lean_check(self):
+        out = json.dumps([{"command": "#check foo", "success": True, "messages": []},
+                          {"command": "#check bar", "success": False, "messages": [{"severity": "error", "text": "unknown identifier 'bar'"}]}])
+        s = worker.tool_summary("lean_check", "{}", out)
+        self.assertEqual((s["succeeded"], s["total"]), (1, 2))
+        self.assertEqual(s["commands"][1]["errors"], ["unknown identifier 'bar'"])
+
+    def test_lean_sync(self):
+        out = json.dumps({"path": "Proofs/Solution.lean", "diagnostics": {"counts": {"error": 2, "warning": 1, "total": 3}},
+                          "readiness": {"blocking_diagnostics": [{"message": "Type mismatch", "severity": "error", "range": {"start": {"line": 47, "character": 4}}}]}})
+        s = worker.tool_summary("lean_sync", "{}", out)
+        self.assertEqual((s["errors"], s["warnings"]), (2, 1))
+        self.assertEqual(s["diagnostics"][0]["line"], 47)
+
+    def test_shell_and_write(self):
+        self.assertEqual(worker.tool_summary("shell", json.dumps({"command": "ls"}), "x\n--- exit status: 0 ---")["exit"], 0)
+        w = worker.tool_summary("write_file", json.dumps({"path": "Proofs/Solution.lean", "content": "a := by\n  sorry\nb := sorry"}), "")
+        self.assertEqual((w["sorries"], w["lines"]), (2, 3))
+
+    def test_bad_output_is_tolerated(self):
+        self.assertIsNone(worker.tool_summary("lean_check", "{}", "not json"))
+
+
 class Trace(unittest.TestCase):
     def events(self):
         u = lambda i, c, o, r: {"input_tokens": i, "cached_input_tokens": c, "output_tokens": o, "reasoning_tokens": r}
