@@ -12,7 +12,10 @@ Uses only the standard library.
 Where a job's model requests go:
   * VISTA (BASE_URL, API_KEY_FILE) when the deployment answers; the worker probes it every
     STATUS_EVERY seconds and publishes the result in the `prover_status` table (the site's
-    status bar).
+    status bar). When that port stops answering (it moves whenever the deployment restarts),
+    VISTA through TACC's LiteLLM gateway (LITELLM_URL), which needs a Tapis token: the worker
+    keeps one for TAPIS_SERVICE_USER, refreshed from the refresh token that person's
+    "Sign in with Tapis" stored (tapis_auth.py).
   * DeepSeek's public API with the user's own key (table `model_keys`, schema-byok.sql) when
     VISTA is offline, or always if the user chose so. The user's spend limit is enforced: a job
     is not started once the limit is reached, and a running job is stopped when its estimated
@@ -35,6 +38,10 @@ Settings (environment):
   BASE_URL       required: the current Vista endpoint (start.sh reads it from vista.env)
   API_KEY_FILE   required: that deployment's API key file (also from vista.env)
   MODEL          the model served on Vista (default DeepSeek-V4.1-Flash, as run-tapis.sh)
+  LITELLM_URL    TACC's LiteLLM gateway (default https://litellm.pods.craftlab.tapis.io/v1)
+  LITELLM_MODEL  VISTA's model there (default vista-gh-DeepSeek-V4.1-Flash-1017)
+  TAPIS_SERVICE_USER  the Tapis username whose token the worker uses for the gateway; that
+                 person signs in to the site with Tapis once. Unset: no gateway fallback
   MAX_JOBS       jobs running at once (default 16; the Tapis pool has 16 slots)
   MAX_TURNS      per agent (default 100)
   JOB_TIMEOUT    seconds before a run is stopped (default 7200)
@@ -66,6 +73,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import tapis_auth
+
 HERE = Path(__file__).resolve().parent
 EUREKA = Path(os.environ.get("EUREKA_ROOT", Path.home() / "eureka")).resolve()
 REST = os.environ.get("SUPABASE_URL", "https://oqbbhjzhxcjpbaajvvzn.supabase.co").rstrip("/") + "/rest/v1/"
@@ -75,6 +84,9 @@ SERVICE_KEY_FILE = Path(os.environ.get("SUPABASE_SERVICE_KEY_FILE", HERE / ".sec
 BASE_URL = os.environ.get("BASE_URL")
 API_KEY_FILE = os.environ.get("API_KEY_FILE")
 VISTA_MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash")
+LITELLM_URL = os.environ.get("LITELLM_URL", "https://litellm.pods.craftlab.tapis.io/v1").rstrip("/")
+LITELLM_MODEL = os.environ.get("LITELLM_MODEL", "vista-gh-DeepSeek-V4.1-Flash-1017")
+TAPIS_SERVICE_USER = os.environ.get("TAPIS_SERVICE_USER", "")
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "16"))
 MAX_TURNS = os.environ.get("MAX_TURNS", "100")
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "7200"))
@@ -143,7 +155,8 @@ def now() -> str:
 
 # -- VISTA status ------------------------------------------------------------------------
 
-vista = {"online": None, "detail": "not checked yet", "checked": 0.0, "published": 0.0}
+# via: "direct" (BASE_URL) or "litellm" (the gateway, with a Tapis token)
+vista = {"online": None, "via": "", "detail": "not checked yet", "checked": 0.0, "published": 0.0}
 pool = {"active": None, "tapis": None, "tapis_detail": "not checked yet", "local": None, "local_detail": "",
         "checked": 0.0, "probing": False, "local_started": 0.0, "tapis_ok_since": 0.0}
 LOCAL_HOLD = 600  # seconds Tapis must stay reachable before the local pool is stopped
@@ -151,19 +164,58 @@ local_jobs: set[str] = set()  # jobs running on the local pool (its workers are 
 retrieval = {"on": False, "detail": "not checked yet", "checked": 0.0}
 
 
-def probe_vista() -> tuple[bool, str]:
-    """Does the VISTA deployment answer? GET /models with its key, a few seconds at most."""
+def probe_models(base_url: str, key: str) -> tuple[bool, str]:
+    """Does an OpenAI-style endpoint answer? GET /models with its key, a few seconds at most."""
     try:
-        request = urllib.request.Request(BASE_URL.rstrip("/") + "/models",
-                                         headers={"Authorization": "Bearer " + Path(API_KEY_FILE).read_text().strip()})
+        request = urllib.request.Request(base_url.rstrip("/") + "/models", headers={"Authorization": "Bearer " + key})
         with urllib.request.urlopen(request, timeout=8) as response:
             if response.status == 200:
                 return True, ""
-            return False, f"HTTP {response.status} from the deployment"
+            return False, f"HTTP {response.status}"
     except urllib.error.HTTPError as error:
-        return False, f"HTTP {error.code} from the deployment"
+        return False, f"HTTP {error.code}"
     except Exception as error:
         return False, f"unreachable ({type(error).__name__}: {str(error)[:120]})"
+
+
+def gateway_token(valid_for: int = 0) -> str | None:
+    """The Tapis access token for the LiteLLM gateway, valid `valid_for` seconds more."""
+    if not TAPIS_SERVICE_USER:
+        return None
+    try:
+        return tapis_auth.refresh_access(TAPIS_SERVICE_USER, valid_for)
+    except Exception as error:
+        print("tapis token for the gateway failed:", error, flush=True)
+        return None
+
+
+tapis_kept = {"at": 0.0}
+TAPIS_KEEP = 86400  # refresh the gateway's token daily, so its refresh token (a year, renewed
+                    # on each refresh) never lapses and a revoked one shows up in the log early
+
+
+def keep_tapis_token() -> None:
+    if not TAPIS_SERVICE_USER or time.time() - tapis_kept["at"] < TAPIS_KEEP:
+        return
+    tapis_kept["at"] = time.time()
+    if gateway_token(10**9) is None:  # longer than any access token: always refreshes
+        print(f"tapis: no usable refresh token for {TAPIS_SERVICE_USER}; they must sign in with Tapis again",
+              flush=True)
+
+
+def probe_vista() -> tuple[bool, str, str]:
+    """(online, via, detail): the deployment's own port first, then the LiteLLM gateway."""
+    online, detail = probe_models(BASE_URL, Path(API_KEY_FILE).read_text().strip())
+    if online:
+        return True, "direct", ""
+    detail = f"port: {detail}"
+    if not TAPIS_SERVICE_USER:
+        return False, "", detail
+    token = gateway_token()
+    if not token:
+        return False, "", detail + f"; gateway: no Tapis token ({TAPIS_SERVICE_USER} must sign in with Tapis)"
+    online, gateway = probe_models(LITELLM_URL, token)
+    return (True, "litellm", "") if online else (False, "", detail + f"; gateway: {gateway}")
 
 
 def probe_pool(endpoint: str, token_file: Path) -> tuple[bool, str]:
@@ -286,13 +338,14 @@ def refresh_status() -> None:
     """Probe VISTA (inline, a few seconds at most) and the pool (in a thread) every
     STATUS_EVERY seconds; publish prover_status on change and at least once a minute."""
     if time.time() - vista["checked"] >= STATUS_EVERY:
-        online, detail = probe_vista()
-        changed = online != vista["online"]
-        vista.update(online=online, detail=detail, checked=time.time())
+        online, via, detail = probe_vista()
+        changed = online != vista["online"] or via != vista["via"]
+        vista.update(online=online, via=via, detail=detail, checked=time.time())
         if changed:
-            print("vista", "online" if online else f"offline: {detail}", flush=True)
+            print("vista", f"online ({via})" if online else f"offline: {detail}", flush=True)
         if changed or time.time() - vista["published"] >= 60:
             publish_status()
+    keep_tapis_token()
     if not pool["probing"] and time.time() - pool["checked"] >= STATUS_EVERY:
         pool["probing"] = True
         threading.Thread(target=pool_probe_thread, daemon=True).start()
@@ -333,7 +386,8 @@ def publish_status() -> None:
             "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
             "pool_online": pool["active"] is not None, "pool": pool["active"] or "", "pool_detail": pool_detail(),
             "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"],
-            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", BASE_URL or ""), "model": VISTA_MODEL,
+            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", (LITELLM_URL if vista["via"] == "litellm" else BASE_URL) or ""),
+            "model": LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL, "vista_via": vista["via"],
             "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
         }, prefer="resolution=merge-duplicates,return=minimal")
         vista["published"] = time.time()
@@ -721,6 +775,17 @@ def run(job: dict) -> None:
         key_file.write_text(key["api_key"])
         model = key.get("model") or DEEPSEEK["model"]
         env.update(BASE_URL=DEEPSEEK["base_url"], API_KEY_FILE=str(key_file), MODEL=model)
+    elif vista["via"] == "litellm":
+        # Through the gateway: a Tapis access token that outlives the run, handed over the same
+        # way (the harness sends it as `Authorization: Bearer`, which the gateway accepts).
+        token = gateway_token(JOB_TIMEOUT + 900)
+        if not token:
+            return finish(job, "failed", "VISTA's gateway needs a Tapis token and none could be refreshed")
+        key_file = base / ".model-key"
+        key_file.touch(mode=0o600)
+        key_file.write_text(token)
+        model = LITELLM_MODEL
+        env.update(BASE_URL=LITELLM_URL, API_KEY_FILE=str(key_file), MODEL=model)
     else:
         model = VISTA_MODEL
     api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"),

@@ -26,6 +26,8 @@ start() {  # name command...
 
 start caddy caddy run --config Caddyfile.local --adapter caddyfile
 start tunnel cloudflared tunnel --config cloudflared.yml run
+# Sign in with Tapis (OAuth2 with TACC); /auth/tapis/* in Caddyfile.local.
+start auth python3 -u tapis_auth.py
 # The worker drives the harness, whose sandboxes need Docker. A shell opened
 # before joining the docker group needs sg, which must record the worker's own
 # PID so stop.sh can stop it.

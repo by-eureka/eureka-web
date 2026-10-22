@@ -178,5 +178,54 @@ class Trace(unittest.TestCase):
         self.assertEqual(state["turns"], 0)
 
 
+class Gateway(unittest.TestCase):
+    """VISTA: the deployment's own port first, then the LiteLLM gateway with a Tapis token."""
+
+    def setUp(self):
+        self.saved = (worker.probe_models, worker.gateway_token, worker.TAPIS_SERVICE_USER, worker.API_KEY_FILE)
+        key = tempfile.NamedTemporaryFile("w", delete=False)
+        key.write("k")
+        key.close()
+        worker.API_KEY_FILE = key.name
+        self.calls = []
+
+    def tearDown(self):
+        worker.probe_models, worker.gateway_token, worker.TAPIS_SERVICE_USER, worker.API_KEY_FILE = self.saved
+
+    def probe(self, answers):
+        def fake(url, key):
+            self.calls.append((url, key))
+            return answers[url]
+        worker.probe_models = fake
+
+    def test_direct_first(self):
+        self.probe({worker.BASE_URL: (True, "")})
+        worker.TAPIS_SERVICE_USER = "op"
+        self.assertEqual(worker.probe_vista(), (True, "direct", ""))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_gateway_when_port_down(self):
+        self.probe({worker.BASE_URL: (False, "HTTP 502"), worker.LITELLM_URL: (True, "")})
+        worker.TAPIS_SERVICE_USER = "op"
+        worker.gateway_token = lambda valid_for=0: "jwt"
+        self.assertEqual(worker.probe_vista(), (True, "litellm", ""))
+        self.assertEqual(self.calls[-1], (worker.LITELLM_URL, "jwt"))
+
+    def test_no_gateway_without_service_user(self):
+        self.probe({worker.BASE_URL: (False, "HTTP 502")})
+        worker.TAPIS_SERVICE_USER = ""
+        online, via, detail = worker.probe_vista()
+        self.assertFalse(online)
+        self.assertIn("HTTP 502", detail)
+
+    def test_gateway_needs_token(self):
+        self.probe({worker.BASE_URL: (False, "HTTP 502")})
+        worker.TAPIS_SERVICE_USER = "op"
+        worker.gateway_token = lambda valid_for=0: None
+        online, via, detail = worker.probe_vista()
+        self.assertFalse(online)
+        self.assertIn("sign in with Tapis", detail)
+
+
 if __name__ == "__main__":
     unittest.main()

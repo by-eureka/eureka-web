@@ -24,6 +24,13 @@ http://:8080 {
 		}
 	}
 
+	# Sign in with Tapis (tapis_auth.py): the OAuth2 redirect and callback. Never cached.
+	@tapis path /auth/tapis/*
+	handle @tapis {
+		header Cache-Control "no-store"
+		reverse_proxy 127.0.0.1:8430
+	}
+
 	# The old workbench address: everything moved under /app/.
 	@oldtools path_regexp oldtools ^/tools(/.*)?$
 	redir @oldtools /app{re.oldtools.1} 301

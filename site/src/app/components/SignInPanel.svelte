@@ -1,13 +1,23 @@
 <script>
-    // Sign in with GitHub or a magic link (no password). Used by /app/signin and
+    // Sign in with Tapis (TACC), GitHub or a magic link (no password). Used by /app/signin and
     // inline wherever an action needs an account. `compact` drops the heading.
-    import { signInWithGitHub, sendMagicLink } from "../lib/auth.js";
+    import { signInWithGitHub, sendMagicLink, tapisLoginHref, finishTapisSignIn, rememberReturn } from "../lib/auth.js";
+    import { onMount } from "svelte";
     import { focus, primary, btn, input as inputClass, card, link } from "../lib/styles.js";
 
-    let { compact = false, title = "Sign in", intro = "Use GitHub or your email. There's no password to set." } = $props();
+    let { compact = false, title = "Sign in", intro = "Use your TACC account, GitHub or your email. There's no password to set here." } = $props();
     let email = $state("");
     let login = $state({ state: "idle", message: "" }); // idle | sending | sent | error
     let github = $state("");
+    let tapis = $state(""); // "" | "finishing" | an error message
+
+    // Coming back from TACC: /app/signin#tapis=... (the shell then leaves the sign-in page).
+    onMount(async () => {
+        if (!/[#&]tapis/.test(location.hash)) return;
+        tapis = "finishing";
+        const result = await finishTapisSignIn();
+        tapis = result?.error || "";
+    });
 
     async function withGitHub() {
         github = "";
@@ -28,7 +38,12 @@
         <p class="mt-1 text-sm leading-6 text-zinc-400">{intro}</p>
     {/if}
 
-    <button type="button" onclick={withGitHub} class="{primary} {compact ? 'mt-0' : 'mt-5'} h-9 w-full">
+    <a href={tapisLoginHref} onclick={rememberReturn} class="{primary} {compact ? 'mt-0' : 'mt-5'} h-9 w-full" aria-busy={tapis === "finishing"}>
+        {tapis === "finishing" ? "Signing you in…" : "Continue with TACC (Tapis)"}
+    </a>
+    {#if tapis && tapis !== "finishing"}<p class="mt-2 text-sm text-rose-300" role="alert">{tapis}</p>{/if}
+
+    <button type="button" onclick={withGitHub} class="{btn} mt-3 h-9 w-full">
         <svg viewBox="0 0 24 24" fill="currentColor" class="size-4" aria-hidden="true"><path fill-rule="evenodd" d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.87-.01-1.71-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.62.07-.62 1 .07 1.53 1.06 1.53 1.06.89 1.57 2.34 1.12 2.91.85.09-.66.35-1.12.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.7 0 0 .84-.28 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.71.12 2.51.34 1.91-1.33 2.75-1.05 2.75-1.05.55 1.4.2 2.44.1 2.7.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.47-.01 2.81 0 .27.18.6.69.49A10.1 10.1 0 0 0 22 12.23C22 6.58 17.52 2 12 2Z" clip-rule="evenodd"/></svg>
         Continue with GitHub
     </button>

@@ -35,6 +35,7 @@
 <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2 text-xs" role="status" aria-live="polite" aria-label="Prover status">
     <span class="inline-flex items-center gap-1.5 font-medium text-zinc-200">
         <span class="size-2 rounded-full {TONE[state.kind]}" aria-hidden="true"></span>{state.label}
+        {#if state.kind === "online" && status?.vista_via === "litellm"}<span class="font-normal text-zinc-400" title="The deployment's own port is not answering; requests go through TACC's LiteLLM gateway with a Tapis token.">via TACC gateway</span>{/if}
         {#if status?.checked_at}<span class="font-normal text-zinc-500" title={state.detail}>checked {ago(status.checked_at, now)}</span>{/if}
     </span>
     {#if state.search}
