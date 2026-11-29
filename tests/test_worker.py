@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -35,33 +36,174 @@ class Routing(unittest.TestCase):
         self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": KEY}))
 
 
-class Pools(unittest.TestCase):
+class Service(unittest.TestCase):
+    """The key the service provides for everyone, and VISTA when it is configured."""
+
+    def test_service_key_serves_everyone_when_preferred(self):
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {}, True, "deepseek"), (worker.SHARED, None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {}, True, "deepseek"), (worker.SHARED, None))
+
+    def test_vista_first_when_preferred(self):
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {}, True, "vista"), ("vista", None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {}, True, "vista"), (worker.SHARED, None))
+
+    def test_own_key_always_wins(self):
+        key = {"use_when": "always"}
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {"u1": key}, True, "deepseek"), ("deepseek", key))
+
+    def test_own_key_is_the_last_resort(self):
+        key = {"use_when": "offline"}
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, True, "deepseek"), (worker.SHARED, None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, False, "deepseek"), ("deepseek", key))
+        self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": key}, False, "deepseek"))
+
+    def test_serving_says_whose_credentials(self):
+        saved = (dict(worker.shared), dict(worker.vista), worker.SERVE_WITH, worker.shared_spent)
+        try:
+            worker.SERVE_WITH = "deepseek"
+            worker.shared.update(ok=True, detail="")
+            worker.vista.update(online=False, via="", detail="port: HTTP 502")
+            worker.shared_spent = lambda: 1.5
+            serve, detail = worker.serving()
+            self.assertEqual(serve, worker.SHARED)
+            self.assertIn("Eureka's DeepSeek key", detail)
+            self.assertIn("$1.50", detail)
+            worker.shared_spent = lambda: worker.SHARED_DAILY_LIMIT + 1
+            self.assertEqual(worker.serving()[0], "")
+            self.assertFalse(worker.shared_usable())
+            worker.vista.update(online=True, via="direct")
+            self.assertEqual(worker.serving()[0], "vista")
+            worker.shared.update(ok=False, detail="DeepSeek: HTTP 401")
+            worker.vista.update(online=False)
+            serve, detail = worker.serving()
+            self.assertEqual(serve, "")
+            self.assertIn("HTTP 401", detail)
+        finally:
+            worker.shared.clear(); worker.shared.update(saved[0])
+            worker.vista.clear(); worker.vista.update(saved[1])
+            worker.SERVE_WITH, worker.shared_spent = saved[2], saved[3]
+
+
+class Sandboxes(unittest.TestCase):
     def setUp(self):
-        self.saved = dict(worker.pool); worker.local_jobs.clear()
+        self.saved = dict(worker.backend); worker.local_jobs.clear()
 
     def tearDown(self):
-        worker.pool.update(self.saved); worker.local_jobs.clear()
+        worker.backend.update(self.saved); worker.local_jobs.clear()
 
     def test_waits_before_the_first_probe(self):
-        worker.pool.update(active=None, checked=0)
-        self.assertIsNone(worker.pool_available())
-        self.assertEqual(worker.pool_detail(), "not checked yet")
+        worker.backend.update(active=None, checked=0)
+        self.assertIsNone(worker.backend_available())
+        self.assertEqual(worker.backend_detail(), "not checked yet")
 
-    def test_tapis(self):
-        worker.pool.update(active="tapis", checked=1)
-        self.assertEqual(worker.pool_available(), "tapis")
+    def test_pods(self):
+        worker.backend.update(active="tapis", checked=1, pods_detail="one TACC pod per agent")
+        self.assertEqual(worker.backend_available(), "tapis")
+        self.assertIn("TACC pod", worker.backend_detail())
 
-    def test_local_pool_has_as_many_slots_as_workers(self):
-        worker.pool.update(active="local", checked=1, tapis_detail="cannot reach worker")
-        self.assertEqual(worker.pool_available(), "local")
-        worker.local_jobs.update(str(i) for i in range(worker.LOCAL_WORKERS))
-        self.assertIsNone(worker.pool_available())
-        self.assertIn("failsafe", worker.pool_detail())
+    def test_this_server_has_as_many_slots_as_local_jobs(self):
+        worker.backend.update(active="local", checked=1, pods_detail="no TACC account connected for the pods",
+                              local_detail="one container per agent on this server")
+        self.assertEqual(worker.backend_available(), "local")
+        worker.local_jobs.update(str(i) for i in range(worker.LOCAL_JOBS))
+        self.assertIsNone(worker.backend_available())
+        self.assertIn("no TACC account", worker.backend_detail())
 
-    def test_nothing_reachable(self):
-        worker.pool.update(active=None, checked=1, tapis_detail="cannot reach worker", local_detail="no answer")
-        self.assertIsNone(worker.pool_available())
-        self.assertIn("Tapis pool: cannot reach worker", worker.pool_detail())
+    def test_nothing_usable(self):
+        worker.backend.update(active=None, checked=1, pods_detail="TACC Pods API: HTTP 401", local_detail="eureka-lean:dev is not built")
+        self.assertIsNone(worker.backend_available())
+        self.assertIn("HTTP 401", worker.backend_detail())
+        self.assertIn("not built", worker.backend_detail())
+
+    def test_one_slow_answer_does_not_move_sandboxes_off_the_pods(self):
+        worker.backend.update(pods=True, pods_failures=0)
+        slow = (False, "TACC Pods API unreachable (TimeoutError)")
+        for n in range(1, worker.POD_PATIENCE):
+            ok, detail = worker.steady_pods(*slow)
+            self.assertTrue(ok)
+            self.assertIn(f"last {n} check", detail)
+        self.assertEqual(worker.steady_pods(*slow), slow)              # enough in a row: move
+        worker.backend.update(pods=False)
+        self.assertEqual(worker.steady_pods(*slow), slow)              # and stay moved while it fails
+        self.assertEqual(worker.steady_pods(True, "one TACC pod per agent"), (True, "one TACC pod per agent"))
+        self.assertEqual(worker.backend["pods_failures"], 0)           # one good answer brings it back
+
+    def test_a_missing_token_is_not_a_hiccup(self):
+        worker.backend.update(pods=True, pods_failures=0)
+        self.assertFalse(worker.steady_pods(False, "the TACC token expired")[0])
+        worker.backend.update(pods=True, pods_failures=0)
+        self.assertFalse(worker.steady_pods(False, "TACC Pods API: HTTP 401")[0])
+        worker.backend.update(pods=True, pods_failures=0)
+        self.assertTrue(worker.steady_pods(False, "TACC Pods API: HTTP 503")[0])
+
+    def test_a_token_placed_by_hand_is_used_until_it_expires(self):
+        import base64
+        saved = (worker.POD_TOKEN_FILE, worker.tapis_auth.pods_access)
+        def jwt(exp):
+            body = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
+            return f"h.{body}.s"
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                worker.POD_TOKEN_FILE = Path(d) / "token"
+                worker.tapis_auth.pods_access = lambda valid_for=0: (None, "no TACC account connected for the pods")
+                token, detail = worker.pod_token()
+                self.assertIsNone(token)
+                self.assertIn("/auth/tapis/login?for=pods", detail)
+                worker.POD_TOKEN_FILE.write_text(jwt(time.time() + 7200) + "\n")
+                self.assertEqual(worker.pod_token()[0], jwt(time.time() + 7200)[:2] + worker.POD_TOKEN_FILE.read_text().strip()[2:])
+                worker.POD_TOKEN_FILE.write_text(jwt(time.time() - 5) + "\n")
+                self.assertIsNone(worker.pod_token()[0])
+                worker.tapis_auth.pods_access = lambda valid_for=0: ("fresh", "token of op")
+                self.assertEqual(worker.pod_token(), ("fresh", "token of op"))
+                self.assertEqual(worker.POD_TOKEN_FILE.read_text(), "fresh\n")
+                self.assertEqual(worker.POD_TOKEN_FILE.stat().st_mode & 0o777, 0o600)
+            finally:
+                worker.POD_TOKEN_FILE, worker.tapis_auth.pods_access = saved
+
+
+class BuildCaches(unittest.TestCase):
+    """Compiled modules per project: least recently used go first, and old ones go anyway."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        saved = (worker.BUILD_CACHE_DIR, worker.BUILD_CACHE_MAX, worker.BUILD_CACHE_DAYS)
+        self.addCleanup(lambda: [setattr(worker, n, v) for n, v in zip(("BUILD_CACHE_DIR", "BUILD_CACHE_MAX", "BUILD_CACHE_DAYS"), saved)])
+        worker.BUILD_CACHE_DIR = Path(self.dir.name) / "builds"
+        worker.BUILD_CACHE_MAX, worker.BUILD_CACHE_DAYS = 2500, 30
+        self.now = time.time()
+
+    def cache(self, name, size, days_ago):
+        folder = worker.build_cache(name)
+        (folder / "build.tgz").write_bytes(b"x" * size)
+        os.utime(folder, (self.now - days_ago * 86400,) * 2)
+
+    def left(self):
+        return sorted(f.name for f in worker.BUILD_CACHE_DIR.iterdir())
+
+    def test_within_limits_nothing_goes(self):
+        self.cache("a", 1000, 1); self.cache("b", 1000, 2)
+        self.assertEqual(worker.evict_build_caches(self.now), [])
+        self.assertEqual(self.left(), ["a", "b"])
+
+    def test_least_recently_used_go_first_when_over_the_size(self):
+        self.cache("old", 1000, 9); self.cache("mid", 1000, 5); self.cache("new", 1000, 1)
+        self.assertEqual(worker.evict_build_caches(self.now), ["old"])
+        self.assertEqual(self.left(), ["mid", "new"])
+
+    def test_a_big_recent_one_does_not_starve_smaller_ones_behind_it(self):
+        self.cache("new", 400, 1); self.cache("huge", 5000, 2); self.cache("old", 400, 3)
+        self.assertEqual(worker.evict_build_caches(self.now), ["huge"])
+        self.assertEqual(self.left(), ["new", "old"])
+
+    def test_unused_for_too_long_goes_even_when_small(self):
+        self.cache("stale", 10, 31); self.cache("fresh", 10, 29)
+        self.assertEqual(worker.evict_build_caches(self.now), ["stale"])
+
+    def test_using_a_cache_makes_it_recent(self):
+        self.cache("a", 1000, 9); self.cache("b", 1000, 5); self.cache("c", 1000, 1)
+        worker.build_cache("a")
+        self.assertEqual(worker.evict_build_caches(), ["b"])
 
 
 class Pricing(unittest.TestCase):
@@ -76,7 +218,7 @@ class Pricing(unittest.TestCase):
 
 class Live(unittest.TestCase):
     def test_events_are_trimmed_and_numbered(self):
-        state = worker.new_trace_state()
+        state = worker.new_trace_state({"Proofs/Solution.lean": "theorem t : True := by sorry"})
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "trace.jsonl"
             big = "x" * 10000
@@ -87,7 +229,8 @@ class Live(unittest.TestCase):
                 {"event": "model", "attempt": "a1", "turn": 1, "ts_ms": 2000, "text": big, "usage": {"input_tokens": 5, "cached_input_tokens": 0, "output_tokens": 2, "reasoning_tokens": 0}},
                 {"event": "tool_start", "attempt": "a1", "name": "write_file", "call_id": "c1", "ts_ms": 2100,
                  "arguments": json.dumps({"path": "Proofs/Solution.lean", "content": "theorem t : True := trivial"})},
-                {"event": "tool", "attempt": "a1", "name": "write_file", "call_id": "c1", "ts_ms": 2200, "error": False, "ms": 1, "output": "ok"},
+                {"event": "tool", "attempt": "a1", "name": "write_file", "call_id": "c1", "ts_ms": 2200, "error": False, "ms": 1, "output": "ok",
+                 "arguments": json.dumps({"path": "Proofs/Solution.lean", "content": "theorem t : True := trivial"})},
                 {"event": "tool_start", "attempt": "a1", "name": "lean_check", "call_id": "c2", "ts_ms": 2300, "arguments": "{}"},
             ]
             path.write_text("".join(json.dumps(e) + "\n" for e in events))
@@ -102,6 +245,10 @@ class Live(unittest.TestCase):
         agent = progress["agents"][0]
         self.assertEqual((agent["label"], agent["role"], agent["phase"], agent["tool"], agent["turns"]), ("agent-1", "Lead", "tool", "lean_check", 1))
         self.assertEqual(progress["candidate"], "theorem t : True := trivial")
+        self.assertEqual(progress["files"], [{"path": "Proofs/Solution.lean", "content": "theorem t : True := trivial",
+                                              "sorries": 0, "lines": 1, "changed": True}])
+        write = next(e for e in state["pending"] if e["event"] == "tool")
+        self.assertEqual(write["data"]["changed"][0]["path"], "Proofs/Solution.lean")
         self.assertEqual(progress["tools"], {"write_file": 1, "lean_check": 1})
         self.assertEqual(progress["events"], 7)
         self.assertIn("cost_usd", progress)
@@ -183,6 +330,9 @@ class Gateway(unittest.TestCase):
 
     def setUp(self):
         self.saved = (worker.probe_models, worker.gateway_token, worker.TAPIS_SERVICE_USER, worker.API_KEY_FILE)
+        self.completion = worker.probe_completion
+        worker.probe_completion = lambda base, key, model: (True, "")
+        self.addCleanup(lambda: setattr(worker, "probe_completion", self.completion))
         key = tempfile.NamedTemporaryFile("w", delete=False)
         key.write("k")
         key.close()
@@ -210,6 +360,15 @@ class Gateway(unittest.TestCase):
         worker.gateway_token = lambda valid_for=0: "jwt"
         self.assertEqual(worker.probe_vista(), (True, "litellm", ""))
         self.assertEqual(self.calls[-1], (worker.LITELLM_URL, "jwt"))
+
+    def test_gateway_lists_the_model_but_it_does_not_answer(self):
+        self.probe({worker.BASE_URL: (False, "HTTP 502"), worker.LITELLM_URL: (True, "")})
+        worker.TAPIS_SERVICE_USER = "op"
+        worker.gateway_token = lambda valid_for=0: "jwt"
+        worker.probe_completion = lambda base, key, model: (False, "listed but does not answer (HTTP 500)")
+        online, via, detail = worker.probe_vista()
+        self.assertFalse(online)
+        self.assertIn("does not answer", detail)
 
     def test_no_gateway_without_service_user(self):
         self.probe({worker.BASE_URL: (False, "HTTP 502")})

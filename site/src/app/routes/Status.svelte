@@ -19,6 +19,14 @@
         try { status = await getJSON("/v1/status"); error = ""; fetchedAt = new Date(); }
         catch (e) { error = e.message || String(e); }
     }
+    // Coming back from connecting the operator's TACC account for the proof pods (tapis_auth.py).
+    let podsNotice = $state(null);
+    onMount(() => {
+        const params = new URLSearchParams(location.hash.slice(1));
+        if (params.get("pods") === "connected") podsNotice = { tone: "emerald", text: "TACC account connected. The prover starts a pod per proof agent as soon as its next check passes (within a minute)." };
+        else if (params.get("pods_error")) podsNotice = { tone: "rose", text: params.get("pods_error") };
+        if (podsNotice) history.replaceState(null, "", location.pathname + location.search);
+    });
     onMount(() => { refresh(); loadProver(); const unwatch = watchProverStatus(loadProver); timer = setInterval(refresh, 15000); return () => { clearInterval(timer); unwatch(); }; });
 
     function uptime(iso) {
@@ -42,6 +50,20 @@
         {#if fetchedAt}<span class="text-xs text-zinc-500" aria-live="polite">updated {fetchedAt.toLocaleTimeString()}</span>{/if}
     </div>
 
+    {#if podsNotice}
+        <p class="mt-4 rounded-md border p-3 text-sm {podsNotice.tone === 'rose' ? 'border-rose-400/25 bg-rose-400/[0.05] text-rose-200' : 'border-emerald-400/25 bg-emerald-400/[0.05] text-emerald-200'}" role="status">{podsNotice.text}</p>
+    {/if}
+    {#if prover}
+        <section class="{card} mt-5 p-4" aria-label="Eureka prover">
+            <h2 class="flex flex-wrap items-baseline gap-x-3 text-sm font-semibold text-white">Eureka prover <span class={badge(proverView.kind === "online" ? "emerald" : proverView.kind === "offline" ? "amber" : proverView.kind === "unknown" ? "zinc" : "rose")}>{proverView.label}</span></h2>
+            <dl class="mt-2 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Model credentials</dt><dd class="text-zinc-200">{proverView.credentials ?? "none usable"}</dd><dd class="text-xs text-zinc-500">{prover.serving_detail || prover.detail}</dd></div>
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Sandboxes</dt><dd class={proverView.fallback ? "text-amber-200" : "text-zinc-200"}>{proverView.sandboxes || "unavailable"}</dd><dd class="text-xs text-zinc-500">{prover.pool_detail}</dd>{#if prover.pool !== "tapis"}<dd class="mt-1 text-xs"><a href="/auth/tapis/login?for=pods" class="text-sky-300 hover:underline" title="For the operator: sign in at TACC so each proof agent gets its own TACC pod">Operator: connect the TACC account for pods</a></dd>{/if}</div>
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Harness</dt><dd class="text-zinc-200">{prover.harness || "–"}</dd><dd class="text-xs text-zinc-500">{prover.lean}{#if prover.lean} with the matching Mathlib{/if}</dd></div>
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">VISTA deployment</dt><dd class={prover.vista_online ? "text-zinc-200" : "text-zinc-400"}>{prover.vista_online ? "online" : "offline"}</dd><dd class="truncate text-xs text-zinc-500" title={prover.detail}>{prover.vista_online ? prover.model : prover.detail}</dd></div>
+            </dl>
+        </section>
+    {/if}
     {#if error && !status}
         <div class="mt-6 rounded-lg border border-rose-400/30 bg-rose-400/[0.06] p-4" role="alert"><h2 class="text-sm font-semibold text-rose-200">The engine isn't reachable</h2><p class="mt-1 text-sm text-rose-200/90">{error}</p></div>
     {:else if !status}

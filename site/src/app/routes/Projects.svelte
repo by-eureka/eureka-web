@@ -7,7 +7,7 @@
     import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
     import { onMount } from "svelte";
     import { db } from "../../lib/supabase.js";
-    import { listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
+    import { startRepository, listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
     import { listFileNames } from "../data/files.js";
     import { myMemberships } from "../data/collab.js";
     import { href, navigate } from "../lib/router.js";
@@ -68,11 +68,14 @@
         try {
             let p;
             if (editing.id) p = await updateProject(editing.id, { name, description: editing.description, environment: editing.environment }, { previousName: editing.previousName });
-            else p = await createProject({ name, description: editing.description, environment: editing.environment });
-            await setProjectFiles(p.id, editing.fileIds, new Map(allFiles.map((f) => [f.id, f.name])));
+            else p = await createProject({ name, description: editing.description, environment: editing.environment }, { init: false });
+            const created = !editing.id;
+            // The files of a project live in its repository; the picker only seeds a new one.
+            if (created) { await setProjectFiles(p.id, editing.fileIds, new Map(allFiles.map((f) => [f.id, f.name]))); await startRepository(p); }
             editing = null;
             await load();
-            toast("Saved", { tone: "emerald", timeout: 1500 });
+            if (created) toast("Project created. Open it in the workbench to work in it.", { tone: "emerald", timeout: 6000, action: { label: "Open", run: () => navigate(`${href("workbench")}?project=${p.id}`) } });
+            else toast("Saved", { tone: "emerald", timeout: 1500 });
         } catch (e) { toast(e.message, { tone: "rose" }); }
     }
     async function remove(p) {
@@ -174,8 +177,9 @@
             <div><label for="p-name" class="block text-sm text-zinc-300">Name</label><input id="p-name" type="text" bind:value={editing.name} class="mt-1 {inputClass}" maxlength="200" required /></div>
             <div><label for="p-desc" class="block text-sm text-zinc-300">Description <span class="text-zinc-500">(optional)</span></label><textarea id="p-desc" bind:value={editing.description} rows="2" class="mt-1 {textareaClass} font-sans"></textarea></div>
             <div><label for="p-env" class="block text-sm text-zinc-300">Environment for analysis</label><select id="p-env" bind:value={editing.environment} class="mt-1 {selectClass} font-mono text-xs">{#each catalog.environments ?? [] as e}<option value={e.name}>{e.name}</option>{/each}</select></div>
-            <fieldset>
-                <legend class="text-sm text-zinc-300">Files <span class="text-zinc-500">({plural(editing.fileIds.length, "chosen file")}, in order)</span></legend>
+            {#if !editing.id}<p class="rounded-md bg-white/[0.03] p-2 text-xs leading-5 text-zinc-400">A project is kept as a git repository on Eureka's server. Every save, and every suggestion of Eureka's that you accept, is a version you can look at and restore. It is private to you and the people you invite unless you make it public.</p>{/if}
+            <fieldset class={editing.id ? "hidden" : ""}>
+                <legend class="text-sm text-zinc-300">Start from saved files <span class="text-zinc-500">({plural(editing.fileIds.length, "chosen file")}, in order)</span></legend>
                 {#if !allFiles.length}
                     <p class="mt-1 text-xs text-zinc-500">No saved files yet. Save some from the workbench first.</p>
                 {:else}

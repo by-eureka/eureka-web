@@ -1,6 +1,7 @@
-// The Eureka prover's status and the user's own model key (schema-byok.sql).
+// The Eureka prover's status and the user's own model key (schema-byok.sql, schema-workflows.sql).
 //
-// `prover_status` (one row, written by worker.py) says whether the VISTA deployment answers;
+// `prover_status` (one row, written by worker.py) says which model credentials serve jobs
+// (the service's DeepSeek key, or the VISTA deployment) and where the sandboxes run;
 // `model_keys` holds the user's DeepSeek key, spend limit and usage counters. The key column
 // is write-only for the browser: it can be set and replaced but never read back.
 import { db } from "../../lib/supabase.js";
@@ -25,16 +26,32 @@ export function watchProverStatus(onchange) {
     return () => db.removeChannel(channel);
 }
 
-// The worker probes VISTA every 30 s; a status older than this means the worker itself is down.
+// The worker probes the model endpoints and the sandboxes every 30 s; a status older than
+// this means the worker itself is down.
+//   serving: whose model credentials a job runs on right now: "eureka-deepseek" (the DeepSeek
+//            key the service provides for everyone), "vista" (Eureka's VISTA deployment) or ""
+//   sandboxes: "tapis" = a TACC pod per proof agent, "local" = a container per agent on our server
+export const SERVICE_KEY = "eureka-deepseek";
 export function proverState(status, now = Date.now()) {
     if (!status) return { kind: "unknown", label: "Prover status unknown", detail: "The prover has not reported yet." };
     const age = now - new Date(status.worker_alive_at ?? status.checked_at).getTime();
     if (age > 5 * 60 * 1000) return { kind: "down", label: "Prover worker not running", detail: `Last heard from ${Math.round(age / 60000)} min ago.` };
-    const sandboxes = status.pool === "local" ? "local failsafe pool" : status.pool === "tapis" ? "Tapis pool" : "";
-    const search = status.retrieval ? { on: true, detail: status.retrieval_detail } : { on: false, detail: status.retrieval_detail };
-    if (status.pool_online === false) return { kind: "pool", label: "Sandbox pool unreachable", detail: status.pool_detail || "The Lean sandboxes on Tapis are not answering.", vista: status.vista_online, sandboxes, search };
-    if (status.vista_online) return { kind: "online", label: "VISTA online", detail: `${status.model || "the model"} on ${status.endpoint || "VISTA"}.`, sandboxes, sandboxDetail: status.pool_detail, search };
-    return { kind: "offline", label: "VISTA offline", detail: status.detail || "The deployment is not answering.", sandboxes, sandboxDetail: status.pool_detail, search };
+    const sandboxes = status.pool === "local" ? "on our server" : status.pool === "tapis" ? "TACC pods, one per agent" : "";
+    const fallback = status.pool === "local";
+    const runtime = [status.harness && `harness ${status.harness}`, status.lean].filter(Boolean).join(" · ");
+    const common = { sandboxes, fallback, sandboxDetail: status.pool_detail, runtime, serving: status.serving ?? "", credit: Number(status.user_credit_usd) || 0,
+        search: { on: !!status.retrieval, detail: status.retrieval_detail } };
+    if (status.pool_online === false) return { ...common, kind: "pool", label: "Sandboxes unavailable", detail: status.pool_detail || "Neither TACC pods nor the server's containers can start." };
+    if (status.serving === SERVICE_KEY) return { ...common, kind: "online", label: "Prover online", credentials: `Eureka's DeepSeek key · ${FALLBACK_MODEL_LABEL}`, detail: status.serving_detail };
+    if (status.serving === "vista" || (status.serving == null && status.vista_online)) return { ...common, kind: "online", label: "Prover online", credentials: `Eureka's VISTA deployment · ${status.model || "the model"}${status.vista_via === "litellm" ? " via TACC's gateway" : ""}`, detail: status.serving_detail || `${status.model || "the model"} on ${status.endpoint || "VISTA"}.` };
+    return { ...common, kind: "offline", label: "No model available", detail: status.serving_detail || status.detail || "No model credentials are usable right now." };
+}
+
+// What this account has used of the service's key so far (finished jobs; RLS limits to own jobs).
+export async function getServiceSpend() {
+    const { data, error } = await db.from("jobs").select("cost_usd").eq("provider", SERVICE_KEY).not("cost_usd", "is", null);
+    if (error) throw error;
+    return (data ?? []).reduce((n, r) => n + (Number(r.cost_usd) || 0), 0);
 }
 
 const KEY_COLUMNS = "user_id, provider, key_hint, model, spend_limit_usd, use_when, spent_usd, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, jobs_run, last_used_at, last_error, created_at, updated_at";
@@ -98,6 +115,7 @@ export function usageLine(usage) {
 }
 
 export function providerLabel(job) {
+    if (job?.provider === SERVICE_KEY) return "Eureka's DeepSeek key";
     if (job?.provider === PROVIDER) return "your DeepSeek key";
     if (job?.provider === "vista") return "Eureka on VISTA";
     return "";

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# The harness's scripts check that bwrap is installed. On this host it only works inside the
+# verifier container, where verify-shim/systemd-run runs the real one; nothing should call
+# this one.
+echo "verify-shim: Bubblewrap cannot run on this host; it runs inside the verifier container (see systemd-run here)" >&2
+exit 126

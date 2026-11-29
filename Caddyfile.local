@@ -31,6 +31,13 @@ http://:8080 {
 		reverse_proxy 127.0.0.1:8430
 	}
 
+	# Projects as git repositories (project_git.py): files, history, requests, GitHub. Never cached.
+	@repo path /repo/* /github/*
+	handle @repo {
+		header Cache-Control "no-store"
+		reverse_proxy 127.0.0.1:8440
+	}
+
 	# The old workbench address: everything moved under /app/.
 	@oldtools path_regexp oldtools ^/tools(/.*)?$
 	redir @oldtools /app{re.oldtools.1} 301

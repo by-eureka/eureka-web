@@ -1,68 +1,86 @@
 #!/usr/bin/env python3
-"""Run queued jobs from Supabase through the harness, up to MAX_JOBS at once.
+"""Run queued jobs from Supabase through the Eureka harness, up to MAX_JOBS at once.
 
     ./start.sh            (or: python3 worker.py, with the settings below)
 
-Runs jobs with the Eureka harness, which lives in its own checkout (EUREKA_ROOT);
+Runs jobs with the dev harness, which lives in its own checkout (EUREKA_ROOT, ~/eureka-dev);
 this never writes into that repository. Each attempt gets runs/<id>/<time>/ here, with the
-problem and the run. Needs Docker access (a login shell in the docker group, or
-`sg docker`) and the harness's scripts/connect-tapis.sh to have been run.
-Uses only the standard library.
+problem template and the run. Uses only the standard library.
 
-Where a job's model requests go:
-  * VISTA (BASE_URL, API_KEY_FILE) when the deployment answers; the worker probes it every
-    STATUS_EVERY seconds and publishes the result in the `prover_status` table (the site's
-    status bar). When that port stops answering (it moves whenever the deployment restarts),
-    VISTA through TACC's LiteLLM gateway (LITELLM_URL), which needs a Tapis token: the worker
-    keeps one for TAPIS_SERVICE_USER, refreshed from the refresh token that person's
-    "Sign in with Tapis" stored (tapis_auth.py).
-  * DeepSeek's public API with the user's own key (table `model_keys`, schema-byok.sql) when
-    VISTA is offline, or always if the user chose so. The user's spend limit is enforced: a job
-    is not started once the limit is reached, and a running job is stopped when its estimated
-    cost (DeepSeek's peak list prices) would cross it. With VISTA offline, jobs of users without
-    a usable key simply wait in the queue.
-Every finished job records the tokens its harness run used (`jobs.usage`, from the trace).
-While a job runs, the trace's events are streamed into `job_events` and a summary of the
-current state (turn, what the agent is doing, candidate proof) into `jobs.progress`, both
-live on the site (schema-live.sql).
+What a job is (schema-workflows.sql, harness_jobs.py): one of the harness's Lean workflows
+(autoprove, prove, disprove, checkpoint; draft, formalize, autoformalize; review, diagnose,
+learn; refactor, golf) on one Lean file or a project of several, optionally with an informal
+prompt and a paper (pasted, or fetched from arXiv). It ends `verified` (Lean's kernel
+accepted the files), `reported` (the workflow handed back a report and a candidate), `failed`
+or `cancelled`.
 
-Restarting the worker is safe: each harness run is its own background process,
-and on start-up the worker picks back up every job still marked running. Runs
-still going are watched again, finished ones are written back, and jobs that
-never got as far as starting the harness go back in the queue.
+Where a job's model requests go, in this order:
+  * the user's own DeepSeek key (table `model_keys`) if they chose "always";
+  * the service's DeepSeek key (SHARED_DEEPSEEK_KEY_FILE) for everyone when SERVE_WITH=deepseek:
+    each account gets SHARED_USER_LIMIT_USD of it in all (DeepSeek's peak list prices, an
+    upper bound); past that a job is stopped and new ones need the user's own key;
+  * VISTA (BASE_URL, API_KEY_FILE; or TACC's LiteLLM gateway with a Tapis token) when it
+    answers, if it is configured;
+  * otherwise the service's key (SERVE_WITH=vista: only as the fallback), then the user's own.
+`prover_status` (the site's status bar) says which credentials are serving and why.
 
-Settings (environment):
+Where the sandboxes run: every proof agent (each lead and each helper) gets its own sandbox
+with its own Beam server.
+  * a TACC pod per agent (the harness's --tapis-backend) when the operator's TACC account is
+    connected (tapis_auth.py: /auth/tapis/login?for=pods) and the Pods API answers;
+  * otherwise a Docker container per agent on this server (LOCAL_JOBS jobs at once).
+Verification (Lean's bundled comparator under Bubblewrap) always runs on this server; where
+the host forbids user namespaces it runs through verify-shim/ in a container.
+
+Every finished job records the tokens its run used (`jobs.usage`, from the trace). While a
+job runs, the trace's events are streamed into `job_events` and a summary of the current
+state (agents, what each is doing, the proof files as they stand) into `jobs.progress`.
+
+Restarting the worker is safe: each harness run is its own background process, and on
+start-up the worker picks back up every job still marked running.
+
+Settings (environment; start.sh reads prover.env and, if present, vista.env):
   SUPABASE_URL   default the project in site/src/lib/supabase.js
   SUPABASE_SERVICE_KEY_FILE  default .secrets/supabase-service.key; bypasses RLS, keep it private
-  EUREKA_ROOT    the harness checkout (default ~/eureka)
-  BASE_URL       required: the current Vista endpoint (start.sh reads it from vista.env)
-  API_KEY_FILE   required: that deployment's API key file (also from vista.env)
-  MODEL          the model served on Vista (default DeepSeek-V4.1-Flash, as run-tapis.sh)
-  LITELLM_URL    TACC's LiteLLM gateway (default https://litellm.pods.craftlab.tapis.io/v1)
-  LITELLM_MODEL  VISTA's model there (default vista-gh-DeepSeek-V4.1-Flash-1017)
-  TAPIS_SERVICE_USER  the Tapis username whose token the worker uses for the gateway; that
-                 person signs in to the site with Tapis once. Unset: no gateway fallback
-  MAX_JOBS       jobs running at once (default 16; the Tapis pool has 16 slots)
+  EUREKA_ROOT    the dev harness checkout (default ~/eureka-dev)
+  PACKAGES       its prepared Lean packages (default EUREKA_ROOT/lean-packages-dev)
+  SERVE_WITH     deepseek: everyone's jobs on the service's DeepSeek key; vista: VISTA first.
+                 Default deepseek when the key file exists
+  SHARED_DEEPSEEK_KEY_FILE  the service's DeepSeek key (default .secrets/deepseek.key)
+  SHARED_USER_LIMIT_USD     what one account may use of that key in all (default 5)
+  SHARED_JOB_LIMIT_USD      optional: a job on that key is stopped at this estimated cost (0 = no limit)
+  SHARED_DAILY_LIMIT_USD    optional: no new job starts on it past this per UTC day (0 = no limit)
+  RETRIEVAL      auto (default): give agents in containers on this server the Lean search tools
+                 (Loogle, LeanSearch, Lean Finder, premise selection, local search) whenever the
+                 eureka-agent:dev image and the retrieval service are up; 0 for never. Pods have
+                 no network, so agents in TACC pods do not get them
+  BASE_URL, API_KEY_FILE, MODEL   optional: the VISTA deployment, its key file and model
+  LITELLM_URL, LITELLM_MODEL, TAPIS_SERVICE_USER   VISTA through TACC's gateway (as before);
+                 TAPIS_SERVICE_USER is also the TACC account the pods run under
+  TAPIS_PODS     1 (default) to run sandboxes as TACC pods when possible; 0 for never
+  POD_IMAGE      the pod image (a versioned debganguly/infinilean tag matching the harness)
+  POD_CPUS, POD_MEMORY_MIB, POD_SCRATCH_MIB   per pod (default 1, 8192, 4096)
+  POD_PATIENCE   consecutive failed checks of the Pods API (one every STATUS_EVERY seconds) before
+                 sandboxes move to this server; a single slow answer changes nothing (default 4)
+  LOCAL_SANDBOXES  1 (default) to use containers on this server when pods are unavailable
+  LOCAL_JOBS     jobs at once on this server's containers (default 4)
+  MAX_JOBS       jobs running at once (default 8)
   MAX_TURNS      per agent (default 100)
   JOB_TIMEOUT    seconds before a run is stopped (default 7200)
   POLL           seconds between queue checks (default 10)
-  STATUS_EVERY   seconds between VISTA and sandbox-pool probes (default 30)
-  POOL_PROBE     command printing a Beam pool's status JSON, with {endpoint} (default: the
-                 harness's own `beam_pool status`; empty disables the probes)
-  LOCAL_POOL     1 (default) to start a Beam pool on this machine as a failsafe while the Tapis
-                 pool is unreachable, and stop it again when Tapis is back; 0 to only wait
-  LOCAL_WORKERS  workers in that pool, which is also how many jobs run at once on it (default 4)
-  LOCAL_POOL_TOKEN_FILE  its token (default .secrets/local-pool.token, created if missing)
-  RETRIEVAL      auto (default): give the agents the Lean search tools (Loogle, LeanSearch, Lean
-                 Finder, premise selection, local search; tools/retrieval in the harness) whenever
-                 the eureka-agent:local image exists and the retrieval service is healthy; 1 to
-                 require them; 0 to never use them
+  STATUS_EVERY   seconds between probes (default 30)
+  BUILD_CACHE_DIR      where projects' compiled modules are kept between runs (default ./cache/builds,
+                 one folder per project; the harness restores and refreshes them)
+  BUILD_CACHE_MAX_MB   total size they may take (default 1024); past it, the projects used longest
+                 ago are dropped first
+  BUILD_CACHE_MAX_DAYS a project's cache unused for this long is dropped (default 30)
+  VERIFY_SHIM    auto (default): use verify-shim/ when the host's bwrap cannot run; 1; 0
 """
 
-import glob
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -73,52 +91,69 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import harness_jobs
+import project_git
 import tapis_auth
+from harness_jobs import JobError
 
 HERE = Path(__file__).resolve().parent
-EUREKA = Path(os.environ.get("EUREKA_ROOT", Path.home() / "eureka")).resolve()
+EUREKA = Path(os.environ.get("EUREKA_ROOT", Path.home() / "eureka-dev")).resolve()
+PACKAGES = Path(os.environ.get("PACKAGES", EUREKA / "lean-packages-dev"))
 REST = os.environ.get("SUPABASE_URL", "https://oqbbhjzhxcjpbaajvvzn.supabase.co").rstrip("/") + "/rest/v1/"
 URL = REST + "jobs"
 SERVICE_KEY_FILE = Path(os.environ.get("SUPABASE_SERVICE_KEY_FILE", HERE / ".secrets/supabase-service.key"))
-# The Vista port changes whenever the deployment restarts, so there is no default.
+# VISTA is optional now; its port changes whenever the deployment restarts, so no default.
 BASE_URL = os.environ.get("BASE_URL")
 API_KEY_FILE = os.environ.get("API_KEY_FILE")
 VISTA_MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash")
 LITELLM_URL = os.environ.get("LITELLM_URL", "https://litellm.pods.craftlab.tapis.io/v1").rstrip("/")
 LITELLM_MODEL = os.environ.get("LITELLM_MODEL", "vista-gh-DeepSeek-V4.1-Flash-1017")
 TAPIS_SERVICE_USER = os.environ.get("TAPIS_SERVICE_USER", "")
-MAX_JOBS = int(os.environ.get("MAX_JOBS", "16"))
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "8"))
 MAX_TURNS = os.environ.get("MAX_TURNS", "100")
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "7200"))
 POLL = int(os.environ.get("POLL", "10"))
 STATUS_EVERY = int(os.environ.get("STATUS_EVERY", "30"))
-# The sandboxes run in the Beam pool on Tapis; when it cannot be reached every job fails at
-# start-up, so the worker holds jobs until it answers. The probe is the pool's own status
-# command, run the way connect-tapis.sh runs it (the token passed by name, not on the command line).
-POOL_PROBE = os.environ.get("POOL_PROBE", "docker run --rm --network harness-agents -w /opt/beam -e PYTHONPATH=/opt/beam "
-                            "-e BEAM_POOL_TOKEN --entrypoint python3 beam-pool:local -m scripts.beam_pool status "
-                            "--endpoint {endpoint}")
-POOL_TOKEN_FILE = Path(os.environ.get("TAPIS_POOL_TOKEN_FILE", EUREKA / ".secrets/tapis-pool.token"))
-# Failsafe: the same Beam pool on this machine (the image and packages the Tapis workers use,
-# so sandboxes attach to either), started while Tapis is unreachable. Its gateway joins
-# harness-agents as `gateway`, which is scripts/run.sh's default endpoint.
-LOCAL_POOL = os.environ.get("LOCAL_POOL", "1") == "1"
-LOCAL_WORKERS = int(os.environ.get("LOCAL_WORKERS", "4"))
-LOCAL_POOL_TOKEN_FILE = Path(os.environ.get("LOCAL_POOL_TOKEN_FILE", HERE / ".secrets/local-pool.token"))
-LOCAL_COMPOSE = ["docker", "compose", "-f", str(EUREKA / "lean-beam/deploy/beam-pool/compose.yaml"),
-                 "-f", str(EUREKA / "harness/deploy/pool-override.yaml")]
-TAPIS_ENDPOINT, LOCAL_ENDPOINT = "tapis-gateway:9000", "gateway:9000"
-RETRIEVAL = os.environ.get("RETRIEVAL", "auto")
-RETRIEVAL_IMAGE = "eureka-agent:local"
-# Theorem names go to the harness config; keep them to plain Lean identifiers.
-NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.!?]*$")
 
-# The user's-own-key provider. The harness speaks DeepSeek's Responses API natively (its own
-# defaults); `deepseek-flash` is DeepSeek V4.1 Flash. Prices are USD per million tokens at
-# DeepSeek's peak list price (off-peak is half), so the estimate is an upper bound.
+# DeepSeek's public API, which the harness speaks natively (its own defaults);
+# `deepseek-flash` is DeepSeek V4.1 Flash. Prices are USD per million tokens at DeepSeek's
+# peak list price (off-peak is half), so every estimate is an upper bound.
 DEEPSEEK = {"provider": "deepseek", "base_url": "https://api.deepseek.com", "model": "deepseek-flash"}
+SHARED = "eureka-deepseek"   # jobs.provider for the service's own key
 PRICING = {"deepseek-flash": {"input": 0.30, "cached": 0.006, "output": 1.20}}
 PRICING_NOTE = "DeepSeek peak list price (off-peak is half)"
+SHARED_KEY_FILE = Path(os.environ.get("SHARED_DEEPSEEK_KEY_FILE", HERE / ".secrets/deepseek.key"))
+SERVE_WITH = os.environ.get("SERVE_WITH") or ("deepseek" if SHARED_KEY_FILE.is_file() else "vista")
+SHARED_USER_LIMIT = float(os.environ.get("SHARED_USER_LIMIT_USD", "5"))
+SHARED_JOB_LIMIT = float(os.environ.get("SHARED_JOB_LIMIT_USD", "0")) or float("inf")
+SHARED_DAILY_LIMIT = float(os.environ.get("SHARED_DAILY_LIMIT_USD", "0")) or float("inf")
+RETRIEVAL = os.environ.get("RETRIEVAL", "auto")
+AGENT_IMAGE = os.environ.get("AGENT_IMAGE", "eureka-agent:dev")
+RETRIEVAL_SERVICE = os.environ.get("RETRIEVAL_PROJECT", "eureka-retrieval-dev")
+
+# Sandboxes: a TACC pod per agent, or a container per agent on this server.
+TAPIS_PODS = os.environ.get("TAPIS_PODS", "1") == "1"
+PODS_API = os.environ.get("PODS_API", "https://tacc.tapis.io/v3/pods")
+POD_IMAGE = os.environ.get("POD_IMAGE", "debganguly/infinilean:eureka-dev-7b9644c-pods-20261118")
+POD_CPUS = os.environ.get("POD_CPUS", "1")
+POD_MEMORY_MIB = os.environ.get("POD_MEMORY_MIB", "8192")
+POD_SCRATCH_MIB = os.environ.get("POD_SCRATCH_MIB", "4096")
+# The access token the harness's scripts/tapis-pod.py reads on every call; kept fresh here.
+POD_TOKEN_FILE = Path(os.environ.get("POD_TOKEN_FILE", HERE / ".secrets/tacc-access.token"))
+# Warm pods (start.sh runs the harness's `tapis-pod.py pool` on this directory): attempts adopt
+# a pod from it, and touching `activity` keeps the pool filled.
+WARM_DIR = Path(os.environ.get("WARM_DIR", HERE / "warm"))
+WARM_PODS = int(os.environ.get("WARM_PODS", "0"))
+BUILD_CACHE_DIR = Path(os.environ.get("BUILD_CACHE_DIR", HERE / "cache/builds"))
+BUILD_CACHE_MAX = int(os.environ.get("BUILD_CACHE_MAX_MB", "1024")) * 1024 * 1024
+BUILD_CACHE_DAYS = float(os.environ.get("BUILD_CACHE_MAX_DAYS", "30"))
+POD_PATIENCE = int(os.environ.get("POD_PATIENCE", "4"))
+LOCAL_SANDBOXES = os.environ.get("LOCAL_SANDBOXES", "1") == "1"
+LOCAL_IMAGE = os.environ.get("BEAM_IMAGE", "eureka-lean:dev")
+LOCAL_JOBS = int(os.environ.get("LOCAL_JOBS", "4"))
+VERIFY_SHIM = os.environ.get("VERIFY_SHIM", "auto")
+SHIM_DIR = HERE / "verify-shim"
+SHIM_IMAGE = os.environ.get("VERIFY_IMAGE", "eureka-verify:local")
 
 _key = None
 
@@ -153,15 +188,121 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-# -- VISTA status ------------------------------------------------------------------------
+# -- The harness ---------------------------------------------------------------------------
+
+def harness_info() -> tuple[str, str]:
+    """('dev 8e3eca7', 'Lean 4.35.0'): the checkout's branch and commit, and its toolchain."""
+    def git(*args: str) -> str:
+        try:
+            return subprocess.run(["git", "-C", str(EUREKA), *args], capture_output=True, text=True, timeout=20).stdout.strip()
+        except Exception:
+            return ""
+    branch, commit = git("rev-parse", "--abbrev-ref", "HEAD"), git("rev-parse", "--short", "HEAD")
+    try:
+        toolchain = (EUREKA / "examples/simple/lean-toolchain").read_text().strip()
+        lean = "Lean " + toolchain.split(":v")[-1] if ":v" in toolchain else toolchain
+    except OSError:
+        lean = ""
+    return " ".join(x for x in (branch, commit) if x), lean
+
+
+HARNESS, LEAN = "", ""
+shim = {"on": False, "detail": ""}
+
+
+def decide_shim() -> None:
+    """Can Bubblewrap run on this host? If not, verification goes through verify-shim/."""
+    if VERIFY_SHIM == "0":
+        return
+    native = False
+    bwrap = shutil.which("bwrap")
+    if bwrap:
+        try:
+            native = subprocess.run([bwrap, "--unshare-all", "--ro-bind", "/", "/", "true"], capture_output=True, timeout=20).returncode == 0
+        except Exception:
+            native = False
+    if native and VERIFY_SHIM != "1":
+        shim.update(on=False, detail="Bubblewrap on the host")
+        return
+    shim.update(on=True, detail=f"Bubblewrap in a {SHIM_IMAGE} container (the host forbids user namespaces)")
+    try:
+        if subprocess.run(["docker", "image", "inspect", SHIM_IMAGE], capture_output=True, timeout=30).returncode:
+            build = subprocess.run(["docker", "build", "-q", "-t", SHIM_IMAGE, str(SHIM_DIR)], capture_output=True, text=True, timeout=900)
+            if build.returncode:
+                print("building the verifier image failed:", build.stderr.strip()[-300:], flush=True)
+    except Exception as error:
+        print("checking the verifier image failed:", error, flush=True)
+
+
+def build_cache(project_id: str) -> Path:
+    """The folder for a project's compiled modules, marked as used now."""
+    folder = BUILD_CACHE_DIR / project_id
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.utime(folder)
+    return folder
+
+
+def evict_build_caches(now: float | None = None) -> list[str]:
+    """Drop compiled-module caches: any unused for BUILD_CACHE_MAX_DAYS, then the ones used
+    longest ago until the total is within BUILD_CACHE_MAX_MB. A dropped cache only means the
+    project's next run builds its modules again. Returns the projects dropped."""
+    now = now or time.time()
+    entries = []
+    try:
+        folders = [f for f in BUILD_CACHE_DIR.iterdir() if f.is_dir()]
+    except OSError:
+        return []
+    for folder in folders:
+        try:
+            size = sum(f.stat().st_size for f in folder.iterdir() if f.is_file())
+            entries.append((folder.stat().st_mtime, size, folder))
+        except OSError:
+            continue
+    entries.sort(reverse=True)   # most recently used first
+    dropped, total = [], 0
+    for used, size, folder in entries:
+        total += size
+        if now - used > BUILD_CACHE_DAYS * 86400 or total > BUILD_CACHE_MAX:
+            total -= size
+            shutil.rmtree(folder, ignore_errors=True)
+            dropped.append(folder.name)
+    return dropped
+
+
+def touch_activity() -> None:
+    """Someone is using the prover: the warm pool stays filled for a while longer."""
+    try:
+        WARM_DIR.mkdir(mode=0o700, exist_ok=True)
+        (WARM_DIR / "activity").touch()
+    except OSError:
+        pass
+
+
+def harness_env(base: Path) -> dict:
+    """The environment for the harness's scripts for a job whose files live under `base`."""
+    env = {**os.environ, "PACKAGES": str(PACKAGES)}
+    for name in ("BASE_URL", "API_KEY_FILE", "MODEL", "IMAGE", "NETWORK", "RETRIEVAL", "DEEPSEEK_API_KEY",
+                 "OPENAI_API_KEY", "NO_BEARER_AUTH", "TAPIS_TOKEN", "TAPIS_TOKEN_FILE"):
+        env.pop(name, None)
+    if shim["on"]:
+        elan = os.environ.get("ELAN_HOME", str(Path.home() / ".elan"))
+        env.update(PATH=f"{SHIM_DIR}:{env.get('PATH', '')}", VERIFY_RO=f"{elan}:{PACKAGES}", VERIFY_RW=str(base),
+                   VERIFY_IMAGE=SHIM_IMAGE)
+    return env
+
+
+# -- Status: model credentials -------------------------------------------------------------
 
 # via: "direct" (BASE_URL) or "litellm" (the gateway, with a Tapis token)
 vista = {"online": None, "via": "", "detail": "not checked yet", "checked": 0.0, "published": 0.0}
-pool = {"active": None, "tapis": None, "tapis_detail": "not checked yet", "local": None, "local_detail": "",
-        "checked": 0.0, "probing": False, "local_started": 0.0, "tapis_ok_since": 0.0}
-LOCAL_HOLD = 600  # seconds Tapis must stay reachable before the local pool is stopped
-local_jobs: set[str] = set()  # jobs running on the local pool (its workers are its slots)
+shared = {"ok": None, "detail": "not checked yet", "checked": 0.0, "spent": 0.0, "spent_checked": 0.0,
+          "by_user": {}, "by_user_checked": 0.0}
 retrieval = {"on": False, "detail": "not checked yet", "checked": 0.0}
+live_cost: dict[str, float] = {}   # running jobs on the service's key -> estimated cost so far
+live_users: dict[tuple, float] = {}  # the same, keyed (user id, job id)
+backend = {"active": None, "pods": None, "pods_detail": "not checked yet", "local": None, "local_detail": "",
+           "checked": 0.0, "probing": False, "pods_failures": 0}
+local_jobs: set[str] = set()  # jobs whose sandboxes are containers on this server
 
 
 def probe_models(base_url: str, key: str) -> tuple[bool, str]:
@@ -189,23 +330,14 @@ def gateway_token(valid_for: int = 0) -> str | None:
         return None
 
 
-tapis_kept = {"at": 0.0}
-TAPIS_KEEP = 86400  # refresh the gateway's token daily, so its refresh token (a year, renewed
-                    # on each refresh) never lapses and a revoked one shows up in the log early
-
-
-def keep_tapis_token() -> None:
-    if not TAPIS_SERVICE_USER or time.time() - tapis_kept["at"] < TAPIS_KEEP:
-        return
-    tapis_kept["at"] = time.time()
-    if gateway_token(10**9) is None:  # longer than any access token: always refreshes
-        print(f"tapis: no usable refresh token for {TAPIS_SERVICE_USER}; they must sign in with Tapis again",
-              flush=True)
-
-
 def probe_vista() -> tuple[bool, str, str]:
     """(online, via, detail): the deployment's own port first, then the LiteLLM gateway."""
-    online, detail = probe_models(BASE_URL, Path(API_KEY_FILE).read_text().strip())
+    if not BASE_URL or not API_KEY_FILE:
+        return False, "", "not configured"
+    try:
+        online, detail = probe_models(BASE_URL, Path(API_KEY_FILE).read_text().strip())
+    except OSError as error:
+        return False, "", f"key file: {error}"
     if online:
         return True, "direct", ""
     detail = f"port: {detail}"
@@ -215,107 +347,73 @@ def probe_vista() -> tuple[bool, str, str]:
     if not token:
         return False, "", detail + f"; gateway: no Tapis token ({TAPIS_SERVICE_USER} must sign in with Tapis)"
     online, gateway = probe_models(LITELLM_URL, token)
+    if online:
+        # The gateway lists a model whether or not its deployment is up: ask the model itself.
+        online, gateway = probe_completion(LITELLM_URL, token, LITELLM_MODEL)
     return (True, "litellm", "") if online else (False, "", detail + f"; gateway: {gateway}")
 
 
-def probe_pool(endpoint: str, token_file: Path) -> tuple[bool, str]:
-    """Does a Beam pool answer? Its status command prints {"ok": true, ...} when it does."""
-    if not POOL_PROBE:
-        return True, ""
+answers: dict[str, tuple[float, bool, str]] = {}
+
+
+def probe_completion(base_url: str, key: str, model: str) -> tuple[bool, str]:
+    """Does the model itself answer (one token)? Asked at most every five minutes."""
+    cached = answers.get(model)
+    if cached and time.time() - cached[0] < 300:
+        return cached[1], cached[2]
     try:
-        env = {**os.environ, "BEAM_POOL_TOKEN": token_file.read_text().strip()}
-        result = subprocess.run(POOL_PROBE.format(endpoint=endpoint).split(), capture_output=True, text=True,
-                                timeout=45, env=env)
-        # The status JSON is the last line, on stdout or (for errors) stderr.
-        lines = [l for l in (result.stdout + "\n" + result.stderr).splitlines() if l.strip()]
-        line = next((l for l in reversed(lines) if l.startswith("{")), lines[-1] if lines else "")
-        try:
-            status = json.loads(line) if line.startswith("{") else {}
-        except ValueError:
-            status = {}
-        # Errors look like {"ok": false, "error": {...}}; a status has "workers" with "ready" flags.
-        if status.get("ok") is False or "error" in status:
-            error = status.get("error") or {}
-            detail = error.get("message") if isinstance(error, dict) else str(error)
-            return False, detail or "error"
-        workers = status.get("workers")
-        if isinstance(workers, list):
-            ready = sum(1 for w in workers if w.get("ready"))
-            if ready:
-                return True, f"{ready} of {len(workers)} workers ready"
-            return False, f"{len(workers)} workers, none ready" if workers else "no workers"
-        if status.get("ok"):
-            return True, ""
-        return False, (line or result.stderr.strip())[-160:] or "no answer"
-    except subprocess.TimeoutExpired:
-        return False, "status probe timed out"
+        request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", headers={
+            "Authorization": "Bearer " + key, "Content-Type": "application/json"}, data=json.dumps({
+                "model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}).encode())
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
+    except urllib.error.HTTPError as error:
+        result = (False, f"{model} is listed but does not answer (HTTP {error.code})")
     except Exception as error:
-        return False, f"{type(error).__name__}: {str(error)[:120]}"
+        result = (False, f"{model} does not answer ({type(error).__name__})")
+    answers[model] = (time.time(), *result)
+    return result
 
 
-def local_token() -> str:
-    if not LOCAL_POOL_TOKEN_FILE.exists():
-        import secrets
-        LOCAL_POOL_TOKEN_FILE.parent.mkdir(mode=0o700, exist_ok=True)
-        LOCAL_POOL_TOKEN_FILE.touch(mode=0o600)
-        LOCAL_POOL_TOKEN_FILE.write_text(secrets.token_hex(32) + "\n")
-    return LOCAL_POOL_TOKEN_FILE.read_text().strip()
-
-
-def local_compose(*args: str) -> None:
-    env = {**os.environ, "BEAM_POOL_TOKEN": local_token()}
-    result = subprocess.run([*LOCAL_COMPOSE, *args], capture_output=True, text=True, timeout=600, env=env)
-    if result.returncode:
-        raise RuntimeError(f"docker compose {' '.join(args)}: {result.stderr.strip()[-300:]}")
-
-
-def local_pool_running() -> bool:
+def shared_key() -> str | None:
     try:
-        env = {**os.environ, "BEAM_POOL_TOKEN": local_token()}
-        result = subprocess.run([*LOCAL_COMPOSE, "ps", "-q", "--status", "running"], capture_output=True, text=True,
-                                timeout=60, env=env)
-        return bool(result.stdout.strip())
-    except Exception:
-        return False
+        return SHARED_KEY_FILE.read_text().strip() or None
+    except OSError:
+        return None
 
 
-def pool_probe_thread() -> None:
-    before = pool["active"]
-    tapis_ok, tapis_detail = probe_pool(TAPIS_ENDPOINT, POOL_TOKEN_FILE)
-    pool.update(tapis=tapis_ok, tapis_detail=tapis_detail)
-    if tapis_ok:
-        active = "tapis"
-        pool["tapis_ok_since"] = pool["tapis_ok_since"] or time.time()
-        # Stop the failsafe pool (this or an earlier worker may have started it) once Tapis has
-        # been back for LOCAL_HOLD and nothing runs on it.
-        if LOCAL_POOL and not local_jobs and time.time() - pool["tapis_ok_since"] >= LOCAL_HOLD and local_pool_running():
-            try:
-                local_compose("stop")
-                pool.update(local=False, local_detail="stopped: Tapis is back")
-                print("local pool stopped: Tapis is back", flush=True)
-            except Exception as error:
-                print("stopping the local pool failed:", error, flush=True)
-        elif LOCAL_POOL and pool["local"] is None and local_pool_running():
-            pool["local"] = True  # found running (started by an earlier worker)
-    elif LOCAL_POOL:
-        pool["tapis_ok_since"] = 0.0
-        if not pool["local"] and time.time() - pool["local_started"] >= 120:
-            pool["local_started"] = time.time()
-            print(f"Tapis pool unreachable ({tapis_detail}); starting the local pool ({LOCAL_WORKERS} workers)", flush=True)
-            try:
-                local_compose("up", "-d", "--scale", f"worker={LOCAL_WORKERS}")
-            except Exception as error:
-                print("starting the local pool failed:", error, flush=True)
-        local_ok, local_detail = probe_pool(LOCAL_ENDPOINT, LOCAL_POOL_TOKEN_FILE)
-        pool.update(local=local_ok, local_detail=local_detail)
-        active = "local" if local_ok else None
-    else:
-        pool["tapis_ok_since"] = 0.0
-        active = None
-    pool.update(active=active, checked=time.time(), probing=False)
-    if active != before:
-        print("sandboxes:", active or f"none (Tapis: {tapis_detail}; local: {pool['local_detail']})", flush=True)
-        publish_status()
+def today_start() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
+
+
+def shared_spent() -> float:
+    """Estimated spend on the service's key today (UTC): finished jobs plus running ones."""
+    if time.time() - shared["spent_checked"] >= 60:
+        try:
+            rows = api("GET", f"?provider=eq.{SHARED}&started_at=gte.{today_start().replace('+', '%2B')}"
+                              "&status=neq.running&select=cost_usd")
+            shared.update(spent=sum(float(r.get("cost_usd") or 0) for r in rows), spent_checked=time.time())
+        except Exception as error:
+            print("reading today's spend failed:", error, flush=True)
+    return shared["spent"] + sum(live_cost.values())
+
+
+def user_spent(user_id: str) -> float:
+    """What an account has used of the service's key in all: finished jobs plus running ones."""
+    if time.time() - shared["by_user_checked"] >= 30:
+        try:
+            rows = api("GET", f"?provider=eq.{SHARED}&status=neq.running&cost_usd=not.is.null&select=user_id,cost_usd")
+            totals: dict[str, float] = {}
+            for r in rows:
+                totals[r["user_id"]] = totals.get(r["user_id"], 0.0) + float(r["cost_usd"] or 0)
+            shared.update(by_user=totals, by_user_checked=time.time())
+        except Exception as error:
+            print("reading accounts' spend failed:", error, flush=True)
+    return shared["by_user"].get(user_id, 0.0) + sum(cost for (uid, _), cost in live_users.items() if uid == user_id)
+
+
+def has_credit(user_id: str) -> bool:
+    return user_spent(user_id) < SHARED_USER_LIMIT
 
 
 def probe_retrieval() -> tuple[bool, str]:
@@ -323,9 +421,9 @@ def probe_retrieval() -> tuple[bool, str]:
     if RETRIEVAL == "0":
         return False, "disabled"
     try:
-        if subprocess.run(["docker", "image", "inspect", RETRIEVAL_IMAGE], capture_output=True, timeout=30).returncode:
-            return False, f"{RETRIEVAL_IMAGE} not built (scripts/setup-retrieval.sh)"
-        ps = subprocess.run(["docker", "ps", "--filter", "name=eureka-retrieval", "--filter", "health=healthy", "-q"],
+        if subprocess.run(["docker", "image", "inspect", AGENT_IMAGE], capture_output=True, timeout=30).returncode:
+            return False, f"{AGENT_IMAGE} not built (scripts/setup-retrieval.sh in the harness)"
+        ps = subprocess.run(["docker", "ps", "--filter", f"name={RETRIEVAL_SERVICE}", "--filter", "health=healthy", "-q"],
                             capture_output=True, text=True, timeout=30)
         if not ps.stdout.strip():
             return False, "retrieval service not running or not healthy"
@@ -334,68 +432,205 @@ def probe_retrieval() -> tuple[bool, str]:
         return False, f"{type(error).__name__}: {str(error)[:120]}"
 
 
-def refresh_status() -> None:
-    """Probe VISTA (inline, a few seconds at most) and the pool (in a thread) every
-    STATUS_EVERY seconds; publish prover_status on change and at least once a minute."""
-    if time.time() - vista["checked"] >= STATUS_EVERY:
-        online, via, detail = probe_vista()
-        changed = online != vista["online"] or via != vista["via"]
-        vista.update(online=online, via=via, detail=detail, checked=time.time())
-        if changed:
-            print("vista", f"online ({via})" if online else f"offline: {detail}", flush=True)
-        if changed or time.time() - vista["published"] >= 60:
-            publish_status()
-    keep_tapis_token()
-    if not pool["probing"] and time.time() - pool["checked"] >= STATUS_EVERY:
-        pool["probing"] = True
-        threading.Thread(target=pool_probe_thread, daemon=True).start()
-    if time.time() - retrieval["checked"] >= STATUS_EVERY:
+def shared_usable() -> bool:
+    return bool(shared["ok"]) and shared_spent() < SHARED_DAILY_LIMIT
+
+
+def probe_shared() -> tuple[bool, str]:
+    key = shared_key()
+    if not key:
+        return False, f"no key in {SHARED_KEY_FILE.name}"
+    ok, detail = probe_models(DEEPSEEK["base_url"], key)
+    return ok, "" if ok else f"DeepSeek: {detail}"
+
+
+def serving() -> tuple[str, str]:
+    """(serving, detail) for the status bar: whose credentials a new job without a key of
+    its own would use right now."""
+    spent = shared_spent() if shared["ok"] else 0.0
+    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account (estimated at {PRICING_NOTE}); ${spent:.2f} used by everyone today"
+              + (f" of ${SHARED_DAILY_LIMIT:.0f}" if SHARED_DAILY_LIMIT != float("inf") else ""))
+    key = "Eureka's DeepSeek key (DeepSeek V4.1 Flash, deepseek-flash)"
+    if SERVE_WITH == "deepseek" and shared["ok"]:
+        if spent < SHARED_DAILY_LIMIT:
+            return SHARED, f"{key}; {budget}"
+        if not vista["online"]:
+            return "", f"{key} has reached today's budget ({budget}); jobs wait until 00:00 UTC"
+    if vista["online"]:
+        return "vista", f"{LITELLM_MODEL if vista['via'] == 'litellm' else VISTA_MODEL} on VISTA" + \
+            (" through TACC's gateway" if vista["via"] == "litellm" else "")
+    if shared["ok"] and spent < SHARED_DAILY_LIMIT:
+        return SHARED, f"VISTA is not answering; {key}; {budget}"
+    reason = shared["detail"] or ("today's budget is used" if shared["ok"] else "")
+    return "", f"no model credentials are usable right now ({reason or vista['detail']})"
+
+
+# -- Status: sandboxes ---------------------------------------------------------------------
+
+def write_private(path: Path, text: str) -> None:
+    try:
+        if path.read_text() == text:
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    scratch = path.with_name(path.name + ".tmp")
+    scratch.touch(mode=0o600)
+    scratch.write_text(text)
+    os.replace(scratch, path)
+
+
+def pod_token() -> tuple[str | None, str]:
+    """(token, detail): the operator's TACC access token for the Pods API, refreshed as
+    needed and written to POD_TOKEN_FILE. A token someone placed in that file by hand is
+    used until it expires."""
+    token, detail = None, ""
+    try:
+        token, detail = tapis_auth.pods_access(1800)
+    except Exception as error:
+        detail = f"{type(error).__name__}: {str(error)[:120]}"
+    if token:
+        write_private(POD_TOKEN_FILE, token + "\n")
+        return token, detail
+    try:
+        manual = POD_TOKEN_FILE.read_text().strip()
+    except OSError:
+        manual = ""
+    left = tapis_auth.jwt_expiry(manual) - time.time()
+    if manual and left > 600:
+        return manual, f"a token placed in {POD_TOKEN_FILE.name}, valid {left / 3600:.1f} h more"
+    who = TAPIS_SERVICE_USER or "the operator"
+    return None, f"{detail or 'no TACC token'}: {who} connects the TACC account at /auth/tapis/login?for=pods"
+
+
+def probe_pods() -> tuple[bool, str]:
+    """Can agents get TACC pods? A valid token, and the Pods API answering with it."""
+    if not TAPIS_PODS:
+        return False, "disabled (TAPIS_PODS=0)"
+    token, detail = pod_token()
+    if not token:
+        return False, detail
+    try:
+        request = urllib.request.Request(PODS_API, headers={"X-Tapis-Token": token})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            pods = (json.loads(response.read()).get("result") or [])
+        ours = sum(1 for p in pods if str(p.get("pod_id", "")).startswith("eur"))
+        return True, f"one TACC pod per agent ({POD_IMAGE.split(':')[-1]}); {ours} running now"
+    except urllib.error.HTTPError as error:
+        return False, f"TACC Pods API: HTTP {error.code}"
+    except Exception as error:
+        return False, f"TACC Pods API unreachable ({type(error).__name__})"
+
+
+def steady_pods(ok: bool, detail: str) -> tuple[bool, str]:
+    """Pods stay the sandboxes through a slow or failed answer from the Pods API: only
+    POD_PATIENCE failures in a row move work to this server, and one good answer brings it
+    back. A missing or refused token is not a hiccup and counts at once."""
+    if ok:
+        backend["pods_failures"] = 0
+        return ok, detail
+    backend["pods_failures"] += 1
+    hiccup = "unreachable" in detail or re.search(r"HTTP (408|429|5\d\d)", detail) is not None
+    if hiccup and backend["pods"] and backend["pods_failures"] < POD_PATIENCE:
+        return True, f"one TACC pod per agent; the Pods API did not answer the last {backend['pods_failures']} check(s) ({detail})"
+    return False, detail
+
+
+def probe_local() -> tuple[bool, str]:
+    if not LOCAL_SANDBOXES:
+        return False, "disabled (LOCAL_SANDBOXES=0)"
+    try:
+        if subprocess.run(["docker", "image", "inspect", LOCAL_IMAGE], capture_output=True, timeout=30).returncode:
+            return False, f"{LOCAL_IMAGE} is not built (scripts/setup-runtime.sh in the harness)"
+    except Exception as error:
+        return False, f"docker: {type(error).__name__}: {str(error)[:120]}"
+    if not PACKAGES.is_dir():
+        return False, f"{PACKAGES} is missing"
+    return True, f"one container per agent on this server, {LOCAL_JOBS} jobs at once"
+
+
+def backend_probe_thread() -> None:
+    before = backend["active"]
+    try:
+        pods_ok, pods_detail = steady_pods(*probe_pods())
+        local_ok, local_detail = probe_local()
+        backend.update(pods=pods_ok, pods_detail=pods_detail, local=local_ok, local_detail=local_detail)
+        active = "tapis" if pods_ok else "local" if local_ok else None
+        backend.update(active=active)
         on, detail = probe_retrieval()
+        if on and active == "tapis":
+            detail += " (for agents in pods the tools run on this server)"
         if on != retrieval["on"] or retrieval["checked"] == 0:
             print("search tools:", "on" if on else f"off ({detail})", flush=True)
-            retrieval.update(on=on, detail=detail, checked=time.time())
-            publish_status()
-        retrieval.update(checked=time.time())
+            before = None   # publish
+        retrieval.update(on=on, detail=detail, checked=time.time())
+    finally:
+        backend.update(checked=time.time(), probing=False)
+    if backend["active"] != before:
+        print("sandboxes:", backend_detail(), flush=True)
+        publish_status()
 
 
-def vista_online() -> bool:
-    refresh_status()
-    return bool(vista["online"])
-
-
-def pool_available() -> str | None:
-    """Which pool new jobs go to: 'tapis', 'local' (if it has a free worker), or None (wait)."""
-    if pool["active"] == "local" and len(local_jobs) >= LOCAL_WORKERS:
+def backend_available() -> str | None:
+    """Where a new job's sandboxes go: 'tapis', 'local' (if a slot is free), or None (wait)."""
+    if backend["active"] == "local" and len(local_jobs) >= LOCAL_JOBS:
         return None
-    return pool["active"]
+    return backend["active"]
 
 
-def pool_detail() -> str:
-    if pool["active"] == "tapis":
-        return f"Tapis pool: {pool['tapis_detail']}" + ("; the local failsafe pool is still up" if pool["local"] else "")
-    if pool["active"] == "local":
-        return f"Tapis pool: {pool['tapis_detail']}; running on this server's failsafe pool ({LOCAL_WORKERS} workers)"
-    if pool["checked"] == 0:
+def backend_detail() -> str:
+    if backend["checked"] == 0:
         return "not checked yet"
-    return f"Tapis pool: {pool['tapis_detail']}" + (f"; local pool: {pool['local_detail']}" if LOCAL_POOL else "")
+    if backend["active"] == "tapis":
+        return backend["pods_detail"]
+    if backend["active"] == "local":
+        return f"{backend['local_detail']}. TACC pods: {backend['pods_detail']}"
+    return f"TACC pods: {backend['pods_detail']}; this server: {backend['local_detail']}"
+
+
+def refresh_status() -> None:
+    """Probe the model endpoints (inline, a few seconds at most) and the sandboxes (in a
+    thread) every STATUS_EVERY seconds; publish prover_status on change and once a minute."""
+    changed = False
+    if time.time() - vista["checked"] >= STATUS_EVERY:
+        online, via, detail = probe_vista()
+        if online != vista["online"] or via != vista["via"]:
+            changed = True
+            if BASE_URL:
+                print("vista", f"online ({via})" if online else f"offline: {detail}", flush=True)
+        vista.update(online=online, via=via, detail=detail, checked=time.time())
+    if time.time() - shared["checked"] >= STATUS_EVERY:
+        ok, detail = probe_shared()
+        if ok != shared["ok"]:
+            changed = True
+            print("the service's DeepSeek key:", "answers" if ok else detail, flush=True)
+        shared.update(ok=ok, detail=detail, checked=time.time())
+    if changed or time.time() - vista["published"] >= 60:
+        publish_status()
+    if not backend["probing"] and time.time() - backend["checked"] >= STATUS_EVERY:
+        backend["probing"] = True
+        threading.Thread(target=backend_probe_thread, daemon=True).start()
 
 
 def publish_status() -> None:
     try:
+        serve, detail = serving()
+        on_vista = serve == "vista"
         rest("prover_status", "POST", "", {
             "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
-            "pool_online": pool["active"] is not None, "pool": pool["active"] or "", "pool_detail": pool_detail(),
-            "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"],
-            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", (LITELLM_URL if vista["via"] == "litellm" else BASE_URL) or ""),
-            "model": LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL, "vista_via": vista["via"],
-            "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
+            "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
+            "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
+            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else DEEPSEEK["base_url"]) or ""),
+            "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else DEEPSEEK["model"],
+            "vista_via": vista["via"], "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
+            "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
         }, prefer="resolution=merge-duplicates,return=minimal")
         vista["published"] = time.time()
     except Exception as error:
         print("publishing prover status failed:", error, flush=True)
 
 
-# -- Users' own keys ---------------------------------------------------------------------
+# -- Users' own keys and routing -----------------------------------------------------------
 
 def usable_keys() -> dict:
     """user_id -> key row, for keys with budget left."""
@@ -414,14 +649,21 @@ def key_row(user_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
-def route_for(job: dict, online: bool, keys: dict):
-    """('vista', None), ('deepseek', key row), or None when the job cannot run right now."""
+def route_for(job: dict, online: bool, keys: dict, service: bool = False, prefer: str | None = None):
+    """(provider, key row or None), or None when the job cannot run right now.
+    `online`: VISTA answers. `service`: the service's DeepSeek key is usable (it answers and
+    today's budget is not used up). `prefer`: SERVE_WITH."""
+    prefer = prefer or SERVE_WITH
     key = keys.get(job["user_id"])
-    if not online:
-        return (DEEPSEEK["provider"], key) if key else None
     if key and key.get("use_when") == "always":
         return (DEEPSEEK["provider"], key)
-    return ("vista", None)
+    if service and prefer == "deepseek":
+        return (SHARED, None)
+    if online:
+        return ("vista", None)
+    if service:
+        return (SHARED, None)
+    return (DEEPSEEK["provider"], key) if key else None
 
 
 def cost_usd(usage: dict, model: str) -> float:
@@ -440,14 +682,17 @@ USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning
 
 EVENT_SKIP = {"request_start", "request_end"}   # per-try plumbing; retries and errors are kept
 TRIM = {"text": 4000, "arguments": 6000, "output": 6000, "detail": 4000, "last_message": 2000,
-        "note": 2000, "error": 2000, "reason": 1000, "from": 1000, "to": 1000}
+        "note": 6000, "error": 2000, "reason": 1000, "from": 1000, "to": 1000}
 CANDIDATE_LIMIT = 40000
+EDITS = ("write_file", "apply_patch")
+LEAD = "attempt-000001"
 
 
-def new_trace_state() -> dict:
+def new_trace_state(sources: dict | None = None) -> dict:
     return {"offset": 0, "seq": 0, "usage": dict.fromkeys(USAGE_KEYS, 0), "turns": 0, "attempts": [],
             "run_end": None, "pending": [], "agents": {}, "tools": {}, "last_text": "", "candidate": None,
-            "candidate_at": None, "last_ts": None, "submitted": set()}
+            "candidate_at": None, "last_ts": None, "submitted": set(), "edited": None,
+            "tracker": harness_jobs.FileTracker(sources or {})}
 
 
 def iso_ms(ts_ms) -> str:
@@ -457,7 +702,7 @@ def iso_ms(ts_ms) -> str:
 def normalize_event(seq: int, event: dict) -> dict:
     """A job_events row: the trace event minus paths, long strings trimmed."""
     data = {k: v for k, v in event.items()
-            if k not in ("event", "attempt", "ts_ms", "turn", "artifacts", "request", "candidate")}
+            if k not in ("event", "attempt", "ts_ms", "turn", "artifacts", "request", "response", "candidate", "files")}
     for key, limit in TRIM.items():
         value = data.get(key)
         if isinstance(value, str) and len(value) > limit:
@@ -474,7 +719,7 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
             commands = []
             for r in results if isinstance(results, list) else []:
                 msgs = r.get("messages") or []
-                errors = [m.get("text", "")[:400] for m in msgs if m.get("severity") == "error"]
+                errors = [str(m.get("text") or m.get("message") or "")[:400] for m in msgs if m.get("severity") == "error"]
                 commands.append({"command": str(r.get("command", ""))[:300], "success": bool(r.get("success")), "errors": errors[:3]})
             return {"commands": commands[:40], "succeeded": sum(c["success"] for c in commands), "total": len(commands)}
         if name == "lean_sync":
@@ -484,7 +729,7 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
                       "message": str(d.get("message", ""))[:400]}
                      for d in ((r.get("readiness") or {}).get("blocking_diagnostics") or [])]
             return {"errors": counts.get("error", 0), "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
-                    "path": r.get("path"), "diagnostics": diags[:20]}
+                    "path": r.get("path") or json.loads(arguments or "{}").get("path"), "diagnostics": diags[:20]}
         if name == "shell":
             m = re.search(r"--- exit status: (\d+) ---", output or "")
             return {"exit": int(m.group(1)) if m else None, "command": str(json.loads(arguments or "{}").get("command", ""))[:400]}
@@ -493,6 +738,11 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
             content = args.get("content") if isinstance(args.get("content"), str) else ""
             return {"path": args.get("path"), "bytes": len(content.encode()), "sorries": len(re.findall(r"\bsorry\b", content)),
                      "lines": content.count("\n") + 1 if content else 0}
+        if name == "apply_patch":
+            patch = str(json.loads(arguments or "{}").get("patch") or "")
+            lines = patch.split("\n")
+            return {"paths": re.findall(r"(?m)^\*\*\* Update File:\s*(\S+)", patch)[:20],
+                    "added": sum(1 for l in lines if l.startswith("+")), "removed": sum(1 for l in lines if l.startswith("-"))}
     except (ValueError, AttributeError, TypeError):
         return None
     return None
@@ -515,7 +765,7 @@ def turn_reasoning(agent: dict, turn) -> str | None:
 
 
 def note_event(state: dict, event: dict) -> None:
-    """Fold one event into the live summary (agents, current activity, candidate proof)."""
+    """Fold one event into the live summary (agents, current activity, the proof files)."""
     kind, attempt, ts = event.get("event"), event.get("attempt"), event.get("ts_ms")
     state["last_ts"] = ts
     if attempt and attempt != "harness":
@@ -526,7 +776,7 @@ def note_event(state: dict, event: dict) -> None:
         agent = None
     if kind == "attempt_start" and agent:
         agent.update(label=event.get("label") or attempt, role=event.get("role") or "", artifacts=event.get("artifacts"),
-                     phase="attaching sandbox", since=ts)
+                     phase="starting sandbox", since=ts)
     elif kind == "model_start" and agent:
         agent.update(phase="thinking", since=ts, tool=None, turns=max(agent["turns"], int(event.get("turn") or 0)))
     elif kind == "model" and agent:
@@ -539,24 +789,28 @@ def note_event(state: dict, event: dict) -> None:
         name = event.get("name") or "tool"
         agent.update(phase="tool", tool=name, since=ts)
         state["tools"][name] = state["tools"].get(name, 0) + 1
-        if name == "write_file":
-            try:
-                args = json.loads(event.get("arguments") or "{}")
-            except ValueError:
-                args = {}
-            if str(args.get("path", "")).endswith("Solution.lean") and isinstance(args.get("content"), str):
-                state["candidate"] = args["content"][:CANDIDATE_LIMIT]
-                state["candidate_at"] = iso_ms(ts)
     elif kind == "tool" and agent:
         agent.update(phase="thinking", tool=None, since=ts)
-    elif kind == "submit" and agent:
-        agent.update(phase="submitted", since=ts)
-        state["submitted"].add(attempt)
+        if event.get("name") in EDITS and not event.get("error"):
+            changed = state["tracker"].edit(attempt, event["name"], event.get("arguments") or "")
+            event["_changed"] = changed
+            if changed and agent.get("role", "").lower() != "helper":
+                state["edited"] = attempt
+                state["candidate_at"] = iso_ms(ts)
+    elif kind in ("submit", "finish", "finish_report") and agent:
+        agent.update(phase={"submit": "submitted", "finish": "handed back", "finish_report": "reported"}[kind], since=ts)
+        if kind == "submit":
+            state["submitted"].add(attempt)
     elif kind == "verification_start" and agent:
         agent.update(phase="verifying", since=ts)
+    elif kind == "compaction_start" and agent:
+        agent.update(phase="compacting", since=ts)
     elif kind == "attempt_end" and agent:
         agent.update(status=event.get("status") or "finished", phase=event.get("status") or "finished", since=ts,
                      ended=ts, turns=event.get("turns") or agent["turns"])
+        saved = harness_jobs.read_candidate(event.get("candidate"), list(state["tracker"].sources))
+        if saved:
+            state["tracker"].seed(attempt, saved)
     elif kind == "agent_error" and agent:
         agent.update(phase="error", since=ts)
     elif kind == "request_retry" and agent:
@@ -580,22 +834,19 @@ def read_trace(path: Path, state: dict) -> dict:
                 continue
             kind = event.get("event")
             note_event(state, event)
+            changed = event.pop("_changed", None)
             if kind not in EVENT_SKIP:
                 row = normalize_event(state["seq"], event)
+                name = event.get("name")
                 if kind == "tool":
-                    summary = tool_summary(event.get("name") or "", event.get("arguments") or "", event.get("output") or "")
+                    summary = tool_summary(name or "", event.get("arguments") or "", event.get("output") or "")
                     if summary is not None:
                         row["data"]["summary"] = summary
-                elif event.get("name") == "write_file" and kind in ("tool_start", "tool"):
-                    # The arguments are trimmed above; keep the written file itself (the proof as
-                    # it evolves) whole, within CANDIDATE_LIMIT.
-                    row["data"]["summary"] = tool_summary("write_file", event.get("arguments") or "", "")
-                    try:
-                        content = json.loads(event.get("arguments") or "{}").get("content")
-                        if isinstance(content, str):
-                            row["data"]["content"] = content[:CANDIDATE_LIMIT]
-                    except ValueError:
-                        pass
+                    if changed:
+                        # The files this edit left, whole (the proof as it evolves).
+                        row["data"]["changed"] = [{**c, "content": c["content"][:CANDIDATE_LIMIT]} for c in changed]
+                elif kind == "tool_start" and name in EDITS:
+                    row["data"]["summary"] = tool_summary(name, event.get("arguments") or "", "")
                 elif kind == "model":
                     reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), event.get("turn"))
                     if reasoning:
@@ -647,7 +898,7 @@ def stream_activity(agent: dict) -> dict:
         for line in lines:
             try:
                 data = json.loads(json.loads(line).get("data") or "{}")
-            except ValueError:
+            except (ValueError, AttributeError):
                 continue
             kind = data.get("type", "")
             if kind.endswith(".delta"):
@@ -670,6 +921,42 @@ def stream_activity(agent: dict) -> dict:
     return out
 
 
+def sandbox_activity(agent: dict) -> dict:
+    """An agent's TACC pod, from the state the harness keeps beside its artifacts: the pod's
+    id, and while it starts, what Tapis says it is doing."""
+    out = {}
+    try:
+        state = Path(agent["artifacts"]) / "tapis" if agent.get("artifacts") else None
+        if not state or not state.is_dir():
+            return out
+        out["pod"] = json.loads((state / "pod.json").read_text()).get("id")
+        if (state / "runtime.json").is_file():
+            out["pod_ready_s"] = json.loads((state / "runtime.json").read_text()).get("ready_seconds")
+        elif (state / "startup.jsonl").is_file():
+            last = (state / "startup.jsonl").read_text().strip().splitlines()[-1]
+            step = json.loads(last)
+            out["pod_status"] = " · ".join(str(x) for x in (step.get("status"), step.get("phase"), step.get("message")) if x)[:200]
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def progress_files(state: dict) -> list[dict]:
+    """The proof files of the lead that edited last (else the first lead), as they stand."""
+    tracker = state["tracker"]
+    attempt = state["edited"] or (LEAD if LEAD in state["agents"] else None)
+    files = tracker.files(attempt) if attempt else tracker.sources
+    unknown = tracker.unknown.get(attempt, set()) if attempt else set()
+    out, room = [], 4 * CANDIDATE_LIMIT
+    for path, text in files.items():
+        shown = text[:min(CANDIDATE_LIMIT, max(room, 0))]
+        room -= len(shown)
+        out.append({"path": path, "content": shown, "sorries": len(re.findall(r"\bsorry\b", text)),
+                    "lines": text.count("\n") + 1, "changed": text != tracker.sources.get(path),
+                    **({"stale": True} if path in unknown else {}), **({"cut": True} if len(shown) < len(text) else {})})
+    return out
+
+
 def progress_record(state: dict, model: str | None) -> dict:
     """jobs.progress: the live summary the site renders."""
     agents = []
@@ -678,12 +965,17 @@ def progress_record(state: dict, model: str | None) -> dict:
                "phase": a["phase"], "since": iso_ms(a["since"]) if a["since"] else None, "tool": a["tool"],
                "started": iso_ms(a["started"]) if a["started"] else None, "ended": iso_ms(a["ended"]) if a["ended"] else None,
                "usage": a["usage"]}
+        row.update(sandbox_activity(a))
         if a["status"] == "running" and a["phase"] == "thinking":
             row.update(stream_activity(a))
         agents.append(row)
     usage = {k: int(state["usage"].get(k, 0)) for k in USAGE_KEYS}
+    files = progress_files(state)
+    edited = [f for f in files if f["changed"]]
     record = {"updated_at": now(), "turns": state["turns"], "usage": usage, "tools": state["tools"],
-              "agents": agents, "last_text": state["last_text"], "candidate": state["candidate"],
+              "agents": agents, "last_text": state["last_text"], "files": files,
+              # The primary file once the agent has touched anything (what single-file jobs show).
+              "candidate": files[0]["content"] if edited and files else None,
               "candidate_at": state["candidate_at"], "events": state["seq"],
               "last_event_at": iso_ms(state["last_ts"]) if state["last_ts"] else None}
     if model in PRICING:
@@ -693,11 +985,10 @@ def progress_record(state: dict, model: str | None) -> dict:
 
 def push_events(job: dict, state: dict) -> None:
     """Append the trace events read since the last call to job_events (idempotent by seq)."""
-    if not state["pending"]:
-        return
-    rows = [{"job_id": job["id"], **e} for e in state["pending"]]
-    rest("job_events", "POST", "?on_conflict=job_id,seq", rows, prefer="resolution=merge-duplicates,return=minimal")
-    state["pending"] = []
+    while state["pending"]:
+        rows = [{"job_id": job["id"], **e} for e in state["pending"][:100]]
+        rest("job_events", "POST", "?on_conflict=job_id,seq", rows, prefer="resolution=merge-duplicates,return=minimal")
+        del state["pending"][:100]
 
 
 # -- Jobs --------------------------------------------------------------------------------
@@ -706,99 +997,119 @@ def claim(online: bool, keys: dict) -> dict | None:
     # Jobs stopped from the site before they started.
     api("PATCH", "?status=eq.queued&cancel_requested_at=not.is.null",
         {"status": "cancelled", "finished_at": now(), "log": "stopped by you before it started"})
-    if online:
-        queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=1")
-    else:
-        if not keys:
-            return None
-        ids = ",".join(keys)
-        queued = api("GET", f"?status=eq.queued&cancel_requested_at=is.null&user_id=in.({ids})&order=created_at.asc&limit=1")
-    if not queued:
-        return None
-    route = route_for(queued[0], online, keys)
-    if route is None:
-        return None
-    # Conditional update: if another worker took it first, nothing is returned.
-    taken = api("PATCH", f"?id=eq.{queued[0]['id']}&status=eq.queued&cancel_requested_at=is.null",
-                {"status": "running", "started_at": now()})
-    if not taken:
-        return None
-    taken[0]["route"] = route
-    taken[0]["pool"] = pool["active"]
-    if taken[0]["pool"] == "local":
-        local_jobs.add(taken[0]["id"])
-    return taken[0]
+    queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=25")
+    service = shared_usable()
+    for job in queued:
+        route = route_for(job, online, keys, service and has_credit(job["user_id"]))
+        if route is None:
+            continue
+        # Conditional update: if another worker took it first, nothing is returned.
+        taken = api("PATCH", f"?id=eq.{job['id']}&status=eq.queued&cancel_requested_at=is.null",
+                    {"status": "running", "started_at": now()})
+        if not taken:
+            continue
+        taken[0]["route"] = route
+        taken[0]["pool"] = backend["active"]
+        if taken[0]["pool"] == "local":
+            local_jobs.add(taken[0]["id"])
+        return taken[0]
+    return None
 
 
-def finish(job: dict, status: str, log: str, proof: str | None = None, usage: dict | None = None) -> None:
-    body = {"status": status, "finished_at": now(), "log": log[-20000:], "proof": proof}
+def finish(job: dict, status: str, log: str, proof: str | None = None, usage: dict | None = None,
+           report: str | None = None, files: list | None = None) -> None:
+    body = {"status": status, "finished_at": now(), "log": log[-20000:], "proof": proof,
+            "report": report[:60000] if report else None, "result_files": files or None, "harness": f"{HARNESS} · {LEAN}".strip(" ·")}
     if usage is not None:
         body["usage"] = usage
         body["cost_usd"] = usage.get("cost_usd")
     api("PATCH", f"?id=eq.{job['id']}", body)
+    if job.get("request_id"):
+        # The work goes to the request's branch in the project's repository, to be accepted there.
+        try:
+            project_git.job_done(job, status, files or [], report or (log[-1500:] if status == "failed" else None))
+        except Exception as error:
+            print("job", job["id"], "handing the result to the project failed:", repr(error), flush=True)
 
 
 def tail(path: Path) -> str:
     return path.read_text(errors="replace")[-20000:] if path.exists() else ""
 
 
+def key_file_for(base: Path, secret: str) -> Path:
+    path = base / ".model-key"
+    path.touch(mode=0o600)
+    path.write_text(secret)
+    return path
+
+
 def run(job: dict) -> None:
-    names = job["theorems"]
-    if not names or not all(NAME.match(n) for n in names):
-        return finish(job, "failed", "invalid theorem name")
-    if "sorry" not in job["lean"]:
-        return finish(job, "failed", "the file has no sorry to prove")
     provider, key = job.get("route") or ("vista", None)
     # One directory per attempt, so a requeued job doesn't collide with its last run.
     base = HERE / "runs" / job["id"] / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     base.mkdir(parents=True)
-    source = base / "Problem.lean"
-    source.write_text(job["lean"])
     problem, out = base / "problem", base / "run"
-    setup = subprocess.run([EUREKA / "scripts/new-problem.sh", source, problem, *names],
-                           capture_output=True, text=True)
-    if setup.returncode:
-        return finish(job, "failed", setup.stdout + setup.stderr)
-    env = {**os.environ, "LOGPROBS": "false", "MAX_TURNS": MAX_TURNS,
-           "BASE_URL": BASE_URL, "API_KEY_FILE": API_KEY_FILE, "MODEL": VISTA_MODEL}
-    if RETRIEVAL == "1" or (RETRIEVAL == "auto" and retrieval["on"]):
-        env["RETRIEVAL"] = "1"   # run.sh: --image eureka-agent:local --mcp tools/retrieval/mcp.json
-    else:
-        env.pop("RETRIEVAL", None)
-    job["retrieval"] = env.get("RETRIEVAL") == "1"
+    try:
+        # A request made in a project's workbench runs on the repository's files at the
+        # commit it was made on (project_git.py); a free-standing job carries its own.
+        built = harness_jobs.build(project_git.job_inputs(job) if job.get("project_id") else job, problem, EUREKA)
+    except (JobError, project_git.Refused) as error:
+        local_jobs.discard(job["id"])
+        return finish(job, "failed", f"Error: {error}")
+    if job.get("request_id"):
+        rest("project_requests", "PATCH", f"?id=eq.{job['request_id']}", {"status": "running"}, prefer="return=minimal")
+    env = harness_env(base)
+    env.update(LOGPROBS="false", MAX_TURNS=MAX_TURNS)
     key_file = None
     if provider == DEEPSEEK["provider"]:
-        # The user's key goes to the harness through a file only it can read, removed as
-        # soon as the run has started (run.sh reads it before backgrounding the harness).
-        key_file = base / ".model-key"
-        key_file.touch(mode=0o600)
-        key_file.write_text(key["api_key"])
+        # The key goes to the harness through a file only it can read, removed as soon as
+        # the run has started (run.sh reads it before backgrounding the harness).
+        key_file = key_file_for(base, key["api_key"])
         model = key.get("model") or DEEPSEEK["model"]
-        env.update(BASE_URL=DEEPSEEK["base_url"], API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(API_KEY_FILE=str(key_file), MODEL=model)   # the harness's own endpoint default
+    elif provider == SHARED:
+        secret = shared_key()
+        if not secret:
+            local_jobs.discard(job["id"])
+            return finish(job, "failed", "Error: the service's model key is not available right now; submit again later")
+        key_file = key_file_for(base, secret)
+        model = DEEPSEEK["model"]
+        env.update(API_KEY_FILE=str(key_file), MODEL=model)
     elif vista["via"] == "litellm":
         # Through the gateway: a Tapis access token that outlives the run, handed over the same
         # way (the harness sends it as `Authorization: Bearer`, which the gateway accepts).
         token = gateway_token(JOB_TIMEOUT + 900)
         if not token:
-            return finish(job, "failed", "VISTA's gateway needs a Tapis token and none could be refreshed")
-        key_file = base / ".model-key"
-        key_file.touch(mode=0o600)
-        key_file.write_text(token)
+            local_jobs.discard(job["id"])
+            return finish(job, "failed", "Error: VISTA's gateway needs a Tapis token and none could be refreshed")
+        key_file = key_file_for(base, token)
         model = LITELLM_MODEL
         env.update(BASE_URL=LITELLM_URL, API_KEY_FILE=str(key_file), MODEL=model)
     else:
         model = VISTA_MODEL
-    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"),
-                                        "retrieval": job.get("retrieval", False)})
-    if job.get("pool") == "local":
-        # scripts/run.sh against the local pool, with the Tapis image and packages (identical).
-        script = EUREKA / "scripts/run.sh"
-        env.update(PACKAGES=str(EUREKA / "pool-packages-tapis"), IMAGE="eureka-tapis:local",
-                   POOL_ENDPOINT=LOCAL_ENDPOINT, POOL_TOKEN_FILE=str(LOCAL_POOL_TOKEN_FILE))
-    else:
-        script = EUREKA / "scripts/run-tapis.sh"
+        env.update(BASE_URL=BASE_URL, API_KEY_FILE=API_KEY_FILE, MODEL=model)
+    args = list(built["args"])
+    if job.get("project_id"):
+        env["BUILD_CACHE"] = str(build_cache(job["project_id"]))
+    # In a pod, which has no network, the harness runs the search tools on this server.
+    job["retrieval"] = bool(retrieval["on"])
+    if job["retrieval"]:
+        env["RETRIEVAL"] = "1"   # run.sh: the agent image, the internal retrieval network, --mcp
+    if job.get("pool") == "tapis":
+        # One TACC pod per agent; the token file is kept fresh by the status loop.
+        env.update(IMAGE=POD_IMAGE, TAPIS_TOKEN_FILE=str(POD_TOKEN_FILE), TAPIS_SCRATCH_MIB=POD_SCRATCH_MIB,
+                   TAPIS_TIME_TO_STOP=str(JOB_TIMEOUT + 1800))
+        if WARM_PODS:
+            env["EUREKA_WARM_PODS"] = str(WARM_DIR)
+            touch_activity()
+        args += ["--tapis-backend", str(EUREKA / "scripts/tapis-pod.py"), "--cpus", POD_CPUS, "--memory-mib", POD_MEMORY_MIB]
+    (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": job.get("workflow"),
+                                                "provider": provider, "model": model, "pool": job.get("pool"),
+                                                "paper": built["paper"]}) + "\n")
+    api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"), "retrieval": job["retrieval"],
+                                        "harness": f"{HARNESS} · {LEAN}".strip(" ·")})
     try:
-        start = subprocess.run([script, problem, out], capture_output=True, text=True, env=env)
+        start = subprocess.run([EUREKA / "scripts/run.sh", problem, out, *args], capture_output=True, text=True, env=env)
     finally:
         if key_file:
             key_file.unlink(missing_ok=True)
@@ -806,7 +1117,24 @@ def run(job: dict) -> None:
         local_jobs.discard(job["id"])
         return finish(job, "failed", start.stdout + start.stderr, usage=usage_record(new_trace_state(), model))
     job["provider"], job["model"] = provider, model
+    paper = (job.get("spec") or {}).get("paper") or {}
+    if paper.get("text"):
+        # The pasted text now lives in the run's Paper.txt; keep the row light for the live pages.
+        slim = {**job["spec"], "paper": {"name": paper.get("name") or "pasted text", "chars": len(paper["text"])}}
+        try:
+            api("PATCH", f"?id=eq.{job['id']}", {"spec": slim})
+        except Exception as error:
+            print("job", job["id"], "trimming the stored paper failed:", error, flush=True)
     wait(job, out)
+
+
+def sources_of(base: Path) -> dict:
+    """The declared proof files of a run as submitted, primary first."""
+    try:
+        meta = json.loads((base / "meta.json").read_text())
+        return {p: (base / "problem" / p).read_text(errors="replace") for p in meta["files"]}
+    except (OSError, ValueError, KeyError):
+        return {}
 
 
 def wait(job: dict, out: Path) -> None:
@@ -814,10 +1142,11 @@ def wait(job: dict, out: Path) -> None:
     pid = int((out / "pid").read_text())
     provider, model = job.get("provider") or "vista", job.get("model")
     metered = provider == DEEPSEEK["provider"]
+    on_service = provider == SHARED
     started = datetime.fromisoformat(job["started_at"]).timestamp() if job.get("started_at") else time.time()
     launched = (out / "pid").stat().st_mtime
     deadline = started + JOB_TIMEOUT
-    trace = new_trace_state()
+    trace = new_trace_state(sources_of(out.parent))
     stopped = ""
     budget_checked = 0.0
     last_progress = None
@@ -836,69 +1165,93 @@ def wait(job: dict, out: Path) -> None:
 
     cancel_checked = 0.0
     cancelled = False
-    while alive(pid, launched):
+    before = user_spent(job["user_id"]) if on_service else 0.0
+    try:
+        while alive(pid, launched):
+            read_trace(out / "trace.jsonl", trace)
+            publish()
+            spent = cost_usd(trace["usage"], model)
+            if on_service:
+                live_cost[job["id"]] = spent
+                live_users[(job["user_id"], job["id"])] = spent
+            if time.time() - cancel_checked >= 10:
+                cancel_checked = time.time()
+                try:
+                    row = api("GET", f"?id=eq.{job['id']}&select=cancel_requested_at")
+                    if row and row[0].get("cancel_requested_at"):
+                        cancelled = True
+                        stopped = "stopped by you"
+                except Exception as error:
+                    print("job", job["id"], "cancel check failed:", error, flush=True)
+            if cancelled:
+                pass
+            elif time.time() > deadline:
+                stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
+            elif on_service and before + spent >= SHARED_USER_LIMIT:
+                stopped = (f"stopped: your account has used the ${SHARED_USER_LIMIT:.2f} of model use this service "
+                           f"provides ({PRICING_NOTE}); add your own DeepSeek key to continue")
+            elif on_service and spent >= SHARED_JOB_LIMIT:
+                stopped = (f"stopped: the job reached this service's budget of ${SHARED_JOB_LIMIT:.2f} per job "
+                           f"({PRICING_NOTE}); add your own DeepSeek key to run longer")
+            elif metered and time.time() - budget_checked >= 30:
+                budget_checked = time.time()
+                try:
+                    row = key_row(job["user_id"])
+                except Exception as error:
+                    print("job", job["id"], "budget check failed:", error, flush=True)
+                    row = {}
+                if row is None:
+                    stopped = "stopped: you removed your model key"
+                elif row and float(row["spent_usd"]) + spent >= float(row["spend_limit_usd"]):
+                    stopped = (f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached "
+                               f"({PRICING_NOTE})")
+            if stopped:
+                print("job", job["id"], stopped, flush=True)
+                subprocess.run([EUREKA / "scripts/stop.sh", out], capture_output=True)
+                while alive(pid, launched):
+                    time.sleep(2)
+                break
+            time.sleep(5)
+        local_jobs.discard(job["id"])
         read_trace(out / "trace.jsonl", trace)
         publish()
-        if time.time() - cancel_checked >= 10:
-            cancel_checked = time.time()
-            try:
-                row = api("GET", f"?id=eq.{job['id']}&select=cancel_requested_at")
-                if row and row[0].get("cancel_requested_at"):
-                    cancelled = True
-                    stopped = "stopped by you"
-            except Exception as error:
-                print("job", job["id"], "cancel check failed:", error, flush=True)
-        if cancelled:
-            pass
-        elif time.time() > deadline:
-            stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
-        elif metered and time.time() - budget_checked >= 30:
-            budget_checked = time.time()
-            try:
-                row = key_row(job["user_id"])
-            except Exception as error:
-                print("job", job["id"], "budget check failed:", error, flush=True)
-                row = {}
-            if row is None:
-                stopped = "stopped: you removed your model key"
-            elif row and float(row["spent_usd"]) + cost_usd(trace["usage"], model) >= float(row["spend_limit_usd"]):
-                stopped = (f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached "
-                           f"({PRICING_NOTE})")
+        usage = usage_record(trace, model)
+        full_log = (out / "run.log").read_text(errors="replace") if (out / "run.log").exists() else ""
+        result = harness_jobs.collect(out, full_log)
+        log = full_log[-20000:]
         if stopped:
-            print("job", job["id"], stopped, flush=True)
-            subprocess.run([EUREKA / "scripts/stop.sh", out])
-            while alive(pid, launched):
-                time.sleep(2)
-            break
-        time.sleep(5)
-    local_jobs.discard(job["id"])
-    read_trace(out / "trace.jsonl", trace)
-    publish()
-    usage = usage_record(trace, model)
-    winners = glob.glob(str(out / "store/pool-*/results/**/winner/project/Proofs/Solution.lean"),
-                        recursive=True)
-    log = tail(out / "run.log")
-    if stopped:
-        log = (log + "\n" + stopped).strip()
-    if not winners and stopped and trace["submitted"]:
-        proof = reverify(job, out, trace)
-        if proof:
-            winners = [None]
-            log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
-            return finish(job, "verified", log, proof, usage=usage) or (metered and account(job, provider, usage, None))
-    if winners:
-        finish(job, "verified", log, Path(winners[0]).read_text(), usage=usage)
-    else:
-        finish(job, "cancelled" if cancelled else "failed", log, usage=usage)
-    if metered:
-        error = None
-        if not winners:
-            # What stopped the run, for the key panel: a model error ("model request failed ...
-            # 401") or a startup failure before any model call (sandbox pool unreachable).
-            failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
-            if failed:
-                error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
-        account(job, provider, usage, error)
+            log = (log + "\n" + stopped).strip()
+        if result["status"] == "none" and stopped and trace["submitted"]:
+            files = reverify(job, out, trace)
+            if files:
+                result = {"status": "verified", "files": files, "report": result["report"]}
+                log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
+        files = result["files"]
+        if result["status"] == "verified":
+            finish(job, "verified", log, files[0]["content"], usage=usage, report=result["report"], files=files)
+        elif result["status"] == "reported" and not cancelled:
+            finish(job, "reported", log, usage=usage, report=result["report"], files=files)
+        else:
+            finish(job, "cancelled" if cancelled else "failed", log, usage=usage, report=result["report"], files=files)
+        if metered:
+            error = None
+            if result["status"] == "none":
+                # What stopped the run, for the key panel: a model error ("model request failed ...
+                # 401") or a startup failure before any model call.
+                failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
+                if failed:
+                    error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
+            account(job, provider, usage, error)
+    finally:
+        dropped = evict_build_caches()
+        if dropped:
+            print("compiled-module caches dropped:", ", ".join(dropped), flush=True)
+        if on_service:
+            # Count it in today's spend straight away (the cached sum is up to a minute old).
+            done = live_cost.pop(job["id"], 0.0)
+            shared["spent"] += done
+            live_users.pop((job["user_id"], job["id"]), None)
+            shared["by_user"][job["user_id"]] = shared["by_user"].get(job["user_id"], 0.0) + done
 
 
 def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
@@ -916,30 +1269,30 @@ def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
 
 
-def reverify(job: dict, out: Path, trace: dict) -> str | None:
+def reverify(job: dict, out: Path, trace: dict) -> list | None:
     """A candidate that was submitted but whose verification the harness did not finish (stopped
-    by the user, or out of time) is re-checked with the harness's own reverify.sh. Returns the
-    verified proof text, or None."""
+    by the user, or out of time) is re-checked with the harness's own reverify.sh against the
+    run's trusted template. Returns the verified files, or None."""
+    pools = sorted((out / "store").glob("pool-*"))
+    if not pools:
+        return None
     for attempt in sorted(trace["submitted"]):
         agent = trace["agents"].get(attempt) or {}
-        candidate = Path(agent["artifacts"]) / "candidate.lean" if agent.get("artifacts") else None
-        if not candidate or not candidate.is_file():
-            continue
+        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
+        candidate = next((p for p in (arts / "candidate", arts / "candidate.lean") if p.exists()), None) if arts else None
         recheck = out.parent / f"recheck-{attempt}"
-        if recheck.exists():
+        if not candidate or recheck.exists():
             continue
-        env = {**os.environ, "PACKAGES": str(EUREKA / "pool-packages-tapis")}
-        env["POOL_TOKEN_FILE"] = str(LOCAL_POOL_TOKEN_FILE if job.get("pool") == "local" else POOL_TOKEN_FILE)
         print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
         try:
-            subprocess.run([EUREKA / "scripts/reverify.sh", out.parent / "problem", candidate, recheck],
-                           capture_output=True, text=True, timeout=1800, env=env)
+            subprocess.run([EUREKA / "scripts/reverify.sh", pools[0] / "source", candidate, recheck],
+                           capture_output=True, text=True, timeout=2400, env=harness_env(out.parent))
         except subprocess.TimeoutExpired:
             print("job", job["id"], "re-verification timed out", flush=True)
             continue
-        winners = glob.glob(str(recheck / "store/**/winner/project/Proofs/Solution.lean"), recursive=True)
-        if winners:
-            return Path(winners[0]).read_text()
+        result = harness_jobs.collect(recheck, "")
+        if result["status"] == "verified":
+            return result["files"]
     return None
 
 
@@ -951,7 +1304,7 @@ def alive(pid: int, started: float | None = None) -> bool:
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
-    if b"harness" in cmdline:
+    if os.path.basename(cmdline.split(b"\0")[0]) == b"harness":
         return True
     return started is not None and time.time() - started < EXEC_GRACE
 
@@ -976,7 +1329,7 @@ def guarded(action, job: dict) -> None:
         action(job)
     except Exception as error:
         local_jobs.discard(job["id"])
-        print("job", job["id"], "crashed:", error, flush=True)
+        print("job", job["id"], "crashed:", repr(error), flush=True)
         try:
             finish(job, "failed", f"worker error: {error}")
         except Exception:
@@ -985,13 +1338,19 @@ def guarded(action, job: dict) -> None:
 
 
 def main() -> None:
-    if not BASE_URL or not API_KEY_FILE:
-        sys.exit("set BASE_URL and API_KEY_FILE (see vista.env)")
-    if not Path(API_KEY_FILE).is_file():
-        sys.exit(f"API_KEY_FILE {API_KEY_FILE} does not exist")
+    global HARNESS, LEAN
+    if not (EUREKA / "harness/target/debug/harness").is_file():
+        sys.exit(f"no built harness in {EUREKA} (scripts/build.sh)")
+    if not shared_key() and not (BASE_URL and API_KEY_FILE):
+        sys.exit(f"no model credentials: put the service's DeepSeek key in {SHARED_KEY_FILE}, or set BASE_URL and API_KEY_FILE")
     service_key()
+    HARNESS, LEAN = harness_info()
+    decide_shim()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    print(f"worker started; up to {MAX_JOBS} jobs at once; polling", URL, flush=True)
+    if WARM_PODS:
+        touch_activity()
+    print(f"worker started; harness {HARNESS} ({LEAN}) in {EUREKA}; serving with {SERVE_WITH}; "
+          f"verifier: {shim['detail'] or 'host'}; up to {MAX_JOBS} jobs at once; polling", URL, flush=True)
     active: dict[str, threading.Thread] = {}
 
     def start(action, job: dict) -> None:
@@ -1014,16 +1373,16 @@ def main() -> None:
         for id in [id for id, thread in active.items() if not thread.is_alive()]:
             del active[id]
         job = None
-        online = vista_online()
-        if len(active) < MAX_JOBS and pool_available():
+        refresh_status()
+        if len(active) < MAX_JOBS and backend_available():
             try:
-                job = claim(online, usable_keys())
+                job = claim(bool(vista["online"]), usable_keys())
             except Exception as error:  # network blips shouldn't kill the worker
                 print("poll failed:", error, flush=True)
         if not job:
             time.sleep(POLL)
             continue
-        print("job", job["id"], job["theorems"], "via", job["route"][0], "on", job["pool"], flush=True)
+        print("job", job["id"], job.get("workflow"), job["theorems"], "via", job["route"][0], "on", job["pool"], flush=True)
         start(run, job)
 
 

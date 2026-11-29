@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Stand-in for `systemd-run --user --wait --pipe ... -- COMMAND` as the Eureka
+# harness calls it for verification (harness/src/verify.rs).
+#
+# This server's AppArmor policy denies unprivileged user namespaces to ordinary
+# processes, so Bubblewrap (which Lake's comparator and the harness both use)
+# cannot start on the host. Inside a Docker container it can. The worker puts
+# this directory first in PATH when the host's own bwrap does not work; the
+# command then runs in a throwaway container with the same paths:
+#   - no network, a process limit and the unit's time limit
+#   - read-only:  VERIFY_RO (colon-separated: the elan home, the prepared packages)
+#   - read-write: VERIFY_RW (colon-separated: the job's run directory)
+# Remove it from PATH once `bwrap --unshare-all --ro-bind / / true` works on the host.
+set -euo pipefail
+image=${VERIFY_IMAGE:-eureka-verify:local}
+limit=1800
+workdir=
+env=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --) shift; break ;;
+        --property=RuntimeMaxSec=*) limit=${1#--property=RuntimeMaxSec=} ;;
+        --working-directory) workdir=$2; shift ;;
+        --working-directory=*) workdir=${1#--working-directory=} ;;
+        -E) env+=(-e "$2"); shift ;;
+        -E*) env+=(-e "${1#-E}") ;;
+        --setenv=*) env+=(-e "${1#--setenv=}") ;;
+        --user|--wait|--pipe|--quiet|--collect|--expand-environment=*|--property=*) ;;
+        *) echo "verify-shim: unsupported systemd-run option $1" >&2; exit 64 ;;
+    esac
+    shift
+done
+[ $# -gt 0 ] || { echo "verify-shim: no command" >&2; exit 64; }
+mounts=()
+IFS=: read -ra ro <<< "${VERIFY_RO:-}"
+IFS=: read -ra rw <<< "${VERIFY_RW:-}"
+for dir in "${ro[@]}"; do [ -n "$dir" ] && mounts+=(-v "$dir:$dir:ro"); done
+for dir in "${rw[@]}"; do [ -n "$dir" ] && mounts+=(-v "$dir:$dir"); done
+[ -n "$workdir" ] && env+=(-w "$workdir")
+# Docker's AppArmor profile forbids the mounts Bubblewrap makes, and without that
+# profile the host's policy forbids user namespaces to processes without
+# CAP_SYS_ADMIN. So the container starts as root holding only that capability
+# (plus the two needed to change user), switches to the calling user keeping it,
+# and enters a user namespace owned by that user. The command runs inside that
+# namespace: it is "root" only there (the calling user outside, so files keep
+# their owner), with no network and only the mounts above.
+exec docker run --rm -i --init --network none --user 0:0 \
+    --cap-drop ALL --cap-add SYS_ADMIN --cap-add SETUID --cap-add SETGID --cap-add SETPCAP \
+    --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
+    --security-opt systempaths=unconfined --pids-limit 4096 --stop-timeout 5 \
+    -e HOME=/tmp "${env[@]}" "${mounts[@]}" "$image" \
+    setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
+        --inh-caps=+sys_admin --ambient-caps=+sys_admin -- \
+    unshare --user --map-root-user --mount -- \
+    timeout --kill-after=10 "$limit" "$@"

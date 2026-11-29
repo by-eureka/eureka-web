@@ -35,7 +35,7 @@
     });
 
     const building = [
-        { title: "Proving", live: true, href: "/app/prove", cta: "Prove a theorem", body: "State a theorem in Lean, put sorry where you want a proof, and get back one that Lean has checked." },
+        { title: "Proving", live: true, href: "/app/prove", cta: "Prove a theorem", body: "State a theorem in Lean, put sorry where you want a proof, and get back one that Lean has checked. Or start from words: Eureka drafts the Lean from a description or a whole paper, across the files of a project, then proves, golfs and refactors it." },
         { title: "Lean workbench", live: true, href: "/app/", cta: "Open the workbench", body: "An editor with goals and unicode input; check, verify, extract, transform and repair Lean files; run history and a proof ledger, on an open implementation of the AXLE API, in the browser or from a script." },
         { title: "Projects", live: true, href: "/app/projects", cta: "Start a project", body: "A set of Lean files analysed into a blueprint: every declaration with its status, docstring and dependencies, shared with collaborators who can claim pieces, leave notes and watch progress." },
         { title: "Our own open models", body: "Training open-weight models for mathematical reasoning on public research computing." },
@@ -185,7 +185,8 @@
             <p>
                 Contact:
                 <a class="rounded hover:text-zinc-300 {focus}" href="mailto:debargha@case.edu">debargha@case.edu</a>,
-                <a class="rounded hover:text-zinc-300 {focus}" href="mailto:jstubbs@tacc.utexas.edu">jstubbs@tacc.utexas.edu</a>
+                <a class="rounded hover:text-zinc-300 {focus}" href="mailto:jstubbs@tacc.utexas.edu">jstubbs@tacc.utexas.edu</a>,
+                <a class="rounded hover:text-zinc-300 {focus}" href="mailto:vipin@case.edu">vipin@case.edu</a>
             </p>
         </div>
     </footer>

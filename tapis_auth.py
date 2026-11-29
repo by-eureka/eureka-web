@@ -16,6 +16,14 @@ Caddy sends /auth/tapis/* here (Caddyfile.local). The flow:
      the site redeems with verifyOtp, which gives it an ordinary Supabase session.
 
 worker.py uses refresh_access() from here to keep a Tapis access token for the LiteLLM gateway.
+
+The prover's sandboxes are TACC pods (one per proof agent), created with the operator's own TACC
+account through the Pods API of the `tacc` tenant, which needs a token of that tenant:
+  GET /auth/tapis/login?for=pods   the same flow against TACC_BASE with the client in
+                                   TACC_CLIENT_FILE. Only TAPIS_SERVICE_USER may complete it; the
+                                   tokens go to PODS_TOKEN_FILE on this server (not to Supabase)
+                                   and the browser lands on /app/status#pods=connected.
+worker.py uses pods_access() to keep a valid access token in a file the harness reads.
 Uses only the standard library.
 
 The OAuth client is created once with scripts/tapis-client.sh, which writes its id and key to
@@ -27,6 +35,10 @@ Settings (environment):
                       gateway to VISTA, which accepts only this tenant's tokens
   TAPIS_CLIENT_FILE   default .secrets/tapis-oauth.json ({"client_id": ..., "client_key": ...})
   PUBLIC_URL          default https://by-eureka.org (the callback is PUBLIC_URL/auth/tapis/callback)
+  TACC_BASE           default https://tacc.tapis.io: the tenant whose Pods API runs the sandboxes
+  TACC_CLIENT_FILE    default .secrets/tapis-oauth-tacc.json (that tenant's OAuth client)
+  TAPIS_SERVICE_USER  the TACC username allowed to connect its account for the pods
+  PODS_TOKEN_FILE     default .secrets/tacc-pods.json (that account's tokens; mode 0600)
   AUTH_PORT           default 8430 (listens on 127.0.0.1 only)
   SUPABASE_URL, SUPABASE_SERVICE_KEY_FILE   as worker.py
 """
@@ -53,6 +65,11 @@ CALLBACK = PUBLIC_URL + "/auth/tapis/callback"
 PORT = int(os.environ.get("AUTH_PORT", "8430"))
 SUPABASE = os.environ.get("SUPABASE_URL", "https://oqbbhjzhxcjpbaajvvzn.supabase.co").rstrip("/")
 SERVICE_KEY_FILE = Path(os.environ.get("SUPABASE_SERVICE_KEY_FILE", HERE / ".secrets/supabase-service.key"))
+TACC = os.environ.get("TACC_BASE", "https://tacc.tapis.io").rstrip("/")
+TACC_CLIENT_FILE = Path(os.environ.get("TACC_CLIENT_FILE", HERE / ".secrets/tapis-oauth-tacc.json"))
+PODS_USER = os.environ.get("TAPIS_SERVICE_USER", "")
+PODS_TOKEN_FILE = Path(os.environ.get("PODS_TOKEN_FILE", HERE / ".secrets/tacc-pods.json"))
+PODS_STATE = "pods."  # prefix of the `state` of a sign-in that connects the pods account
 STATE_COOKIE = "tapis_state"
 STATE_TTL = 600  # seconds the person has to finish signing in at TACC
 
@@ -108,21 +125,22 @@ def admin(path: str, method: str = "GET", body=None):
 
 # -- Tapis ---------------------------------------------------------------------------------
 
-def client() -> dict | None:
+def client(file: Path | None = None) -> dict | None:
     try:
-        c = json.loads(CLIENT_FILE.read_text())
+        c = json.loads((file or CLIENT_FILE).read_text())
         return c if c.get("client_id") and c.get("client_key") else None
     except (OSError, ValueError):
         return None
 
 
-def tokens(grant: dict) -> dict:
-    """POST /v3/oauth2/tokens with the client's credentials; the result's two token objects."""
-    c = client()
+def tokens(grant: dict, pods: bool = False) -> dict:
+    """POST /v3/oauth2/tokens with the client's credentials; the result's two token objects.
+    `pods`: the TACC tenant and its client instead of the sign-in tenant."""
+    c = client(TACC_CLIENT_FILE) if pods else client()
     if not c:
         raise AuthError("Tapis sign-in is not set up on this server yet.")
     basic = base64.b64encode(f"{c['client_id']}:{c['client_key']}".encode()).decode()
-    status, data = call(TAPIS + "/v3/oauth2/tokens", "POST", grant, {"Authorization": "Basic " + basic})
+    status, data = call((TACC if pods else TAPIS) + "/v3/oauth2/tokens", "POST", grant, {"Authorization": "Basic " + basic})
     result = data.get("result") if isinstance(data, dict) else None
     if status >= 300 or not result or not result.get("access_token"):
         raise AuthError(f"Tapis did not issue a token ({status}: {(data or {}).get('message', '')[:200]})")
@@ -138,8 +156,8 @@ def expiry(token: dict | None) -> str | None:
     return token.get("expires_at")
 
 
-def userinfo(access_token: str) -> dict:
-    status, data = call(TAPIS + "/v3/oauth2/userinfo", headers={"X-Tapis-Token": access_token})
+def userinfo(access_token: str, pods: bool = False) -> dict:
+    status, data = call((TACC if pods else TAPIS) + "/v3/oauth2/userinfo", headers={"X-Tapis-Token": access_token})
     profile = (data or {}).get("result") or {}
     if status >= 300 or not profile.get("username"):
         raise AuthError(f"Tapis did not return your profile ({status})")
@@ -180,6 +198,68 @@ def refresh_access(username: str, valid_for: int = 0) -> str | None:
         result["refresh_token"] = {"refresh_token": row["refresh_token"], "expires_at": row["refresh_expires_at"]}
     store(username, row["user_id"], row["email"], result)
     return result["access_token"]["access_token"]
+
+
+# -- The operator's TACC account for the pods ---------------------------------------------
+
+def jwt_expiry(token: str) -> float:
+    """The `exp` of a JWT as a Unix time (0 when it cannot be read). Not a signature check."""
+    try:
+        payload = token.split(".")[1]
+        return float(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("exp", 0))
+    except (IndexError, ValueError, AttributeError, TypeError):
+        return 0.0
+
+
+def save_pods(username: str, result: dict, previous: dict | None = None) -> dict:
+    refresh = result.get("refresh_token") or {}
+    record = {
+        "username": username,
+        "access_token": result["access_token"]["access_token"],
+        "access_expires_at": expiry(result["access_token"]),
+        "refresh_token": refresh.get("refresh_token") or (previous or {}).get("refresh_token", ""),
+        "refresh_expires_at": expiry(refresh) or (previous or {}).get("refresh_expires_at"),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    PODS_TOKEN_FILE.parent.mkdir(mode=0o700, exist_ok=True)
+    scratch = PODS_TOKEN_FILE.with_suffix(".tmp")
+    scratch.touch(mode=0o600)
+    scratch.write_text(json.dumps(record) + "\n")
+    os.replace(scratch, PODS_TOKEN_FILE)
+    return record
+
+
+def pods_access(valid_for: int = 0) -> tuple[str | None, str]:
+    """(token, detail): a TACC-tenant access token for the Pods API that stays valid at least
+    `valid_for` seconds, refreshed when needed. None, with the reason in words, when the
+    operator has to connect the account (again)."""
+    try:
+        record = json.loads(PODS_TOKEN_FILE.read_text())
+    except (OSError, ValueError):
+        return None, "no TACC account connected for the pods"
+    token = record.get("access_token") or ""
+    left = jwt_expiry(token) - time.time()
+    if left > valid_for + 60:
+        return token, f"token of {record.get('username') or 'the operator'}"
+    if not record.get("refresh_token"):
+        return (token, "token expires soon and cannot be refreshed") if left > 60 else (None, "the TACC token expired")
+    try:
+        result = tokens({"grant_type": "refresh_token", "refresh_token": record["refresh_token"]}, pods=True)
+    except AuthError as error:
+        # A token that is still good for a while is better than none (Tapis has bad hours).
+        return (token, f"refresh failed, using the current token ({error})") if left > 60 else (None, f"TACC token refresh failed: {error}")
+    record = save_pods(record.get("username", ""), result, record)
+    return record["access_token"], f"token of {record.get('username') or 'the operator'}"
+
+
+def complete_pods(code: str) -> None:
+    """Exchange the code at the TACC tenant and keep the operator's tokens for the pods."""
+    result = tokens({"grant_type": "authorization_code", "code": code, "redirect_uri": CALLBACK}, pods=True)
+    username = userinfo(result["access_token"]["access_token"], pods=True)["username"]
+    if not PODS_USER or username != PODS_USER:
+        raise AuthError("Only the operator's TACC account can be connected for the proof pods.")
+    save_pods(username, result)
+    print("tapis pods account connected:", username, flush=True)
 
 
 # -- Supabase users ------------------------------------------------------------------------
@@ -253,11 +333,12 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         query = dict(urllib.parse.parse_qsl(url.query))
         if url.path == "/auth/tapis/login":
-            c = client()
+            pods = query.get("for") == "pods"
+            c = client(TACC_CLIENT_FILE) if pods else client()
             if not c:
                 return self.back({"tapis_error": "Tapis sign-in is not set up on this server yet."})
-            state = secrets.token_urlsafe(32)
-            target = TAPIS + "/v3/oauth2/authorize?" + urllib.parse.urlencode({
+            state = (PODS_STATE if pods else "") + secrets.token_urlsafe(32)
+            target = (TACC if pods else TAPIS) + "/v3/oauth2/authorize?" + urllib.parse.urlencode({
                 "client_id": c["client_id"], "redirect_uri": CALLBACK, "response_type": "code", "state": state})
             return self.redirect(target, f"{STATE_COOKIE}={state}; Path=/auth/tapis; Max-Age={STATE_TTL}; "
                                          "HttpOnly; Secure; SameSite=Lax")
@@ -270,6 +351,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self.back({"tapis_error": "The sign-in expired or came from elsewhere; please try again."})
             if not query.get("code"):
                 return self.back({"tapis_error": "Tapis sent no authorization code."})
+            if expected.startswith(PODS_STATE):
+                clear = f"{STATE_COOKIE}=; Path=/auth/tapis; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+                try:
+                    complete_pods(query["code"])
+                    return self.redirect(PUBLIC_URL + "/app/status#pods=connected", clear)
+                except AuthError as error:
+                    return self.redirect(PUBLIC_URL + "/app/status#" + urllib.parse.urlencode({"pods_error": str(error)}), clear)
+                except Exception as error:
+                    print("tapis pods callback failed:", type(error).__name__, error, flush=True)
+                    return self.redirect(PUBLIC_URL + "/app/status#" + urllib.parse.urlencode({"pods_error": "Connecting the TACC account failed on our side."}), clear)
             try:
                 return self.back({"tapis": complete(query["code"])})
             except AuthError as error:

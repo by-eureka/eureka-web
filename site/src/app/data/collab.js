@@ -110,6 +110,13 @@ export async function deleteNote(note) {
 // -- files in projects -------------------------------------------------------------
 // The projects a file belongs to, with the owner id (for "shared via project").
 export async function fileProjects(fileId) {
+    if (typeof fileId === "string" && fileId.startsWith("repo:")) {
+        // A file of a project's repository belongs to that project.
+        const pid = fileId.slice(5, fileId.indexOf(":", 5));
+        const { data, error } = await db.from("engine_projects").select("id, name, user_id, is_public").eq("id", pid);
+        if (error) throw error;
+        return data ?? [];
+    }
     const { data, error } = await db.from("engine_project_files").select("project_id, engine_projects(id, name, user_id, is_public)").eq("file_id", fileId);
     if (error) throw error;
     return (data ?? []).map((r) => r.engine_projects).filter(Boolean);

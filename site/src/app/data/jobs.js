@@ -1,15 +1,73 @@
-// The Eureka prover's `jobs` table (schema.sql): theorems the user submitted at
-// /app/ and the proofs the harness found. Read only here.
+// The Eureka prover's `jobs` table (schema.sql, schema-workflows.sql): what the user
+// submitted at /app/prove (a workflow on one Lean file or a project, perhaps with an informal
+// source) and what the harness returned (a verified proof, a report, candidate files).
 import { db } from "../../lib/supabase.js";
+import { workflowOf } from "../../lib/lean.js";
+
+// Submit a job. `files` is the project (several {path, content}) or one {content}.
+export async function submitJob({ workflow, files, project, names, prompt, paper, refute }) {
+    const primary = files.find((f) => /\bsorry\b/.test(f.content)) ?? files[0];
+    const spec = {};
+    if (project) spec.files = files.map((f) => ({ path: f.path, content: f.content }));
+    if (prompt?.trim()) spec.prompt = prompt.trim();
+    if (paper?.arxiv) spec.paper = { arxiv: paper.arxiv };
+    else if (paper?.text?.trim()) spec.paper = { text: paper.text, name: paper.name || "pasted text" };
+    if (refute) spec.refute = refute;
+    const row = { workflow, lean: primary?.content?.trim() ? primary.content : "-- (nothing yet)\n", theorems: names };
+    if (Object.keys(spec).length) row.spec = spec;
+    const { error } = await db.from("jobs").insert(row);
+    if (error) throw error;
+}
+
+// The Lean files a job was given: its project, or the one file.
+export function jobFiles(job) {
+    const files = job?.spec?.files;
+    return Array.isArray(files) && files.length ? files : [{ path: "", content: job?.lean ?? "" }];
+}
+
+// What to call a job in a list: its theorems, else what it was asked to do.
+export function jobTitle(job) {
+    if (job?.theorems?.length) return job.theorems.join(", ");
+    const paper = job?.spec?.paper;
+    if (paper?.arxiv) return `arXiv:${paper.arxiv}`;
+    if (paper?.name) return paper.name;
+    const prompt = (job?.spec?.prompt ?? "").replace(/\s+/g, " ").trim();
+    if (prompt) return prompt.length > 90 ? prompt.slice(0, 90) + "…" : prompt;
+    const files = job?.spec?.files;
+    return files?.length ? files.map((f) => f.path).join(", ") : workflowOf(job).label;
+}
+
+// What the pages read of a job. A pasted paper's text (up to 1.5 MB in spec.paper.text) is
+// never fetched back, and the list takes only the parts of the live summary its one-line
+// status needs (the files as they stand are for the job's own page).
+const BASE_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, retrieval, cancel_requested_at, workflow, report, result_files, harness, "
+    + "spec_files:spec->files, spec_prompt:spec->>prompt, spec_refute:spec->>refute, paper_arxiv:spec->paper->>arxiv, paper_name:spec->paper->>name";
+const LIST_COLUMNS = BASE_COLUMNS + ", progress_agents:progress->agents, progress_tools:progress->tools, progress_turns:progress->turns";
+const JOB_COLUMNS = BASE_COLUMNS + ", progress";
+
+// A row as selected above, back in the table's shape (spec, progress).
+function shape(row) {
+    if (!row) return row;
+    const { spec_files, spec_prompt, spec_refute, paper_arxiv, paper_name, progress_agents, progress_tools, progress_turns, ...job } = row;
+    const spec = {};
+    if (spec_files) spec.files = spec_files;
+    if (spec_prompt) spec.prompt = spec_prompt;
+    if (spec_refute) spec.refute = spec_refute;
+    if (paper_arxiv || paper_name) spec.paper = { arxiv: paper_arxiv ?? null, name: paper_name ?? null };
+    job.spec = Object.keys(spec).length ? spec : null;
+    if (!("progress" in job)) job.progress = progress_agents || progress_tools ? { agents: progress_agents ?? [], tools: progress_tools ?? {}, turns: progress_turns ?? 0 } : null;
+    return job;
+}
 
 export async function listJobs(limit = 100) {
     const { data, error } = await db
         .from("jobs")
-        .select("id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval, cancel_requested_at")
+        .select(LIST_COLUMNS + ", project_id, request_id")
+        .eq("user_id", (await db.auth.getUser()).data?.user?.id ?? "00000000-0000-0000-0000-000000000000")   // teammates' project runs are readable too; this is your record
         .order("created_at", { ascending: false })
         .limit(limit);
     if (error) throw error;
-    return data ?? [];
+    return (data ?? []).map(shape);
 }
 
 export function jobElapsed(job) {
@@ -19,12 +77,12 @@ export function jobElapsed(job) {
     return end - start;
 }
 
-const JOB_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, progress, retrieval, cancel_requested_at";
+
 
 export async function getJob(id) {
     const { data, error } = await db.from("jobs").select(JOB_COLUMNS).eq("id", id).maybeSingle();
     if (error) throw error;
-    return data;
+    return shape(data);
 }
 
 // The harness trace of a job as the worker streamed it (schema-live.sql), in order.
@@ -37,7 +95,7 @@ export async function listJobEvents(jobId) {
 // Live updates for one job: its row and new events. Returns the unsubscribe function.
 export function watchJob(jobId, { onJob, onEvent }) {
     const channel = db.channel(`job-${jobId}`)
-        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` }, (p) => onJob?.(p.new))
+        .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` }, (p) => { const { spec, ...row } = p.new ?? {}; onJob?.(row); })
         .on("postgres_changes", { event: "INSERT", schema: "public", table: "job_events", filter: `job_id=eq.${jobId}` }, (p) => onEvent?.(p.new))
         .subscribe();
     return () => db.removeChannel(channel);
@@ -68,6 +126,10 @@ export function phaseLabel(a) {
         case "tool": return `running ${a.tool ?? "a tool"}`;
         case "deciding": return "deciding the next step";
         case "attaching sandbox": return "attaching a sandbox to the Lean pool";
+        case "starting sandbox": return a.pod ? (a.pod_ready_s ? "its TACC pod is up; loading Lean and Mathlib in it (a few minutes on a fresh pod)" : `starting its TACC pod${a.pod_status ? ` (${a.pod_status})` : ""}`) : "starting its sandbox";
+        case "handed back": return "handed its work back to the lead";
+        case "reported": return "wrote its report";
+        case "compacting": return "summarising a full context to continue";
         case "starting": return "starting";
         case "submitted": return "submitted a candidate";
         case "verifying": return "verifying with Lean";
@@ -87,6 +149,7 @@ export const JOB_STATUS = {
     queued: { label: "Queued", tone: "zinc" },
     running: { label: "Working on it", tone: "sky" },
     verified: { label: "Proved", tone: "emerald" },
+    reported: { label: "Report ready", tone: "sky" },
     failed: { label: "No proof found", tone: "rose" },
     cancelled: { label: "Stopped", tone: "zinc" },
 };
@@ -107,5 +170,18 @@ export function startError(job) {
 
 export function jobStatus(job) {
     if (startError(job)) return { label: "Could not start", tone: "amber" };
+    const w = workflowOf(job);
+    if (job?.status === "verified" && w.group === "Improve") return { label: "Improved and checked", tone: "emerald" };
+    if (job?.status === "verified" && w.id === "disprove") return { label: "Refuted", tone: "emerald" };
+    if (job?.status === "reported" && w.group === "Formalize") return { label: "Draft ready", tone: "sky" };
+    if (job?.status === "failed" && w.ends !== "verified") return { label: "Did not finish", tone: "rose" };
+    if (job?.status === "failed" && w.group === "Improve") return { label: "No improvement verified", tone: "rose" };
     return JOB_STATUS[job?.status] ?? JOB_STATUS.queued;
+}
+
+// Where a job's sandboxes ran.
+export function sandboxLabel(job) {
+    if (job?.pool === "tapis") return "TACC pods";
+    if (job?.pool === "local") return "sandboxes on our server";
+    return "";
 }

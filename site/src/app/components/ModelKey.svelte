@@ -28,7 +28,7 @@
         } finally { saving = false; }
     }
     async function remove() {
-        if (!confirm("Remove your DeepSeek key? Jobs will wait for VISTA instead, and any job running on your key is stopped.")) return;
+        if (!confirm("Remove your DeepSeek key? Your jobs will run on Eureka's credentials, and any job running on your key is stopped.")) return;
         saving = true;
         try { await removeModelKey(); message = { tone: "emerald", text: "Key removed." }; await onchange?.(); }
         catch (error) { message = { tone: "rose", text: error.message || String(error) }; }
@@ -40,7 +40,7 @@
     <div class="flex items-start justify-between gap-3">
         <div>
             <h2 id="model-key-title" class="text-sm font-semibold text-white">Your own model key</h2>
-            <p class="mt-1 max-w-2xl text-xs leading-5 text-zinc-500">When Eureka's VISTA deployment is offline, the prover can run your jobs on <a href="https://api-docs.deepseek.com/" target="_blank" rel="noreferrer" class={link}>DeepSeek's API</a> ({FALLBACK_MODEL_LABEL}, <span class="font-mono">{FALLBACK_MODEL}</span>) with a key you own. You pay DeepSeek directly; we stop at the limit you set here. <a href={PROVIDER_KEYS_URL} target="_blank" rel="noreferrer" class={link}>Create a key at DeepSeek</a> and set a spending cap in their console as well.</p>
+            <p class="mt-1 max-w-2xl text-xs leading-5 text-zinc-500">Optional. Jobs normally run on credentials Eureka provides. With a key of your own the prover can run your jobs on <a href="https://api-docs.deepseek.com/" target="_blank" rel="noreferrer" class={link}>DeepSeek's API</a> ({FALLBACK_MODEL_LABEL}, <span class="font-mono">{FALLBACK_MODEL}</span>) when Eureka's credentials are unavailable or out of budget for the day, or always (without the per-job budget of the shared key). You pay DeepSeek directly; we stop at the limit you set here. <a href={PROVIDER_KEYS_URL} target="_blank" rel="noreferrer" class={link}>Create a key at DeepSeek</a> and set a spending cap in their console as well.</p>
         </div>
         {#if onclose}<button type="button" onclick={onclose} class="{btn} h-7 text-xs">Close</button>{/if}
     </div>
@@ -72,8 +72,8 @@
         <div>
             <label for="model-when" class="block text-xs font-medium text-zinc-300">Use my key</label>
             <select id="model-when" bind:value={useWhen} class="mt-1 {selectClass}">
-                <option value="offline">only when VISTA is offline</option>
-                <option value="always">always, even when VISTA is online</option>
+                <option value="offline">only when Eureka's credentials are unavailable</option>
+                <option value="always">always, for all my jobs</option>
             </select>
         </div>
         <div class="flex flex-wrap items-center gap-2 sm:col-span-2">

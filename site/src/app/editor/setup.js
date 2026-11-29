@@ -130,6 +130,13 @@ export function createEditor({
             view.dispatch({ selection: EditorSelection.cursor(pos), scrollIntoView: true });
             view.focus();
         },
+        // The selection in lines (1-based) with its text, and where the cursor is on screen.
+        selection() {
+            const { from, to, head } = view.state.selection.main;
+            const a = view.state.doc.lineAt(from), b = view.state.doc.lineAt(to);
+            return { from, to, fromLine: a.number, toLine: b.number, text: view.state.sliceDoc(from, to), cursorLine: view.state.doc.lineAt(head).number };
+        },
+        cursorCoords() { return view.coordsAtPos(view.state.selection.main.head); },
         search() { openSearchPanel(view); },
         focus() { view.focus(); },
         requestMeasure() { view.requestMeasure(); },

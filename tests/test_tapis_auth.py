@@ -26,7 +26,8 @@ class Fake:
         self.saved = {n: getattr(tapis_auth, n) for n in ("rest", "admin", "call", "client")}
         test.addCleanup(lambda: [setattr(tapis_auth, n, f) for n, f in self.saved.items()])
         self.rows, self.stored, self.token_grants, self.users = [], [], [], {}
-        tapis_auth.client = lambda: {"client_id": "c", "client_key": "k"}
+        tapis_auth.client = lambda file=None: {"client_id": "tacc-c" if file else "c", "client_key": "k"}
+        self.urls = []
         tapis_auth.rest = self.rest
         tapis_auth.admin = self.admin
         tapis_auth.call = self.call
@@ -52,6 +53,7 @@ class Fake:
         raise AssertionError(path)
 
     def call(self, url, method="GET", body=None, headers=None, form=False):
+        self.urls.append(url)
         if url.endswith("/v3/oauth2/tokens"):
             assert headers["Authorization"].startswith("Basic ")
             self.token_grants.append(body)
@@ -147,6 +149,74 @@ class Handler(unittest.TestCase):
         location, cookie = self.get("/auth/tapis/callback?code=c&state=s1", "tapis_state=s1")
         self.assertEqual(location, tapis_auth.PUBLIC_URL + "/app/signin#tapis=hash-new-id")
         self.assertIn("Max-Age=0", cookie)
+
+
+def jwt(seconds: float) -> str:
+    import base64, json
+    body = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + seconds}).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+class Pods(unittest.TestCase):
+    """The operator's TACC-tenant account for the proof pods (kept in a file on the server)."""
+
+    def setUp(self):
+        import tempfile
+        self.fake = Fake(self)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        saved = (tapis_auth.PODS_TOKEN_FILE, tapis_auth.PODS_USER)
+        self.addCleanup(lambda: [setattr(tapis_auth, n, v) for n, v in zip(("PODS_TOKEN_FILE", "PODS_USER"), saved)])
+        tapis_auth.PODS_TOKEN_FILE = Path(self.dir.name) / "tacc-pods.json"
+        tapis_auth.PODS_USER = "alice"
+
+    def test_login_goes_to_the_tacc_tenant_with_its_client(self):
+        location, cookie = Handler.get(self, "/auth/tapis/login?for=pods")
+        query = parse_qs(urlsplit(location).query)
+        self.assertTrue(location.startswith(tapis_auth.TACC + "/v3/oauth2/authorize?"))
+        self.assertEqual(query["client_id"], ["tacc-c"])
+        self.assertTrue(query["state"][0].startswith(tapis_auth.PODS_STATE))
+        self.assertIn(f"tapis_state={query['state'][0]};", cookie)
+
+    def test_operator_connects_and_tokens_stay_on_the_server(self):
+        location, _ = Handler.get(self, "/auth/tapis/callback?code=c&state=pods.s1", "tapis_state=pods.s1")
+        self.assertEqual(location, tapis_auth.PUBLIC_URL + "/app/status#pods=connected")
+        self.assertTrue(all(u.startswith(tapis_auth.TACC) for u in self.fake.urls))
+        self.assertEqual(self.fake.stored, [])                       # nothing in Supabase
+        import json
+        record = json.loads(tapis_auth.PODS_TOKEN_FILE.read_text())
+        self.assertEqual((record["username"], record["access_token"], record["refresh_token"]), ("alice", "new-access", "new-refresh"))
+        self.assertEqual(tapis_auth.PODS_TOKEN_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_only_the_operator_may_connect(self):
+        tapis_auth.PODS_USER = "someone-else"
+        location, _ = Handler.get(self, "/auth/tapis/callback?code=c&state=pods.s1", "tapis_state=pods.s1")
+        self.assertIn("/app/status#pods_error=", location)
+        self.assertFalse(tapis_auth.PODS_TOKEN_FILE.exists())
+
+    def test_access_token_is_reused_then_refreshed(self):
+        self.assertEqual(tapis_auth.pods_access()[0], None)
+        good = jwt(7200)
+        tapis_auth.save_pods("alice", {"access_token": {"access_token": good, "expires_in": 7200},
+                                       "refresh_token": {"refresh_token": "r1", "expires_in": 9e5}})
+        self.assertEqual(tapis_auth.pods_access(1800)[0], good)
+        self.assertEqual(self.fake.token_grants, [])
+        token, _ = tapis_auth.pods_access(3 * 3600)                  # not valid that long: refresh
+        self.assertEqual(token, "new-access")
+        self.assertEqual(self.fake.token_grants, [{"grant_type": "refresh_token", "refresh_token": "r1"}])
+        self.assertTrue(self.fake.urls[-1].startswith(tapis_auth.TACC))
+
+    def test_failed_refresh_keeps_a_token_that_still_works(self):
+        good = jwt(1200)
+        tapis_auth.save_pods("alice", {"access_token": {"access_token": good, "expires_in": 1200},
+                                       "refresh_token": {"refresh_token": "r1", "expires_in": 9e5}})
+        tapis_auth.call = lambda *a, **k: (400, {"message": "Failure to generate an access token; please try again later."})
+        token, detail = tapis_auth.pods_access(1800)
+        self.assertEqual(token, good)
+        self.assertIn("refresh failed", detail)
+        tapis_auth.save_pods("alice", {"access_token": {"access_token": jwt(-10), "expires_in": 0},
+                                       "refresh_token": {"refresh_token": "r1", "expires_in": 9e5}})
+        self.assertIsNone(tapis_auth.pods_access(1800)[0])
 
 
 if __name__ == "__main__":

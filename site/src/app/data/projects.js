@@ -6,8 +6,9 @@ import { db } from "../../lib/supabase.js";
 import { runTool, fatal } from "../../lib/engine.js";
 import { declarationsFromResponses, summarize, diffSnapshots } from "../lib/blueprint.js";
 import { logEvent } from "./collab.js";
+import { repoFiles, repoInit, repoCommit, asFile, isLean } from "./repo.js";
 
-const PROJECT = "id, user_id, name, description, environment, is_public, created_at, updated_at";
+const PROJECT = "id, user_id, name, description, environment, is_public, created_at, updated_at, repo_ready, head, github, backup, auto_accept";
 
 export async function listProjects() {
     const { data, error } = await db.from("engine_projects").select(`${PROJECT}, engine_project_files(file_id, position)`).order("updated_at", { ascending: false });
@@ -21,10 +22,12 @@ export async function getProject(id) {
     return data;
 }
 
-export async function createProject({ name, description = "", environment = null }) {
+export async function createProject({ name, description = "", environment = null }, { init = true } = {}) {
     const { data, error } = await db.from("engine_projects").insert({ name, description, environment }).select(PROJECT).single();
     if (error) throw error;
     await logEvent(data.id, "created", { name });
+    // Every project is a git repository on the server from its first moment.
+    if (init) await startRepository(data);
     return data;
 }
 
@@ -40,8 +43,20 @@ export async function deleteProject(id) {
     if (error) throw error;
 }
 
+// Create the project's repository; saved files already chosen for it become its first files.
+export async function startRepository(project) {
+    try { const r = await repoInit(project.id); project.repo_ready = true; project.head = r.head; }
+    catch (e) { console.warn("repository not created:", e.message); }
+    return project;
+}
+
 // The project's files in position order (content included; public policy allows it).
-export async function projectFiles(projectId) {
+export async function projectFiles(projectId, { all = false } = {}) {
+    // The Lean files of the project's repository (every text file with `all`).
+    try {
+        const r = await repoFiles(projectId);
+        if (r.head) return r.files.filter((f) => all || isLean(f.path)).map((f, position) => ({ ...asFile(projectId, f.path, f.content, r), position }));
+    } catch (e) { if (e.status !== 404) throw e; }
     const { data, error } = await db.from("engine_project_files").select("file_id, position, engine_files(id, name, content, environment, updated_at, user_id)").eq("project_id", projectId).order("position");
     if (error) throw error;
     return (data ?? []).filter((r) => r.engine_files).map((r) => ({ ...r.engine_files, position: r.position }));
@@ -63,6 +78,12 @@ export async function setProjectFiles(projectId, fileIds, names = new Map()) {
 }
 
 // Attach files after the current ones (keeps order); `names` labels the events.
+// Put a new file in the project's repository; returns the file object.
+export async function createProjectFile(projectId, path, content) {
+    const r = await repoCommit(projectId, [{ path, content }], { message: `Add ${path}` });
+    return asFile(projectId, path, content, { head: r.head });
+}
+
 export async function addProjectFiles(projectId, fileIds, names = new Map()) {
     const { data: current, error: readError } = await db.from("engine_project_files").select("file_id, position").eq("project_id", projectId);
     if (readError) throw readError;

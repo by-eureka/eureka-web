@@ -1,0 +1,250 @@
+"""Unit tests for project_git.py against real temporary repositories (Supabase is faked).
+
+    python3 -m unittest tests.test_project_git -v
+"""
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import project_git as pg  # noqa: E402
+
+PID = "00000000-0000-4000-8000-000000000001"
+RID = "00000000-0000-4000-8000-0000000000aa"
+ALICE = {"id": "u-alice", "email": "alice@example.edu"}
+A = "import Mathlib\n\ntheorem a : True := by\n  sorry\n"
+B = "import Demo.Basic\n\ntheorem b : True := by\n  sorry\n"
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        saved = {n: getattr(pg, n) for n in ("REPOS", "rest", "after_main", "after_request")}
+        self.addCleanup(lambda: [setattr(pg, n, v) for n, v in saved.items()])
+        pg.REPOS = Path(self.dir.name)
+        pg.after_main, pg.after_request = [], []
+        self.calls, self.tables = [], {}
+        pg.rest = self.rest
+        pg.create(PID)
+
+    def rest(self, path, method="GET", body=None, prefer=""):
+        self.calls.append((method, path, body))
+        table = path.split("?")[0]
+        if method == "POST":
+            row = {"id": RID if table == "project_requests" else "job-1", **body}
+            self.tables.setdefault(table, []).append(row)
+            return [row]
+        if method == "PATCH":
+            for row in self.tables.get(table, []):
+                row.update(body)
+            return []
+        return list(self.tables.get(table, []))
+
+    def start(self):
+        return pg.commit(PID, [{"path": "Demo/Basic.lean", "content": A}, {"path": "Demo/Main.lean", "content": B},
+                               {"path": "sources/notes.md", "content": "# Notes\nLemma 1.\n"}], "Start", pg.author_of(ALICE))[0]
+
+
+class Git(Base):
+    def test_commit_read_tree_and_log(self):
+        self.assertEqual(pg.tree(PID), (None, []))
+        first = self.start()
+        head, entries = pg.tree(PID)
+        self.assertEqual(head, first)
+        self.assertEqual([e["path"] for e in entries], ["Demo/Basic.lean", "Demo/Main.lean", "sources/notes.md"])
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean"), A)
+        second, changed = pg.commit(PID, [{"path": "Demo/Basic.lean", "content": A.replace("sorry", "trivial")},
+                                          {"path": "Demo/Main.lean", "rename": "Demo/Top.lean"},
+                                          {"path": "sources/notes.md", "delete": True}], "Prove a\n\nwith trivial", pg.author_of(ALICE))
+        self.assertTrue(changed)
+        self.assertEqual([e["path"] for e in pg.tree(PID)[1]], ["Demo/Basic.lean", "Demo/Top.lean"])
+        self.assertEqual(pg.read(PID, "Demo/Top.lean"), B)
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean", first), A)          # the old version is still there
+        history = pg.log(PID)
+        self.assertEqual([(c["subject"], c["author"], c["email"]) for c in history],
+                         [("Prove a", "alice", "alice@example.edu"), ("Start", "alice", "alice@example.edu")])
+        self.assertEqual(history[0]["body"], "with trivial")
+        self.assertEqual({(f["status"], f["path"]) for f in history[0]["files"]} >= {("M", "Demo/Basic.lean"), ("D", "sources/notes.md")}, True)
+        self.assertEqual([c["subject"] for c in pg.log(PID, path="sources/notes.md")], ["Prove a", "Start"])
+        again, changed = pg.commit(PID, [{"path": "Demo/Basic.lean", "content": A.replace("sorry", "trivial")}], "Nothing", pg.author_of(ALICE))
+        self.assertEqual((again, changed), (second, False))
+
+    def test_diff_and_text_files(self):
+        first = self.start()
+        second, _ = pg.commit(PID, [{"path": "Demo/Main.lean", "content": B + "-- more\n"}, {"path": "New.lean", "content": "x"}], "More", pg.author_of(ALICE))
+        changes = pg.diff(PID, first, second)
+        self.assertEqual([(c["path"], c["before"] is None) for c in changes], [("Demo/Main.lean", False), ("New.lean", True)])
+        self.assertEqual(changes[0]["after"], B + "-- more\n")
+        self.assertEqual(len(pg.diff(PID, None, first)), 3)
+        self.assertEqual({f["path"]: f["content"] for f in pg.files(PID)[1]}["sources/notes.md"], "# Notes\nLemma 1.\n")
+        self.assertEqual([f["path"] for f in pg.lean_files(PID, second)], ["Demo/Basic.lean", "Demo/Main.lean", "New.lean"])
+
+    def test_paths_and_refs_are_checked(self):
+        for path in ["../x.lean", "/etc/passwd", ".git/config", "a/.git/x", "-rf", "a//b", "a/", "", ".hidden", "x\ny"]:
+            with self.assertRaises(pg.Refused):
+                pg.commit(PID, [{"path": path, "content": "x"}], "bad", pg.author_of(ALICE))
+        for ref in ["main..other", "--upload-pack=x", "a b", "refs/heads/x;rm"]:
+            with self.assertRaises(pg.Refused):
+                pg.rev(PID, ref)
+        with self.assertRaises(pg.Refused):
+            pg.repo("../../etc")
+        self.assertIsNone(pg.rev(PID, "no-such-branch"))
+
+
+class Saving(Base):
+    def test_save_restores_and_conflicts(self):
+        first = self.start()
+        result = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "content": "v2"}]})
+        self.assertTrue(result["changed"])
+        self.assertEqual(self.tables["engine_project_events"][-1]["type"], "commit")
+        # Someone else's page, still on the first commit, edits another file: fine.
+        other = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Main.lean", "content": "mine"}]})
+        self.assertTrue(other["changed"])
+        # ... and the same file: refused, nothing lost.
+        with self.assertRaises(pg.Refused) as raised:
+            pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "content": "clobber"}]})
+        self.assertEqual(raised.exception.status, 409)
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean"), "v2")
+        restored = pg.restore(PID, ALICE, {"commit": first})
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean"), A)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+        self.assertEqual(len(pg.log(PID)), 4)                                  # a restore is a new commit
+        self.assertEqual(restored["head"], pg.rev(PID))
+
+    def test_a_pasted_source(self):
+        self.start()
+        out = pg.add_source(PID, ALICE, {"name": "my paper (v2).tex", "text": "\\section{One}"})
+        self.assertEqual(out["path"], "sources/my_paper__v2_.tex")
+        self.assertEqual(pg.read(PID, out["path"]), "\\section{One}")
+
+
+class Requests(Base):
+    def ask(self, **body):
+        self.start()
+        return pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "autoprove", "theorems": ["a"], **body})
+
+    def test_a_request_queues_a_job_on_the_commit_it_saw(self):
+        head = self.start()
+        row = pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {
+            "workflow": "autoprove", "theorems": ["a", "bad name"], "prompt": "use simp",
+            "scope": {"kind": "declaration", "path": "Demo/Basic.lean", "name": "a"}})
+        job = self.tables["jobs"][0]
+        self.assertEqual((job["project_id"], job["request_id"], job["theorems"], job["user_id"]), (PID, RID, ["a"], "u-alice"))
+        self.assertEqual(job["spec"]["commit"], head)
+        self.assertEqual(job["spec"]["branch"], row["branch"])
+        self.assertTrue(row["branch"].startswith("eureka/"))
+        self.assertIn("declaration `a` in Demo/Basic.lean", job["spec"]["prompt"])
+        self.assertIn("use simp", job["spec"]["prompt"])
+        inputs = pg.job_inputs(job)
+        self.assertEqual([f["path"] for f in inputs["spec"]["files"]], ["Demo/Basic.lean", "Demo/Main.lean"])
+        self.assertEqual(inputs["spec"]["primary"], "Demo/Basic.lean")
+        self.assertNotIn("paper", inputs["spec"])
+
+    def test_formalizing_a_passage_gives_the_agent_the_source(self):
+        self.start()
+        pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "formalize", "scope": {
+            "kind": "selection", "path": "Demo/Main.lean", "from_line": 3, "to_line": 3,
+            "source": {"path": "sources/notes.md", "quote": "Lemma 1.", "label": "Lemma 1"}}})
+        job = self.tables["jobs"][0]
+        self.assertIn("The passage to formalize, from sources/notes.md (Lemma 1):\nLemma 1.", job["spec"]["prompt"])
+        self.assertIn("line 3 (1-based) of Demo/Main.lean", job["spec"]["prompt"])
+        self.assertEqual(pg.job_inputs(job)["spec"]["paper"], {"text": "# Notes\nLemma 1.\n", "name": "sources/notes.md"})
+
+    def test_result_becomes_a_suggestion_then_a_commit(self):
+        row = self.ask()
+        job = {**self.tables["jobs"][0], "request_id": RID}
+        proved = A.replace("sorry", "trivial")
+        # Meanwhile the user keeps editing another file on main.
+        pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": B + "-- edited\n"}]})
+        pg.job_done(job, "verified", [{"path": "Demo/Basic.lean", "content": proved}, {"path": "Demo/Main.lean", "content": B}], "a by trivial")
+        request = self.tables["project_requests"][0]
+        self.assertEqual((request["status"], request["verified"], request["report"]), ("suggested", True, "a by trivial"))
+        self.assertEqual(pg.rev(PID, row["branch"]), request["result_commit"])
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean"), A)                    # main is untouched
+        out = pg.suggestion(PID, RID)
+        self.assertEqual([(f["path"], f["moved"]) for f in out["files"]], [("Demo/Basic.lean", False)])   # only what the run changed
+        self.assertEqual((out["files"][0]["before"], out["files"][0]["after"]), (A, proved))
+        done = pg.resolve(PID, ALICE, RID, "accept", {"files": {"Demo/Basic.lean": proved}, "whole": True})
+        self.assertEqual(done["status"], "accepted")
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean"), proved)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B + "-- edited\n")     # the user's own edit survives
+        self.assertIn("[checked by Lean]", pg.log(PID)[0]["subject"])
+        self.assertEqual(request["accepted_commit"], done["head"])
+
+    def test_follow_ups_build_on_the_thread_branch(self):
+        row = self.ask()
+        job = {**self.tables["jobs"][0], "request_id": RID}
+        pg.job_done(job, "reported", [{"path": "Demo/Basic.lean", "content": "step one"}], "half way")
+        first = pg.rev(PID, row["branch"])
+        self.tables["project_requests"][0].update(branch=row["branch"])
+        pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "autoprove", "theorems": ["a"], "parent_id": RID, "prompt": "now finish it"})
+        follow = self.tables["jobs"][1]
+        self.assertEqual((follow["spec"]["commit"], follow["spec"]["branch"]), (first, row["branch"]))
+        self.assertEqual(pg.job_inputs(follow)["spec"]["files"][0]["content"], "step one")
+        pg.job_done({**follow, "request_id": RID}, "verified", [{"path": "Demo/Basic.lean", "content": "step two"}], None)
+        self.assertEqual(pg.git(pg.repo(PID), "rev-parse", pg.rev(PID, row["branch"]) + "^").decode().strip(), first)
+
+    def test_a_run_that_changed_nothing(self):
+        self.ask()
+        job = {**self.tables["jobs"][0], "request_id": RID}
+        pg.job_done(job, "reported", [{"path": "Demo/Basic.lean", "content": A}], "Reviewed: one sorry left.")
+        self.assertEqual(self.tables["project_requests"][0]["status"], "reported")
+        pg.job_done(job, "failed", [], None)
+        self.assertEqual(self.tables["project_requests"][0]["status"], "failed")
+
+    def test_a_file_that_cannot_be_a_module_is_refused_with_the_fix(self):
+        self.start()
+        pg.commit(PID, [{"path": "Stoch-Bench q1.lean", "content": A}], "add", pg.author_of(ALICE))
+        with self.assertRaises(pg.Refused) as raised:
+            pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "autoprove", "theorems": ["a"],
+                                                               "scope": {"kind": "file", "path": "Stoch-Bench q1.lean"}})
+        self.assertIn("Rename it to Stoch_Bench_q1.lean", str(raised.exception))
+        self.assertNotIn("jobs", self.tables)                                    # nothing was queued
+
+    def test_an_import_nothing_provides_is_refused_with_the_fix(self):
+        self.start()
+        pg.commit(PID, [{"path": "Demo/Uses.lean", "content": "import Mathlib\nimport Leanproj.Basic\nimport Demo.Basic\n\ntheorem c : True := by\n  sorry\n"}], "add", pg.author_of(ALICE))
+        with self.assertRaises(pg.Refused) as raised:
+            pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "autoprove", "theorems": ["c"],
+                                                               "scope": {"kind": "declaration", "path": "Demo/Uses.lean", "name": "c"}})
+        message = str(raised.exception)
+        self.assertIn("imports Leanproj.Basic", message)
+        self.assertNotIn("Demo.Basic,", message)                                 # the project's own module is fine
+        self.assertIn("Leanproj/Basic.lean", message)
+
+    def test_reject(self):
+        self.ask()
+        self.assertEqual(pg.resolve(PID, ALICE, RID, "reject", {})["status"], "rejected")
+        self.assertEqual(self.tables["project_requests"][0]["status"], "rejected")
+
+
+class Roles(Base):
+    def test_owner_member_public_and_stranger(self):
+        proj = {"id": PID, "user_id": "u-alice", "is_public": False}
+        self.assertEqual(pg.role_in(proj, ALICE), "owner")
+        self.assertIsNone(pg.role_in(proj, {"id": "u-bob", "email": "bob@example.edu"}))
+        self.assertIsNone(pg.role_in(proj, None))
+        self.tables["engine_project_members"] = [{"role": "viewer"}]
+        self.assertEqual(pg.role_in(proj, {"id": "u-bob", "email": "bob@example.edu"}), "viewer")
+        self.assertEqual(pg.role_in({**proj, "is_public": True}, None), "public")
+
+    def test_readers_cannot_write(self):
+        self.start()
+        saved = (pg.project, pg.role_in)
+        self.addCleanup(lambda: [setattr(pg, "project", saved[0]), setattr(pg, "role_in", saved[1])])
+        pg.project = lambda pid: {"id": pid, "user_id": "x", "name": "Demo", "is_public": True}
+        for role, user in [("viewer", ALICE), ("public", None), ("public", ALICE)]:
+            pg.role_in = lambda proj, u, role=role: role
+            self.assertEqual(len(pg.dispatch("GET", PID, ["tree"], user, {}, {})["files"]), 3)
+            with self.assertRaises(pg.Refused) as raised:
+                pg.dispatch("POST", PID, ["commit"], user, {"changes": [{"path": "X.lean", "content": "x"}]}, {})
+            self.assertIn(raised.exception.status, (401, 403))
+        pg.role_in = lambda proj, u: None
+        with self.assertRaises(pg.Refused):
+            pg.dispatch("GET", PID, ["files"], ALICE, {}, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

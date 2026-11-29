@@ -6,3 +6,8 @@ logs/
 __pycache__/
 *.log
 vista.env
+prover.env
+repos/
+warm/
+warm-test/
+cache/

@@ -6,12 +6,13 @@ import { db } from "../../lib/supabase.js";
 import { listProjects, latestSummaries } from "./projects.js";
 import { myMemberships, me } from "./collab.js";
 import { listFileNames } from "./files.js";
+import { repoTree, repoId } from "./repo.js";
 
 export async function loadExplorer() {
     const user = me();
     if (!user) return { projects: [], files: [] };
     const [all, roles, mine] = await Promise.all([listProjects(), myMemberships(), listFileNames()]);
-    const projects = all.filter((p) => p.user_id === user.id || roles.has(p.id)).map((p) => ({ id: p.id, name: p.name, user_id: p.user_id, environment: p.environment, is_public: p.is_public, role: p.user_id === user.id ? "owner" : roles.get(p.id), files: [], summary: null }));
+    const projects = all.filter((p) => p.user_id === user.id || roles.has(p.id)).map((p) => ({ id: p.id, name: p.name, user_id: p.user_id, environment: p.environment, is_public: p.is_public, role: p.user_id === user.id ? "owner" : roles.get(p.id), files: [], summary: null, repo: !!p.repo_ready, head: p.head, github: p.github, auto_accept: p.auto_accept }));
     const ids = projects.map((p) => p.id);
     const [rows, summaries] = await Promise.all([
         ids.length ? db.from("engine_project_files").select("project_id, file_id, position, engine_files(id, name, environment, updated_at, user_id)").in("project_id", ids).order("position") : Promise.resolve({ data: [] }),
@@ -27,6 +28,14 @@ export async function loadExplorer() {
         inProject.add(r.file_id);
     }
     for (const p of projects) p.summary = summaries.get(p.id)?.summary ?? null;
+    // A project with a repository shows the repository's files (Lean and sources alike).
+    await Promise.all(projects.filter((p) => p.repo).map(async (p) => {
+        try {
+            const t = await repoTree(p.id);
+            p.head = t.head;
+            p.files = t.files.map((f, position) => ({ id: repoId(p.id, f.path), name: f.path, user_id: p.user_id, size: f.size, position, repo: { pid: p.id, path: f.path, head: t.head } }));
+        } catch (e) { console.warn("project files not loaded:", p.name, e.message); }
+    }));
     const files = mine.filter((f) => f.user_id === user.id && !inProject.has(f.id));
     return { projects, files };
 }

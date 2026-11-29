@@ -10,7 +10,8 @@
     import EnvName from "../components/EnvName.svelte";
     import { auth, handoff, catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
     import { verifiedProofs, proofCounts } from "../data/runs.js";
-    import { listJobs, jobElapsed } from "../data/jobs.js";
+    import { listJobs, jobElapsed, jobTitle, jobStatus } from "../data/jobs.js";
+    import { workflowOf } from "../../lib/lean.js";
     import { href, navigate } from "../lib/router.js";
     import { ms, when, ago, headline, fingerprint, plural } from "../lib/format.js";
     import { btn, primary, badge, card, th, td, focus, small, link } from "../lib/styles.js";
@@ -109,7 +110,7 @@
             {#if jobs === null}
                 <div class="mt-3 space-y-1.5">{#each [1, 2] as _}<div class="wb-skeleton h-10"></div>{/each}</div>
             {:else if !jobs.length}
-                <div class="mt-3"><EmptyState compact title="No prover jobs yet" body="Hand a Lean file with sorried theorems to Eureka on the Prove page; when the harness proves them, the verified Solution.lean shows up here with a button to verify it again yourself."><a href={href("prove")} class={btn}>Prove with Eureka</a></EmptyState></div>
+                <div class="mt-3"><EmptyState compact title="No prover jobs yet" body="Hand a Lean file or project with sorried theorems to Eureka on the Prove page; when the harness proves them, the verified files show up here with a button to verify them again yourself."><a href={href("prove")} class={btn}>Prove with Eureka</a></EmptyState></div>
             {:else}
                 <div class="mt-3 overflow-x-auto rounded-lg border border-white/10">
                     <table class="w-full min-w-[40rem] text-sm">
@@ -117,13 +118,14 @@
                         <tbody class="divide-y divide-white/5">
                             {#each jobs as j (j.id)}
                                 <tr class="hover:bg-white/[0.04]">
-                                    <td class="{td} py-1.5 font-mono text-xs text-zinc-100">{j.theorems.join(", ")}</td>
-                                    <td class="{td} py-1.5"><span class={badge(JOB_TONE[j.status] ?? "zinc")}>{j.status}</span></td>
+                                    <td class="{td} max-w-[28rem] truncate py-1.5 text-xs text-zinc-100 {j.theorems?.length ? 'font-mono' : ''}" title={jobTitle(j)}>{jobTitle(j)}{#if (j.workflow ?? "autoprove") !== "autoprove"} <span class="font-sans text-zinc-500">· {workflowOf(j).label.toLowerCase()}</span>{/if}</td>
+                                    <td class="{td} py-1.5"><span class={badge(jobStatus(j).tone)}>{jobStatus(j).label}</span></td>
                                     <td class="{td} py-1.5 text-xs text-zinc-400" title={when(j.created_at)}>{ago(j.created_at)}</td>
                                     <td class="{td} py-1.5 text-right font-mono text-xs text-zinc-400">{jobElapsed(j) != null ? ms(jobElapsed(j)) : "—"}</td>
                                     <td class="{td} py-1.5 text-right whitespace-nowrap">
                                         <button type="button" onclick={() => (jobDetail = j)} class={small}>{j.proof ? "Proof" : "Details"}</button>
-                                        {#if j.proof}<button type="button" onclick={() => verifyAgain(j.lean, j.proof, "lean-4.33.0")} class={small}>Verify again</button>{/if}
+                                        <a href={href("job", { id: j.id })} class={small}>Trace</a>
+                                        {#if j.proof && !j.spec?.files && j.workflow !== "disprove"}<button type="button" onclick={() => verifyAgain(j.lean, j.proof, /4\.33/.test(j.harness ?? "4.33") ? "lean-4.33.0" : "lean-4.35.0")} class={small}>Verify again</button>{/if}
                                     </td>
                                 </tr>
                             {/each}
@@ -150,9 +152,9 @@
 {/if}
 
 {#if jobDetail}
-    <Modal title="Eureka job · {jobDetail.theorems.join(', ')}" onclose={() => (jobDetail = null)} wide>
-        <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-500"><span class={badge(JOB_TONE[jobDetail.status] ?? "zinc")}>{jobDetail.status}</span><span>submitted {when(jobDetail.created_at)}</span>{#if jobDetail.finished_at}<span>finished {when(jobDetail.finished_at)}</span>{/if}
-            {#if jobDetail.proof}<button type="button" onclick={() => verifyAgain(jobDetail.lean, jobDetail.proof, "lean-4.33.0")} class="ml-auto {primary}">Verify again in workbench</button>{/if}</div>
+    <Modal title="Eureka job · {jobTitle(jobDetail)}" onclose={() => (jobDetail = null)} wide>
+        <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-500"><span class={badge(jobStatus(jobDetail).tone)}>{jobStatus(jobDetail).label}</span><span>submitted {when(jobDetail.created_at)}</span>{#if jobDetail.finished_at}<span>finished {when(jobDetail.finished_at)}</span>{/if}
+            {#if jobDetail.proof && !jobDetail.spec?.files && jobDetail.workflow !== "disprove"}<button type="button" onclick={() => verifyAgain(jobDetail.lean, jobDetail.proof, /4\.33/.test(jobDetail.harness ?? "4.33") ? "lean-4.33.0" : "lean-4.35.0")} class="ml-auto {primary}">Verify again in workbench</button>{/if}</div>
         <div class="mt-3 grid gap-3 lg:grid-cols-2">
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">statement (as submitted)</p><div class="h-80"><LeanEditor value={jobDetail.lean} readOnly minHeight="20rem" /></div></div>
             {#if jobDetail.proof}
