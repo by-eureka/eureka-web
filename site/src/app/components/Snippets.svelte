@@ -24,7 +24,7 @@
                     class="h-6 rounded px-2.5 font-medium transition {lang === value ? 'bg-white text-zinc-900' : 'text-zinc-400 hover:text-white'} {focus}">{label}</button>
             {/each}
         </div>
-        <p class="text-xs text-zinc-500">Replace the key with one of yours, or drop it to call anonymously.</p>
+        <p class="text-xs text-zinc-500">Replace the key with one of yours: every call needs a key of a TACC account.</p>
     </div>
     <CodeBlock {code} label={lang === "curl" ? "shell" : lang === "python" ? "python" : "shell · pip install axiom-axle"} tall />
 </div>

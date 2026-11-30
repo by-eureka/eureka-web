@@ -27,6 +27,12 @@ class Base(unittest.TestCase):
         pg.after_main, pg.after_request = [], []
         self.calls, self.tables = [], {}
         pg.rest = self.rest
+        # Who is a TACC account, and who may use the prover (tapis_auth asks Supabase; not here).
+        access = (pg.tapis_auth.linked, pg.tapis_auth.may_prove)
+        self.addCleanup(lambda: [setattr(pg.tapis_auth, n, f) for n, f in zip(("linked", "may_prove"), access)])
+        self.tacc, self.approved = {"u-alice": "alice"}, {"u-alice"}
+        pg.tapis_auth.linked = lambda uid, cache_seconds=60: self.tacc.get(uid)
+        pg.tapis_auth.may_prove = lambda uid: uid in self.approved
         pg.create(PID)
 
     def rest(self, path, method="GET", body=None, prefer=""):
@@ -124,6 +130,13 @@ class Requests(Base):
     def ask(self, **body):
         self.start()
         return pg.ask(PID, {"id": PID, "name": "Demo"}, ALICE, {"workflow": "autoprove", "theorems": ["a"], **body})
+
+    def test_an_account_not_approved_for_the_prover_queues_nothing(self):
+        self.approved.clear()
+        with self.assertRaises(pg.Refused) as refused:
+            self.ask()
+        self.assertEqual(refused.exception.status, 403)
+        self.assertNotIn("jobs", self.tables)
 
     def test_a_request_queues_a_job_on_the_commit_it_saw(self):
         head = self.start()

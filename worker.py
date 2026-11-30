@@ -993,6 +993,9 @@ def push_events(job: dict, state: dict) -> None:
 
 # -- Jobs --------------------------------------------------------------------------------
 
+NOT_APPROVED = "Error: this account is not a TACC account approved for the prover; ask for access on the Prove page"
+
+
 def claim(online: bool, keys: dict) -> dict | None:
     # Jobs stopped from the site before they started.
     api("PATCH", "?status=eq.queued&cancel_requested_at=not.is.null",
@@ -1000,6 +1003,17 @@ def claim(online: bool, keys: dict) -> dict | None:
     queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=25")
     service = shared_usable()
     for job in queued:
+        # The database lets only an approved TACC account queue a job (may_submit()); a row that
+        # got here another way is refused, not run.
+        try:
+            approved = tapis_auth.may_prove(job["user_id"])
+        except Exception as error:   # Supabase unreachable: leave the job queued for the next pass
+            print("could not check prover access for job", job["id"], error, flush=True)
+            continue
+        if not approved:
+            api("PATCH", f"?id=eq.{job['id']}&status=eq.queued",
+                {"status": "failed", "finished_at": now(), "log": NOT_APPROVED})
+            continue
         route = route_for(job, online, keys, service and has_credit(job["user_id"]))
         if route is None:
             continue

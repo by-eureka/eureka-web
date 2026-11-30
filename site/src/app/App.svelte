@@ -11,6 +11,7 @@
     import { start, linkHandler, href, navigate } from "./lib/router.js";
     import { startAuth, loadCatalog, auth } from "./lib/stores.svelte.js";
     import { takeReturnTo } from "./lib/auth.js";
+    import SignInPanel from "./components/SignInPanel.svelte";
     import { claimMemberships } from "./data/collab.js";
 
     const loaders = {
@@ -33,6 +34,11 @@
         project_public: () => import("./routes/Project.svelte"),
     };
     const TITLES = { workbench: "Workbench", file: "Workbench", prove: "Prove with Eureka", job: "Job", signin: "Sign in", runs: "Runs", run: "Run", proofs: "Proofs", files: "Files", environments: "Environments", docs: "Docs", doc: "Docs", status: "Status", api: "API", projects: "Projects", project: "Project", project_public: "Project" };
+
+    // Eureka is for TACC accounts: without a session only the sign-in page and the reference
+    // pages (docs, the environment catalog) open. Every other page shows the sign-in panel, and
+    // the servers refuse the same requests whatever the page does.
+    const OPEN = new Set(["signin", "docs", "doc", "environments"]);
 
     let route = $state({ name: "workbench", params: {}, path: "/", search: "", hash: "" });
     let Route = $state(null);
@@ -107,6 +113,12 @@
                 <h1 class="text-lg font-semibold text-rose-200">This page could not load</h1>
                 <p class="mt-2 text-sm text-zinc-400">{loadError}</p>
                 <button type="button" class="mt-4 text-sm text-sky-300 underline" onclick={() => location.reload()}>Reload</button>
+            </div>
+        {:else if !OPEN.has(route.name) && auth.session === undefined}
+            <div class="mx-auto max-w-screen-2xl px-4 py-8 sm:px-6"><div class="wb-skeleton h-72"></div></div>
+        {:else if !OPEN.has(route.name) && !auth.session}
+            <div class="mx-auto flex max-w-screen-2xl flex-col items-center px-4 py-12 sm:px-6">
+                <SignInPanel title="Sign in to use Eureka" />
             </div>
         {:else if Route}
             <Route {route} />

@@ -15,7 +15,7 @@
     import { runTool, fatal } from "../../lib/engine.js";
     import { projectTheorems, theoremsWithSorry, parseNames, jobProblems, arxivId, projectPath, moduleOf, workflowOf, WORKFLOWS, WORKFLOW, EXAMPLE, DRAFT_EXAMPLE, STARTER, MAX_NAMES, MAX_PAPER } from "../../lib/lean.js";
     import { listJobs, submitJob, jobFiles, jobTitle, jobElapsed, progressLine, cancelJob, stoppable, jobStatus, startError, sandboxLabel } from "../data/jobs.js";
-    import { getProverStatus, watchProverStatus, getModelKey, getServiceSpend, usageLine, usd, tokens, providerLabel } from "../data/prover.js";
+    import { getProverStatus, watchProverStatus, getModelKey, getServiceSpend, usageLine, usd, tokens, providerLabel, getProverAccess, requestProverAccess } from "../data/prover.js";
     import { listProjects, projectFiles } from "../data/projects.js";
     import ProverStatus from "../components/ProverStatus.svelte";
     import ModelKey from "../components/ModelKey.svelte";
@@ -261,8 +261,25 @@
 
     let started = false;
     $effect(() => {
-        if (auth.session && !started && !preview) { started = true; loadJobs(); loadModelKey(); }
+        if (auth.session && !started && !preview) { started = true; loadJobs(); loadModelKey(); loadAccess(); }
     });
+
+    // Proving needs our approval per TACC account (prover_access): undefined while loading,
+    // then null (never asked) | "requested" | "approved" | "denied".
+    let access = $state(undefined);
+    let accessNote = $state("");
+    let asking = $state(false);
+    let accessError = $state("");
+    async function loadAccess() {
+        try { access = await getProverAccess(); } catch (e) { accessError = e.message || String(e); access = null; }
+    }
+    async function askAccess(event) {
+        event?.preventDefault();
+        asking = true; accessError = "";
+        try { access = await requestProverAccess(accessNote); } catch (e) { accessError = e.message || String(e); }
+        asking = false;
+    }
+    const approved = $derived(preview || access === "approved");
 
     onMount(() => {
         loadCatalog();
@@ -312,10 +329,10 @@
         <div class="mt-8 grid gap-6 lg:grid-cols-[minmax(0,1fr)_28rem]">
             <div class="{card} p-5">
                 <h2 class="text-sm font-semibold text-white">Proving needs an account</h2>
-                <p class="mt-1.5 text-sm leading-6 text-zinc-400">A job runs for minutes to hours on shared machines, so we tie it to a person. Sign in and your theorems, their status and the verified proofs stay with you. The rest of the workbench works without signing in.</p>
+                <p class="mt-1.5 text-sm leading-6 text-zinc-400">A job runs for minutes to hours on shared machines, so we tie it to a person. Sign in with your TACC account and your theorems, their status and the verified proofs stay with you.</p>
                 <pre class="wb-scroll mt-4 overflow-auto rounded-md bg-zinc-950/80 p-3 font-mono text-xs leading-5 text-zinc-300 ring-1 ring-white/5">{EXAMPLE}</pre>
             </div>
-            <SignInPanel title="Sign in to prove" intro="Use GitHub or your email. There's no password to set." />
+            <SignInPanel title="Sign in to prove" />
         </div>
     {:else}
         <div class="mt-4">
@@ -325,6 +342,25 @@
             <div class="mt-4"><ModelKey {modelKey} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
         {/if}
         <p class="mt-4 rounded-lg border border-sky-400/20 bg-sky-400/[0.05] px-3 py-2 text-sm leading-6 text-zinc-300">The place to work with Eureka is now the <a href={href("workbench")} class={link}>workbench</a>: open a <a href={href("projects")} class={link}>project</a>, put the cursor on a declaration or select a passage of your paper, and press <span class="font-mono text-white">⌘I</span>. Results come back as suggestions in your files, with their history. This page is the record of every run on your account, with tokens and cost; free-standing jobs on a single file can still be started below.</p>
+        {#if !approved && access !== undefined}
+            <section aria-labelledby="access-title" class="mt-4 rounded-lg border border-amber-400/25 bg-amber-400/[0.04] p-4">
+                <h2 id="access-title" class="text-sm font-semibold text-amber-100">{access === "requested" ? "Your request is with us" : access === "denied" ? "This account is not approved for the prover" : "Proving needs our approval"}</h2>
+                {#if access === "requested"}
+                    <p class="mt-1.5 max-w-3xl text-sm leading-6 text-zinc-300">We approve each TACC account for the prover by hand, because it runs on shared NSF-funded machines. You will be able to submit as soon as we have. The workbench and the Lean tools work meanwhile.</p>
+                {:else if access === "denied"}
+                    <p class="mt-1.5 max-w-3xl text-sm leading-6 text-zinc-300">Write to us if you think this is a mistake. The workbench and the Lean tools still work.</p>
+                {:else}
+                    <p class="mt-1.5 max-w-3xl text-sm leading-6 text-zinc-300">The prover runs on shared NSF-funded machines, so we approve each TACC account by hand. Tell us in a line who you are and what you want to prove. The workbench and the Lean tools work without this.</p>
+                    <form onsubmit={askAccess} class="mt-3 flex max-w-2xl flex-wrap items-end gap-2">
+                        <label class="min-w-0 flex-1 text-sm font-medium text-zinc-200">Who you are and what for
+                            <input type="text" maxlength="500" bind:value={accessNote} placeholder="Name, institution, what you plan to prove" class="mt-1.5 {inputClass} h-9" />
+                        </label>
+                        <button type="submit" disabled={asking} class="{primary} h-9 disabled:cursor-wait">{asking ? "Sending…" : "Ask for access"}</button>
+                    </form>
+                {/if}
+                {#if accessError}<p class="mt-2 text-sm text-rose-300" role="alert">{accessError}</p>{/if}
+            </section>
+        {/if}
         <div class="mt-5 grid gap-6 lg:grid-cols-5">
             <!-- New job -->
             <section aria-labelledby="new-title" class="order-2 min-w-0 lg:col-span-2">
@@ -444,7 +480,7 @@
                     {/if}
 
                     <div class="flex flex-wrap items-center gap-3">
-                        <button type="submit" disabled={submit.state === "sending"} class="{primary} disabled:cursor-wait">{submit.state === "sending" ? "Submitting…" : w.verb}</button>
+                        <button type="submit" disabled={submit.state === "sending" || !approved} title={approved ? undefined : "Your TACC account is not approved for the prover yet"} class="{primary} disabled:cursor-wait">{submit.state === "sending" ? "Submitting…" : w.verb}</button>
                         <p aria-live="polite" class="text-sm {submit.state === 'error' ? 'text-rose-300' : 'text-zinc-400'}">{submit.state === "done" || submit.state === "error" ? submit.message : ""}</p>
                     </div>
                 </form>

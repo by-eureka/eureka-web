@@ -46,7 +46,7 @@
             {#if auth.session}
                 <ApiKeys session={auth.session} />
             {:else if auth.session === null}
-                <EmptyState compact title="API keys belong to an account" body="Anonymous requests work too, with a lower limit on how many run at once and no history." signIn />
+                <EmptyState compact title="API keys belong to an account" body="Every call needs a key, and a key belongs to a TACC account." signIn />
             {:else}
                 <div class="space-y-2">{#each [1, 2, 3] as _}<div class="wb-skeleton h-8"></div>{/each}</div>
             {/if}

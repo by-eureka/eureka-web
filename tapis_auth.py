@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Sign in with Tapis: TACC's OAuth2 authorization-code flow for by-eureka.org.
+"""Sign in with Tapis: TACC's OAuth2 authorization-code flow for by-eureka.org. It is the only
+way in: an Eureka account can be used only while it is linked to a TACC identity (a row in
+`tapis_tokens`), and this service is the only thing that writes that link (schema-lockdown.sql
+has the database's side; linked() below is the check the other servers make).
 
     ./start.sh            (or: python3 tapis_auth.py, with the settings below)
 
@@ -10,10 +13,13 @@ Caddy sends /auth/tapis/* here (Caddyfile.local). The flow:
                                  access and a refresh token with the client's key (which never
                                  leaves this server), the person's profile is read from
                                  /v3/oauth2/userinfo, and the matching Supabase user is found or
-                                 created (by Tapis username first, then by email). The tokens go
-                                 in `tapis_tokens` (schema-tapis.sql, service role only).
+                                 created (by Tapis username first, then by email: an account
+                                 from before the lockdown is claimed by the TACC account with
+                                 its email). The tokens and the time of the sign-in go in
+                                 `tapis_tokens` (schema-tapis.sql, service role only).
   3. The browser goes back to /app/signin#tapis=<token hash>: a one-time Supabase sign-in link
-     the site redeems with verifyOtp, which gives it an ordinary Supabase session.
+     the site redeems with verifyOtp, which gives it an ordinary Supabase session. Supabase
+     issues that session only within 10 minutes of step 2 and refreshes it for 24 hours.
 
 worker.py uses refresh_access() from here to keep a Tapis access token for the LiteLLM gateway.
 
@@ -164,16 +170,48 @@ def userinfo(access_token: str, pods: bool = False) -> dict:
     return profile
 
 
-def store(username: str, user_id: str, email: str, result: dict) -> None:
+def store(username: str, user_id: str, email: str, result: dict, signed_in: bool = False) -> None:
+    """Keep the identity's tokens. `signed_in`: the person just signed in at TACC, which is what
+    lets Supabase start a session for the account (a token refresh by the worker does not)."""
     refresh = result.get("refresh_token") or {}
+    now = datetime.now(timezone.utc).isoformat()
     rest("tapis_tokens", "POST", {
+        **({"signed_in_at": now} if signed_in else {}),
         "username": username, "user_id": user_id, "email": email,
         "access_token": result["access_token"]["access_token"],
         "access_expires_at": expiry(result["access_token"]),
         "refresh_token": refresh.get("refresh_token", ""),
         "refresh_expires_at": expiry(refresh),
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "updated_at": now,
     }, prefer="resolution=merge-duplicates,return=minimal")
+
+
+_linked: dict[str, tuple[float, str | None]] = {}  # user id -> (checked until, TACC username)
+
+
+def linked(user_id: str | None, cache_seconds: float = 60) -> str | None:
+    """The TACC username an Eureka account is linked to, or None: the account never signed in
+    with TACC and may not use anything. The other servers call this for every caller."""
+    if not user_id:
+        return None
+    cached = _linked.get(user_id)
+    if cached and cached[0] > time.monotonic():
+        return cached[1]
+    rows = rest(f"tapis_tokens?user_id=eq.{urllib.parse.quote(user_id)}&select=username")
+    username = rows[0]["username"] if rows else None
+    if len(_linked) > 5000:
+        _linked.clear()
+    _linked[user_id] = (time.monotonic() + cache_seconds, username)
+    return username
+
+
+def may_prove(user_id: str | None) -> bool:
+    """Whether the operator approved the account's TACC username for the prover (prover_access)."""
+    username = linked(user_id)
+    if not username:
+        return False
+    rows = rest(f"prover_access?username=eq.{urllib.parse.quote(username)}&status=eq.approved&select=username")
+    return bool(rows)
 
 
 def refresh_access(username: str, valid_for: int = 0) -> str | None:
@@ -266,7 +304,8 @@ def complete_pods(code: str) -> None:
 
 def supabase_user(username: str, email: str) -> tuple[str, str]:
     """(user id, email) of the Eureka account for this Tapis identity: the one it signed in to
-    before, else the account with its email, else a new account."""
+    before, else the account with its email (one from before the lockdown, claimed now), else a
+    new account. The id is "" for a claimed account; sign_in_link() finds it."""
     rows = rest(f"tapis_tokens?username=eq.{urllib.parse.quote(username)}&select=user_id")
     if rows:
         status, user = admin(f"users/{rows[0]['user_id']}")
@@ -278,7 +317,8 @@ def supabase_user(username: str, email: str) -> tuple[str, str]:
     })
     if status < 300:
         return user["id"], email
-    # Already registered (GitHub or email sign-in): the link below signs in to that account.
+    # Already registered (a GitHub or email account from before the lockdown): the link below
+    # signs in to that account, which this TACC identity now owns.
     return "", email
 
 
@@ -304,8 +344,18 @@ def complete(code: str) -> str:
     email = (profile.get("email") or "").strip().lower() or f"{username}@users.tapis.tacc.utexas.edu"
     user_id, email = supabase_user(username, email)
     linked_id, token_hash = sign_in_link(email)
-    store(username, user_id or linked_id, email, result)
+    account = user_id or linked_id
+    owner = rest(f"tapis_tokens?user_id=eq.{urllib.parse.quote(account)}&select=username")
+    if owner and owner[0]["username"] != username:
+        # The account with this email belongs to another TACC identity; never hand it over.
+        raise AuthError("An Eureka account with your TACC email is linked to a different TACC username. "
+                        "Ask us to sort it out: we cannot sign you in to it.")
+    store(username, account, email, result, signed_in=True)
+    if not user_id:  # a claimed account: record whose it is now, where only the service can write
+        admin(f"users/{account}", "PUT", {"app_metadata": {"tapis_username": username}})
+        print("tapis sign-in:", username, "claimed the earlier account", account, flush=True)
     print("tapis sign-in:", username, flush=True)
+    _linked.pop(account, None)
     return token_hash
 
 

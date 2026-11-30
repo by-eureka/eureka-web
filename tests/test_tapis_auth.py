@@ -26,6 +26,8 @@ class Fake:
         self.saved = {n: getattr(tapis_auth, n) for n in ("rest", "admin", "call", "client")}
         test.addCleanup(lambda: [setattr(tapis_auth, n, f) for n, f in self.saved.items()])
         self.rows, self.stored, self.token_grants, self.users = [], [], [], {}
+        self.owners, self.approved, self.metadata = {}, set(), {}   # user id -> TACC username; usernames
+        tapis_auth._linked.clear()
         tapis_auth.client = lambda file=None: {"client_id": "tacc-c" if file else "c", "client_key": "k"}
         self.urls = []
         tapis_auth.rest = self.rest
@@ -36,6 +38,12 @@ class Fake:
         if method == "POST":
             self.stored.append(body)
             return []
+        if path.startswith("tapis_tokens?user_id=eq."):
+            uid = path.split("eq.", 1)[1].split("&")[0]
+            return [{"username": self.owners[uid]}] if uid in self.owners else []
+        if path.startswith("prover_access?"):
+            name = path.split("username=eq.", 1)[1].split("&")[0]
+            return [{"username": name}] if name in self.approved else []
         return self.rows
 
     def admin(self, path, method="GET", body=None):
@@ -44,6 +52,9 @@ class Fake:
                 return 422, {"msg": "already registered"}
             self.users["new-id"] = body["email"]
             return 200, {"id": "new-id", "email": body["email"]}
+        if path.startswith("users/") and method == "PUT":
+            self.metadata[path.split("/", 1)[1]] = body
+            return 200, {}
         if path.startswith("users/"):
             uid = path.split("/", 1)[1]
             return (200, {"id": uid, "email": self.users[uid]}) if uid in self.users else (404, {})
@@ -94,18 +105,55 @@ class Complete(unittest.TestCase):
         self.assertEqual(fake.token_grants[0]["redirect_uri"], tapis_auth.CALLBACK)
         self.assertEqual(fake.stored[0]["email"], "alice@tacc.utexas.edu")
         self.assertEqual(fake.stored[0]["user_id"], "new-id")
+        self.assertIn("signed_in_at", fake.stored[0])  # what lets Supabase start the session
+
+    def test_a_token_refresh_is_not_a_sign_in(self):
+        fake = Fake(self)
+        fake.rows = [{"user_id": "u", "email": "e", "access_token": "old", "access_expires_at": iso(300),
+                      "refresh_token": "r", "refresh_expires_at": iso(9e5)}]
+        tapis_auth.refresh_access("alice", 7200)
+        self.assertNotIn("signed_in_at", fake.stored[0])
 
     def test_existing_account_with_same_email(self):
         fake = Fake(self)
         fake.users["github-id"] = "alice@tacc.utexas.edu"
         self.assertEqual(tapis_auth.complete("code"), "hash-github-id")
         self.assertEqual(fake.stored[0]["user_id"], "github-id")
+        self.assertEqual(fake.metadata["github-id"], {"app_metadata": {"tapis_username": "alice"}})
+
+    def test_account_of_another_tacc_identity_is_never_handed_over(self):
+        fake = Fake(self)
+        fake.users["bob-id"] = "alice@tacc.utexas.edu"   # bob's account carries alice's TACC email
+        fake.owners["bob-id"] = "bob"
+        with self.assertRaises(tapis_auth.AuthError):
+            tapis_auth.complete("code")
+        self.assertEqual(fake.stored, [])
 
     def test_returning_tapis_user_keeps_account_even_if_email_changed(self):
         fake = Fake(self)
         fake.users["first-id"] = "old@example.edu"
         fake.rows = [{"user_id": "first-id"}]
+        fake.owners["first-id"] = "alice"
         self.assertEqual(tapis_auth.complete("code"), "hash-first-id")
+
+
+class Linked(unittest.TestCase):
+    """What the other servers ask about every caller."""
+
+    def test_only_an_account_that_signed_in_with_tacc_is_linked(self):
+        fake = Fake(self)
+        fake.owners["u1"] = "alice"
+        self.assertEqual(tapis_auth.linked("u1"), "alice")
+        self.assertIsNone(tapis_auth.linked("github-only"))
+        self.assertIsNone(tapis_auth.linked(None))
+
+    def test_proving_needs_the_operators_approval(self):
+        fake = Fake(self)
+        fake.owners.update({"u1": "alice", "u2": "bob"})
+        fake.approved.add("alice")
+        self.assertTrue(tapis_auth.may_prove("u1"))
+        self.assertFalse(tapis_auth.may_prove("u2"))
+        self.assertFalse(tapis_auth.may_prove("github-only"))
 
 
 class Handler(unittest.TestCase):

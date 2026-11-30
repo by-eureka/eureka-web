@@ -63,6 +63,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import harness_jobs
+import tapis_auth
 
 HERE = Path(__file__).resolve().parent
 REPOS = Path(os.environ.get("REPOS", HERE / "repos"))
@@ -317,7 +318,8 @@ sessions: dict[str, tuple[float, dict]] = {}
 
 
 def user_of(token: str | None) -> dict | None:
-    """The Supabase user a browser's access token belongs to ({id, email}), or None."""
+    """The Eureka account a browser's access token belongs to ({id, email}), or None. Only an
+    account linked to a TACC identity counts: any other token is nobody's (schema-lockdown.sql)."""
     if not token:
         return None
     cached = sessions.get(token)
@@ -331,7 +333,7 @@ def user_of(token: str | None) -> dict | None:
     except urllib.error.HTTPError:
         return None
     user = {"id": data.get("id"), "email": (data.get("email") or "").lower()}
-    if not user["id"]:
+    if not user["id"] or not tapis_auth.linked(user["id"]):
         return None
     if len(sessions) > 2000:
         sessions.clear()
@@ -496,6 +498,10 @@ def thread_branch(request: dict) -> str:
 def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     """Queue a workflow on the project as it stands on main (or, for a follow-up, on the
     thread's branch): a row of project_requests and the job the worker runs."""
+    # This service inserts the job with the service key, which no row-level policy stops, so it
+    # makes the check the `submit own jobs` policy makes for the browser (may_submit()).
+    if not tapis_auth.may_prove(user["id"]):
+        raise Refused("your TACC account is not approved for the prover yet: ask for access on the Prove page", 403)
     workflow = body.get("workflow")
     if workflow not in WORKFLOWS:
         raise Refused("unknown workflow")
@@ -837,6 +843,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refused("expected a JSON object")
             header = self.headers.get("Authorization") or ""
             user = user_of(header[7:].strip() if header.lower().startswith("bearer ") else None)
+            if not user:   # nothing here is public: every caller is a signed-in TACC account
+                raise Refused("sign in with your TACC account", 401)
             for verb, pattern, handler in routes_extra:
                 match = pattern.match(url.path)
                 if verb == method and match:

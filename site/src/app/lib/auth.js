@@ -1,8 +1,9 @@
 // Sign-in plumbing shared by the shell and the pages: where to come back to
-// after signing in (kept in sessionStorage across the redirect), the two
-// Supabase flows (magic link, GitHub), and Sign in with Tapis (TACC), which runs on
-// our server (tapis_auth.py) and comes back to /app/signin#tapis=<one-time token>. Redirects land on /app/ (the Supabase
-// allow-list); the shell then returns to the remembered page.
+// after signing in (kept in sessionStorage across the redirect) and Sign in with
+// TACC (Tapis), the only way in. It runs on our server (tapis_auth.py) and comes
+// back to /app/signin#tapis=<one-time token>; the shell then returns to the
+// remembered page. Supabase refuses a session started any other way
+// (schema-lockdown.sql), so there is no other flow to offer here.
 import { db } from "../../lib/supabase.js";
 import { href } from "./router.js";
 
@@ -25,14 +26,6 @@ export function takeReturnTo() {
 }
 
 export const signInHref = href("signin");
-
-export function signInWithGitHub() {
-    return db.auth.signInWithOAuth({ provider: "github", options: { redirectTo: location.origin + "/app/" } });
-}
-
-export function sendMagicLink(email) {
-    return db.auth.signInWithOtp({ email: email.trim(), options: { emailRedirectTo: location.origin + "/app/" } });
-}
 
 // Sign in with Tapis: the server does the OAuth exchange, then sends the browser back with a
 // one-time Supabase sign-in token in the fragment (never sent to any server).

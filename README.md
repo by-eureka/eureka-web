@@ -193,7 +193,8 @@ follow the jobs live, verify and reuse the proofs and drafts), **Runs** (every A
 API key), **Proofs** (verified by you, proved by Eureka), **Files** (saved with versions and public
 links), **Projects** (sets of files analyzed into shareable blueprint-like dashboards with
 dependency graphs and progress), **Environments**, **Docs**, **Status**, **API** keys, and sign-in
-(`/app/signin`: magic link or GitHub, returning to the page you came from). Routes live under
+(`/app/signin`: with a TACC account only, returning to the page you came from; without a session
+only the sign-in page, the docs and the environment catalog open). Routes live under
 `/app/*` (`Caddyfile.local` serves `app/index.html` for all of them; the old `/tools/*` addresses
 redirect). Same-origin API: Caddy proxies `/api/*` and `/v1/*` to the gateway on 127.0.0.1:8420
 (for development against another gateway set `localStorage.engineBase`). Anonymous visitors can
@@ -208,15 +209,40 @@ records each signed-in or API-key request in `engine_runs` (see `~/eureka-engine
   IPv6-only): `host=aws-0-us-east-1.pooler.supabase.com port=5432
   user=postgres.oqbbhjzhxcjpbaajvvzn dbname=postgres sslmode=require`, with the
   password in `.secrets/supabase-db.password`.
-- **Who can submit.** Everyone who signs up: the `allowed` table holds `*`.
-  To restrict it later, delete that row and list domains or addresses instead,
-  e.g. `insert into public.allowed values ('case.edu');`. There is no per-user
-  job limit.
+- **Who can submit.** TACC accounts the operator approved for the prover (table
+  `prover_access`, see "TACC accounts only" below). There is no per-user job limit.
 - **Auth URLs.** Site URL `https://by-eureka.org/`; Redirect URLs include
   `https://by-eureka.org/app/`. Supabase's built-in email sender allows only a
   few sign-in emails per hour; set up SMTP under Authentication → Emails before
-  inviting many people. GitHub sign-in is enabled (OAuth app "by eureka", callback
-  `https://oqbbhjzhxcjpbaajvvzn.supabase.co/auth/v1/callback`).
+  inviting many people. No sign-in email is sent any more: GitHub sign-in and
+  registration are off (`scripts/lockdown.py`).
+
+## TACC accounts only
+
+Eureka runs on NSF-funded machines, so it makes no identities of its own: a person can use it
+only with a TACC account. An Eureka account works only while it is linked to a TACC identity,
+a row in `tapis_tokens` that only `tapis_auth.py` writes, after TACC's OAuth2 sign-in.
+
+| Layer | What it refuses | Where |
+|---|---|---|
+| Supabase issues no token | any new session not started by a sign-in at TACC in the last 10 minutes (a password, an emailed link, GitHub); any refresh more than 24 hours after that sign-in; any account without a TACC identity | `public.tacc_access_token_hook` in `schema-lockdown.sql`, switched on by `scripts/lockdown.py apply` |
+| Nobody can register | sign-ups, GitHub, anonymous and phone sign-in are off | `scripts/lockdown.py` (shows and sets the settings) |
+| The database | every table has a restrictive policy `tacc accounts only`; the public key without a session (`anon`) has no privileges | `schema-lockdown.sql` |
+| The servers | the tools gateway (`REQUIRE_TACC=1` in `~/eureka-engine/gateway.env`: 401 without a session or key, 403 for an unlinked account), `project_git.py` and `worker.py` (`tapis_auth.linked`) | each repeats the check |
+| The prover | a job only from a TACC username the operator approved | `prover_access`, `may_submit()`, `tapis_auth.may_prove` |
+
+Still open to anyone: the landing page, `/app/signin`, the docs and the catalog (`GET /v1/*`).
+
+- **Approving people for the prover.** They ask on `/app/prove`; `scripts/prover-access.py` lists
+  the requests, `scripts/prover-access.py approve <tacc-username>` approves (also before the
+  person's first sign-in), `deny` and `remove` undo, `accounts` lists who has signed in.
+- **Accounts from before** (GitHub or email link) cannot sign in. Their data is kept, and the
+  account is claimed by the first TACC sign-in whose TACC email matches it. For a different
+  email, link by hand after the person has signed in once with TACC: point their `tapis_tokens`
+  row's `user_id` at the old account.
+- **Checking it.** `scripts/lockdown.py` exits non-zero if a Supabase setting drifted. New tables
+  must be gated too: rerun `schema-lockdown.sql` after adding one (it is safe to rerun).
+- **Session length** (24 hours) and the 10-minute window are constants in the hook function.
 
 ## Cloudflare
 

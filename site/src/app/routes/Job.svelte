@@ -232,7 +232,7 @@
 
 <div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
     {#if auth.session === null}
-        <div class="mx-auto mt-8 max-w-md"><SignInPanel title="Sign in to see your job" intro="Jobs belong to the account that submitted them." /></div>
+        <div class="mx-auto mt-8 max-w-md"><SignInPanel title="Sign in to see your job" intro="Jobs belong to the TACC account that submitted them." /></div>
     {:else if error}
         <p class="mt-6 rounded-md border border-rose-400/25 bg-rose-400/[0.05] p-3 text-sm text-rose-200" role="alert">{error} <a href={href("prove")} class={link}>Back to your jobs</a></p>
     {:else if !job}

@@ -120,3 +120,19 @@ export function providerLabel(job) {
     if (job?.provider === "vista") return "Eureka on VISTA";
     return "";
 }
+
+// Proving needs our approval per TACC account (schema-lockdown.sql: prover_access; the
+// database refuses a job from anyone else). The caller's own row: null when they never asked,
+// else "requested" | "approved" | "denied".
+export async function getProverAccess() {
+    const { data, error } = await db.from("prover_access").select("status").maybeSingle();
+    if (error) throw new Error(error.message);
+    return data?.status ?? null;
+}
+
+// Ask for it (a note says who is asking); returns the row's status.
+export async function requestProverAccess(note = "") {
+    const { data, error } = await db.rpc("request_prover_access", { note });
+    if (error) throw new Error(error.message);
+    return data;
+}

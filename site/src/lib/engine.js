@@ -22,8 +22,8 @@ export class EngineError extends Error {
     }
 }
 
-// Bearer token: the signed-in user's Supabase session, if any. Anonymous
-// requests work too, with lower limits.
+// Bearer token: the signed-in user's Supabase session. The gateway runs tools
+// only for a TACC account (401 without a session); the catalog is open.
 async function authHeaders() {
     try {
         const { data } = await db.auth.getSession();
