@@ -5,7 +5,8 @@
     import { getJSON } from "../../lib/engine.js";
     import { getProverStatus, watchProverStatus, proverState } from "../data/prover.js";
     import { ago, ms, percent } from "../lib/format.js";
-    import { card, badge, th, td } from "../lib/styles.js";
+    import { card, badge, th, td, link } from "../lib/styles.js";
+    import { href } from "../lib/router.js";
 
     let status = $state(null);
     let prover = $state(null);
@@ -57,10 +58,10 @@
         <section class="{card} mt-5 p-4" aria-label="Eureka prover">
             <h2 class="flex flex-wrap items-baseline gap-x-3 text-sm font-semibold text-white">Eureka prover <span class={badge(proverView.kind === "online" || proverView.kind === "own" ? "emerald" : proverView.kind === "offline" ? "amber" : proverView.kind === "unknown" ? "zinc" : "rose")}>{proverView.label}</span></h2>
             <dl class="mt-2 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Model credentials</dt><dd class="text-zinc-200">{proverView.credentials ?? "each account's own model"}</dd><dd class="text-xs text-zinc-500">{prover.serving_detail || prover.detail}</dd></div>
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Model credentials</dt><dd class="text-zinc-200">{proverView.credentials ?? "each account's own model"}</dd><dd class="text-xs text-zinc-500">{prover.serving_detail || prover.detail}</dd><dd class="mt-1 text-xs"><a href={href("prove") + "?model"} class={link}>Choose your model</a></dd></div>
                 <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Sandboxes</dt><dd class={proverView.fallback ? "text-amber-200" : "text-zinc-200"}>{proverView.sandboxes || "unavailable"}</dd><dd class="text-xs text-zinc-500">{prover.pool_detail}</dd>{#if prover.pool !== "tapis"}<dd class="mt-1 text-xs"><a href="/auth/tapis/login?for=pods" class="text-sky-300 hover:underline" title="For the operator: sign in at TACC so each proof agent gets its own TACC pod">Operator: connect the TACC account for pods</a></dd>{/if}</div>
                 <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">Harness</dt><dd class="text-zinc-200">{prover.harness || "–"}</dd><dd class="text-xs text-zinc-500">{prover.lean}{#if prover.lean} with the matching Mathlib{/if}</dd></div>
-                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">VISTA deployment</dt><dd class={prover.vista_online ? "text-zinc-200" : "text-zinc-400"}>{prover.vista_online ? "online" : "offline"}</dd><dd class="truncate text-xs text-zinc-500" title={prover.detail}>{prover.vista_online ? prover.model : prover.detail}</dd></div>
+                <div><dt class="text-[11px] tracking-wide text-zinc-500 uppercase">VISTA deployment</dt><dd class={prover.vista_online ? "text-zinc-200" : "text-zinc-400"}>{prover.vista_online ? "online" : "offline"}</dd><dd class="truncate text-xs text-zinc-500" title={prover.detail}>{prover.vista_online ? "serving at TACC" : prover.detail}</dd></div>
             </dl>
         </section>
     {/if}

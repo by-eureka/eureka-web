@@ -190,7 +190,7 @@
     let proverStatus = $state(null);
     let modelKey = $state(null);
     let keyLoaded = $state(false);
-    let showKey = $state(false);
+    let showKey = $state(new URLSearchParams(location.search).has("model")); // /app/prove?model opens the panel
     let spend = $state(null); // what this account has used of the service's key
     async function loadProverStatus() {
         try { proverStatus = await getProverStatus(); } catch (e) { console.warn("prover status:", e.message); }

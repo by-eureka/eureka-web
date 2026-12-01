@@ -383,9 +383,9 @@ def probe_completion(base_url: str, key: str, model: str) -> tuple[bool, str]:
         with urllib.request.urlopen(request, timeout=30) as response:
             result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
     except urllib.error.HTTPError as error:
-        result = (False, f"{model} is listed but does not answer (HTTP {error.code})")
+        result = (False, f"the model is listed but does not answer (HTTP {error.code})")
     except Exception as error:
-        result = (False, f"{model} does not answer ({type(error).__name__})")
+        result = (False, f"the model does not answer ({type(error).__name__})")
     answers[model] = (time.time(), *result)
     return result
 
