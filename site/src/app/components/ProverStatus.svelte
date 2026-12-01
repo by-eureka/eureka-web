@@ -1,38 +1,44 @@
 <script>
-    // The prover's status bar: whose model credentials jobs run on right now (the DeepSeek key
-    // the service provides, the VISTA deployment, or the user's own key), where the sandboxes
-    // run (a TACC pod per agent, or our server), and the harness version. Live through
+    // The prover's status bar: which model a job would run on right now (the account's own
+    // gateway, model and key; or one the service provides, when it has one), where the
+    // sandboxes run (a TACC pod per agent, or our server), and the harness version. Live through
     // prover_status.
-    import { proverState, keyBudget, usd, FALLBACK_MODEL_LABEL, SERVICE_KEY } from "../data/prover.js";
+    import { proverState, keyBudget, keyCheck, usd, hostOf, SERVICE_KEY } from "../data/prover.js";
     import { ago } from "../lib/format.js";
     import { small } from "../lib/styles.js";
 
     let { status = null, modelKey = null, keyLoaded = false, now = Date.now(), spend = null, onmanage } = $props();
     const state = $derived(proverState(status, now));
     const budget = $derived(keyBudget(modelKey));
-    const TONE = { online: "bg-emerald-400", offline: "bg-amber-400", pool: "bg-rose-400", down: "bg-rose-400", unknown: "bg-zinc-500" };
+    const check = $derived(keyCheck(modelKey));
+    const TONE = { online: "bg-emerald-400", own: "bg-emerald-400", pool: "bg-rose-400", down: "bg-rose-400", unknown: "bg-zinc-500" };
     const KEY_TEXT = { zinc: "text-zinc-400", emerald: "text-emerald-300", amber: "text-amber-300", rose: "text-rose-300" };
     const KEY_DOT = { zinc: "bg-zinc-600", emerald: "bg-emerald-400", amber: "bg-amber-400", rose: "bg-rose-400" };
-    // The allowance each account has on the service's key, and what this one has used of it.
+    // The allowance each account has on the model the service provides, and what this one has used.
     const credit = $derived(state.credit && spend != null ? { used: spend, limit: state.credit, out: spend >= state.credit } : null);
-    const ownAlways = $derived(!!modelKey && modelKey.use_when === "always" && !budget?.exhausted);
+    const usable = $derived(!!modelKey && !budget?.exhausted && check?.state !== "failed");
+    const ownAlways = $derived(usable && modelKey.use_when === "always");
+    const mine = $derived(modelKey ? `${modelKey.model} through ${hostOf(modelKey.base_url)}` : "");
     const keyState = $derived.by(() => {
-        if (!keyLoaded) return { tone: "zinc", text: "checking your key…" };
-        if (!modelKey) return { tone: state.kind === "offline" ? "amber" : "zinc", text: "no key of your own" };
-        if (budget.exhausted) return { tone: "rose", text: `your DeepSeek key: limit reached (${usd(budget.spent)} of ${usd(budget.limit)})` };
-        return { tone: "emerald", text: `your DeepSeek key ·${modelKey.key_hint ? ` …${modelKey.key_hint} ·` : ""} ${usd(budget.spent)} of ${usd(budget.limit)} used · ${modelKey.use_when === "always" ? "always used" : "used when Eureka's credentials are unavailable"}` };
+        if (!keyLoaded) return { tone: "zinc", text: "checking your model…" };
+        if (!modelKey) return { tone: state.kind === "own" ? "amber" : "zinc", text: "no model of your own" };
+        if (check.state === "failed") return { tone: "rose", text: `your model does not work: ${check.text}` };
+        if (budget.exhausted) return { tone: "rose", text: `your model: limit reached (${usd(budget.spent)} of ${usd(budget.limit)})` };
+        return { tone: check.state === "ok" ? "emerald" : "zinc", text: `your model: ${mine} · ${usd(budget.spent)} of ${usd(budget.limit)} used${check.state === "checking" ? " · being checked" : ""}` };
     });
     const summary = $derived.by(() => {
         if (state.kind === "online") {
-            if (ownAlways) return `Your jobs run on your own DeepSeek key (${FALLBACK_MODEL_LABEL}), as you chose.`;
-            if (state.serving === SERVICE_KEY && credit?.out) return modelKey && !budget.exhausted ? `You have used the ${usd(credit.limit)} of model use Eureka provides per account, so your jobs now run on your own DeepSeek key.` : `You have used the ${usd(credit.limit)} of model use Eureka provides per account. Add a DeepSeek key of your own to keep going; new jobs wait until then.`;
-            if (state.serving === SERVICE_KEY) return `Your jobs run on Eureka's DeepSeek key (${FALLBACK_MODEL_LABEL}) at no cost to you, while the VISTA nodes are away${credit ? `: each account has ${usd(credit.limit)} of model use, and you have used ${usd(credit.used)}` : ""}. Every workflow uses these credentials.`;
-            return "Your jobs run on Eureka's VISTA deployment at no cost to you.";
+            if (ownAlways) return `Your jobs run on your own model (${mine}), as you chose.`;
+            if (state.serving === SERVICE_KEY && credit?.out) return usable ? `You have used the ${usd(credit.limit)} of model use Eureka provides per account, so your jobs now run on your own model (${mine}).` : `You have used the ${usd(credit.limit)} of model use Eureka provides per account. Choose a model of your own to keep going; new jobs wait until then.`;
+            if (state.serving === SERVICE_KEY) return `Your jobs run on a model Eureka provides at no cost to you${credit ? `: each account has ${usd(credit.limit)} of model use, and you have used ${usd(credit.used)}` : ""}. You can choose your own model instead.`;
+            return "Your jobs run on Eureka's VISTA deployment at TACC at no cost to you. You can choose your own model instead.";
         }
-        if (state.kind === "offline") {
-            if (!keyLoaded) return "No model is answering right now.";
-            if (modelKey && !budget.exhausted) return `Eureka's own model credentials are unavailable (${state.detail}), so your jobs run on your DeepSeek key (${FALLBACK_MODEL_LABEL}).`;
-            return `Eureka's model credentials are unavailable (${state.detail}); new jobs wait in the queue. A DeepSeek key of your own keeps them running.`;
+        if (state.kind === "own") {
+            if (!keyLoaded) return "Checking which model your jobs run on.";
+            if (usable) return `Your jobs run on your own model (${mine}).`;
+            if (modelKey && check.state === "failed") return "Your model setting does not work, so new jobs wait in the queue. Open it to see what the gateway said.";
+            if (modelKey) return "Your spend limit is reached, so new jobs wait in the queue. Raise it to keep going.";
+            return "Eureka does not come with a model: you choose the gateway and the model, and use your own API key for it. Set that up once and your jobs run; until then they wait in the queue.";
         }
         if (state.kind === "pool") return `The sandboxes the agents work in cannot start (${state.detail}); jobs wait in the queue until they can.`;
         if (state.kind === "down") return "The prover worker has not reported recently; jobs wait until it is back.";
@@ -53,7 +59,7 @@
         </span>
     {/if}
     {#if credit && state.serving === SERVICE_KEY && !ownAlways}
-        <span class="inline-flex items-center gap-1.5 {credit.out ? 'text-rose-300' : 'text-zinc-400'}" title="Estimated at DeepSeek's peak list price; the allowance is per account, in all">
+        <span class="inline-flex items-center gap-1.5 {credit.out ? 'text-rose-300' : 'text-zinc-400'}" title="An estimate; the allowance is per account, in all">
             <span class="block h-1.5 w-16 overflow-hidden rounded bg-white/10"><span class="block h-full {credit.out ? 'bg-rose-400' : 'bg-emerald-400'}" style="width: {Math.min(100, Math.round((credit.used / credit.limit) * 100))}%"></span></span>{usd(credit.used)} of {usd(credit.limit)} used
         </span>
     {/if}
@@ -77,6 +83,6 @@
     <span class="inline-flex items-center gap-1.5 {KEY_TEXT[keyState.tone]}">
         <span class="size-2 rounded-full {KEY_DOT[keyState.tone]}" aria-hidden="true"></span>{keyState.text}
     </span>
-    <button type="button" onclick={onmanage} class="{small} ml-auto h-6 border border-white/10">{modelKey ? "Manage key" : "Use your own key"}</button>
+    <button type="button" onclick={onmanage} class="{small} ml-auto h-6 border border-white/10">{modelKey ? "Your model" : "Choose your model"}</button>
     <p class="basis-full text-zinc-500">{summary}{sandboxNote}</p>
 </div>

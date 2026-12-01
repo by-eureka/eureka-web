@@ -28,7 +28,7 @@ Supabase `jobs` table  <── service key ── worker.py ──> ~/eureka-dev
 | `harness_jobs.py` | A job row to a harness template and back: the workflows, multi-file projects, a paper from arXiv as `Paper.txt`, the verified files or report a run leaves, the proof files as the agent edits them. |
 | `verify-shim/` | `systemd-run` stand-in that runs the harness's verifier (Bubblewrap + `lake comparator`) in a container, for hosts that forbid user namespaces. See below. |
 | `prover.env` | The worker's settings: harness checkout, whose model credentials serve jobs, budgets, pod image. Not committed. |
-| `schema-workflows.sql` | `jobs.workflow`, `jobs.spec` (project files, prompt, paper), `jobs.report`, `jobs.result_files`, status `reported`, provider `eureka-deepseek`; `prover_status.serving`. Applied. |
+| `schema-workflows.sql` | `jobs.workflow`, `jobs.spec` (project files, prompt, paper), `jobs.report`, `jobs.result_files`, status `reported`; `prover_status.serving`. Applied. |
 | `schema-workbench.sql` | The `engine_runs`, `engine_files` and `engine_file_versions` tables behind the workbench (run history written by the gateway; saved files and versions). Applied. |
 | `schema-projects.sql` | Projects: named sets of files analyzed into shareable snapshots (`engine_projects`, `engine_project_files`, `engine_project_snapshots`). Applied. |
 | `schema.sql` | The `jobs` and `allowed` tables and their row-level security. |
@@ -39,9 +39,10 @@ Supabase `jobs` table  <── service key ── worker.py ──> ~/eureka-dev
 | `start.sh`, `stop.sh` | Start or stop Caddy, the tunnel and the worker. |
 | `vista.env` | Optional: the VISTA deployment's `BASE_URL` and `API_KEY_FILE`, while one is in use. |
 | `schema-live.sql` | Live view of a job: `job_events` (the harness trace, streamed by the worker) and `jobs.progress` (agents, what each is doing, the model's reasoning as it streams, the candidate proof). |
-| `schema-byok.sql` | Bring your own model key: `prover_status` (is VISTA answering), `model_keys` (a user's DeepSeek key, spend limit and usage; the key column is unreadable from the browser) and the usage columns on `jobs`. |
+| `schema-models.sql` | Each account's own gateway, model and key: `model_keys.gateway`, `base_url`, `model`, prices, and the worker's check (`checked_at`, `check_error`); `jobs.provider` is `own`, `shared` or `vista`. Rerun `schema-lockdown.sql` after it. |
+| `schema-byok.sql` | Bring your own model key: `prover_status` (is VISTA answering), `model_keys` (a user's model key, spend limit and usage; the key column is unreadable from the browser) and the usage columns on `jobs`. |
 | `tests/` | Unit tests: the worker's routing, budgets and trace reading; job templates, results and patches; Tapis sign-in. `python3 -m unittest discover tests`. |
-| `.secrets/` | `supabase-service.key`, `supabase-db.password`, `cloudflare-tunnel.token`, `deepseek.key` (the service's model key), `tacc-pods.json` and `tacc-access.token` (the operator's TACC tokens for the pods). Never commit. |
+| `.secrets/` | `supabase-service.key`, `supabase-db.password`, `cloudflare-tunnel.token`, `shared-model.key` (optional: a model key of the operator's for everyone), `supabase-access.token` (Management API, for `scripts/lockdown.py`), `tacc-pods.json` and `tacc-access.token` (the operator's TACC tokens for the pods). Never commit. |
 | `runs/<job id>/`, `logs/` | Job files and service logs. |
 
 ## Running
@@ -82,18 +83,30 @@ candidate, if any) or `cancelled`.
 | `golf`, `refactor` | a proof that already checks, theorem names | a kernel-checked improvement |
 | `review`, `diagnose`, `learn` | files | a report; the source is not changed |
 
-**Whose model credentials.** `prover.env` sets `SERVE_WITH=deepseek`: every job runs on the
-service's own DeepSeek key (`.secrets/deepseek.key`; the harness's defaults, `api.deepseek.com`,
-`deepseek-flash` = DeepSeek V4.1 Flash, `LOGPROBS=false`), under `SHARED_JOB_LIMIT_USD` per job
-(the run is stopped there) and `SHARED_DAILY_LIMIT_USD` per UTC day (jobs then wait), both
-estimated at DeepSeek's peak list price. A user's own key (`model_keys`, "Use your own key" on
-`/app/prove`) is used instead when they chose "always", or when the service's key is unavailable
-or out of budget. `SERVE_WITH=vista` puts the VISTA deployment of `vista.env` first again (direct,
-or through TACC's LiteLLM gateway with `TAPIS_SERVICE_USER`'s token) and keeps the key as the
-fallback. The worker probes all of this every 30 s and publishes it in `prover_status`
-(`serving`, `serving_detail`): the status bar on `/app/prove` and the card on `/app/status` say
-which credentials are in use, and each job records its `provider` (`eureka-deepseek`, `deepseek`
-for a user's own key, `vista`) and its tokens and estimated cost.
+**Whose model.** Each account chooses its own: a gateway, a model of that gateway and the
+account's own API key ("Choose your model" on `/app/prove`; table `model_keys`,
+`schema-models.sql`). The harness speaks OpenAI's Responses API, so a gateway must answer
+`POST <base_url>/responses`; the form offers OpenRouter and OpenAI and takes any other https
+address. The service names no provider and has no model of its own. What the worker does:
+
+- **Tries a new or changed setting once** (one short request) and writes the answer to
+  `model_keys.check_error`, so the person sees within half a minute whether the key, the model
+  and the gateway work. A setting that failed is not used; jobs wait.
+- **Calls only public https gateways** (`safe_endpoint`): an address that resolves to this
+  machine or a private network is refused, when saved and again when a job starts.
+- **Counts the spend limit** at the prices the person entered, else at the gateway's public
+  list price (OpenRouter has one), else not at all: the form says so, and the cap at the
+  gateway is then the only one.
+- **A model for everyone is optional.** Put a key in `.secrets/shared-model.key` and set
+  `SHARED_MODEL` (and `SHARED_BASE_URL`, default OpenRouter) in `prover.env`: every job then
+  runs on it under `SHARED_USER_LIMIT_USD` per account, `SHARED_JOB_LIMIT_USD` per job and
+  `SHARED_DAILY_LIMIT_USD` per UTC day, unless the account chose "always" its own.
+  `SERVE_WITH=vista` puts the VISTA deployment of `vista.env` first (direct, or through TACC's
+  LiteLLM gateway with `TAPIS_SERVICE_USER`'s token).
+
+The worker probes this every 30 s and publishes it in `prover_status` (`serving`,
+`serving_detail`); each job records its `provider` (`own`, `shared` or `vista`), its tokens and,
+when a price is known, its estimated cost.
 
 **Sandboxes: one per proof agent.** The old Beam worker pool is retired. Every lead and every
 helper gets its own sandbox with its own Beam server:

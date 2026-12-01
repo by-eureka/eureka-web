@@ -14,14 +14,20 @@ prompt and a paper (pasted, or fetched from arXiv). It ends `verified` (Lean's k
 accepted the files), `reported` (the workflow handed back a report and a candidate), `failed`
 or `cancelled`.
 
-Where a job's model requests go, in this order:
-  * the user's own DeepSeek key (table `model_keys`) if they chose "always";
-  * the service's DeepSeek key (SHARED_DEEPSEEK_KEY_FILE) for everyone when SERVE_WITH=deepseek:
-    each account gets SHARED_USER_LIMIT_USD of it in all (DeepSeek's peak list prices, an
-    upper bound); past that a job is stopped and new ones need the user's own key;
+Where a job's model requests go. Each account chooses its own model: a gateway (any endpoint
+that speaks OpenAI's Responses API, which is what the harness sends: `POST <base_url>/responses`),
+a model of that gateway and the account's own key (table `model_keys`, schema-models.sql). The
+service itself names no provider and has no model unless the operator configures one:
+  * the account's own gateway, model and key if it chose "always" (the default);
+  * a model the operator provides for everyone, if SHARED_KEY_FILE exists (SHARED_BASE_URL,
+    SHARED_MODEL): each account gets SHARED_USER_LIMIT_USD of it in all; past that a job is
+    stopped and new ones need the account's own key;
   * VISTA (BASE_URL, API_KEY_FILE; or TACC's LiteLLM gateway with a Tapis token) when it
     answers, if it is configured;
-  * otherwise the service's key (SERVE_WITH=vista: only as the fallback), then the user's own.
+  * otherwise the account's own key; without one the job waits.
+A gateway a person names is called only if it is https and resolves to public addresses
+(safe_endpoint), and a new or changed setting is tried once with one short request, so the
+person sees at once whether the key, the model and the gateway work (check_new_keys).
 `prover_status` (the site's status bar) says which credentials are serving and why.
 
 Where the sandboxes run: every proof agent (each lead and each helper) gets its own sandbox
@@ -44,9 +50,13 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
   SUPABASE_SERVICE_KEY_FILE  default .secrets/supabase-service.key; bypasses RLS, keep it private
   EUREKA_ROOT    the dev harness checkout (default ~/eureka-dev)
   PACKAGES       its prepared Lean packages (default EUREKA_ROOT/lean-packages-dev)
-  SERVE_WITH     deepseek: everyone's jobs on the service's DeepSeek key; vista: VISTA first.
-                 Default deepseek when the key file exists
-  SHARED_DEEPSEEK_KEY_FILE  the service's DeepSeek key (default .secrets/deepseek.key)
+  SERVE_WITH     shared: everyone's jobs on the operator's model (below); vista: VISTA first.
+                 Default shared when its key file exists, else vista
+  SHARED_KEY_FILE    optional: a key of the operator's for a model everyone may use (default
+                 .secrets/shared-model.key; without the file there is no such model)
+  SHARED_BASE_URL, SHARED_MODEL   its gateway (default https://openrouter.ai/api/v1) and model
+  SHARED_PRICE_INPUT, SHARED_PRICE_CACHED, SHARED_PRICE_OUTPUT   USD per million tokens, for the
+                 limits below; not needed for a gateway with a public price list (OpenRouter)
   SHARED_USER_LIMIT_USD     what one account may use of that key in all (default 5)
   SHARED_JOB_LIMIT_USD      optional: a job on that key is stopped at this estimated cost (0 = no limit)
   SHARED_DAILY_LIMIT_USD    optional: no new job starts on it past this per UTC day (0 = no limit)
@@ -77,16 +87,19 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
   VERIFY_SHIM    auto (default): use verify-shim/ when the host's bwrap cannot run; 1; 0
 """
 
+import ipaddress
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,9 +118,9 @@ SERVICE_KEY_FILE = Path(os.environ.get("SUPABASE_SERVICE_KEY_FILE", HERE / ".sec
 # VISTA is optional now; its port changes whenever the deployment restarts, so no default.
 BASE_URL = os.environ.get("BASE_URL")
 API_KEY_FILE = os.environ.get("API_KEY_FILE")
-VISTA_MODEL = os.environ.get("MODEL", "DeepSeek-V4.1-Flash")
+VISTA_MODEL = os.environ.get("MODEL", "")   # vista.env names what the deployment serves
 LITELLM_URL = os.environ.get("LITELLM_URL", "https://litellm.pods.craftlab.tapis.io/v1").rstrip("/")
-LITELLM_MODEL = os.environ.get("LITELLM_MODEL", "vista-gh-DeepSeek-V4.1-Flash-1017")
+LITELLM_MODEL = os.environ.get("LITELLM_MODEL", "")
 TAPIS_SERVICE_USER = os.environ.get("TAPIS_SERVICE_USER", "")
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "8"))
 MAX_TURNS = os.environ.get("MAX_TURNS", "100")
@@ -115,15 +128,16 @@ JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT", "7200"))
 POLL = int(os.environ.get("POLL", "10"))
 STATUS_EVERY = int(os.environ.get("STATUS_EVERY", "30"))
 
-# DeepSeek's public API, which the harness speaks natively (its own defaults);
-# `deepseek-flash` is DeepSeek V4.1 Flash. Prices are USD per million tokens at DeepSeek's
-# peak list price (off-peak is half), so every estimate is an upper bound.
-DEEPSEEK = {"provider": "deepseek", "base_url": "https://api.deepseek.com", "model": "deepseek-flash"}
-SHARED = "eureka-deepseek"   # jobs.provider for the service's own key
-PRICING = {"deepseek-flash": {"input": 0.30, "cached": 0.006, "output": 1.20}}
-PRICING_NOTE = "DeepSeek peak list price (off-peak is half)"
-SHARED_KEY_FILE = Path(os.environ.get("SHARED_DEEPSEEK_KEY_FILE", HERE / ".secrets/deepseek.key"))
-SERVE_WITH = os.environ.get("SERVE_WITH") or ("deepseek" if SHARED_KEY_FILE.is_file() else "vista")
+# jobs.provider: whose credentials a job ran on.
+OWN = "own"          # the account's own gateway, model and key (model_keys)
+SHARED = "shared"    # a model the operator provides for everyone, if one is configured
+SHARED_KEY_FILE = Path(os.environ.get("SHARED_KEY_FILE", HERE / ".secrets/shared-model.key"))
+SHARED_BASE_URL = os.environ.get("SHARED_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")
+SHARED_MODEL = os.environ.get("SHARED_MODEL", "")
+SERVE_WITH = os.environ.get("SERVE_WITH") or ("shared" if SHARED_KEY_FILE.is_file() else "vista")
+# Gateways with a public price list, by host: the URL of the list (OpenRouter's format).
+PRICE_LISTS = {"openrouter.ai": "https://openrouter.ai/api/v1/models"}
+KEY_COLUMNS = "user_id,api_key,base_url,model,spend_limit_usd,spent_usd,use_when,price_input,price_cached,price_output"
 SHARED_USER_LIMIT = float(os.environ.get("SHARED_USER_LIMIT_USD", "5"))
 SHARED_JOB_LIMIT = float(os.environ.get("SHARED_JOB_LIMIT_USD", "0")) or float("inf")
 SHARED_DAILY_LIMIT = float(os.environ.get("SHARED_DAILY_LIMIT_USD", "0")) or float("inf")
@@ -281,6 +295,7 @@ def touch_activity() -> None:
 def harness_env(base: Path) -> dict:
     """The environment for the harness's scripts for a job whose files live under `base`."""
     env = {**os.environ, "PACKAGES": str(PACKAGES)}
+    # (DEEPSEEK_API_KEY is only the name of the variable the harness reads a bearer key from.)
     for name in ("BASE_URL", "API_KEY_FILE", "MODEL", "IMAGE", "NETWORK", "RETRIEVAL", "DEEPSEEK_API_KEY",
                  "OPENAI_API_KEY", "NO_BEARER_AUTH", "TAPIS_TOKEN", "TAPIS_TOKEN_FILE"):
         env.pop(name, None)
@@ -341,7 +356,7 @@ def probe_vista() -> tuple[bool, str, str]:
     if online:
         return True, "direct", ""
     detail = f"port: {detail}"
-    if not TAPIS_SERVICE_USER:
+    if not TAPIS_SERVICE_USER or not LITELLM_MODEL:
         return False, "", detail
     token = gateway_token()
     if not token:
@@ -373,6 +388,129 @@ def probe_completion(base_url: str, key: str, model: str) -> tuple[bool, str]:
         result = (False, f"{model} does not answer ({type(error).__name__})")
     answers[model] = (time.time(), *result)
     return result
+
+
+def safe_endpoint(url: str) -> str | None:
+    """Why this server must not call a gateway a person named, or None when it may: https, a
+    plain host and path, and a host that resolves only to public addresses (never this
+    machine, TACC's internal network or a cloud metadata address)."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
+            return "the gateway must be an https:// address with no credentials, query or fragment"
+        found = socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)
+    except (ValueError, OSError):
+        return "the gateway's host name does not resolve"
+    for entry in found:
+        if not ipaddress.ip_address(entry[4][0]).is_global:
+            return "the gateway resolves to a private or local address"
+    return None
+
+
+def probe_responses(base_url: str, key: str, model: str) -> tuple[bool, str]:
+    """Does this gateway answer the harness's kind of request (the Responses API) for this model
+    with this key? One short request."""
+    try:
+        request = urllib.request.Request(base_url.rstrip("/") + "/responses", headers={
+            "Authorization": "Bearer " + key, "Content-Type": "application/json", "User-Agent": "eureka-prover"},
+            data=json.dumps({"model": model, "input": "Reply with the word ok.", "max_output_tokens": 64}).encode())
+        with urllib.request.urlopen(request, timeout=60) as response:
+            body = json.loads(response.read() or b"{}")
+        if isinstance(body, dict) and body.get("error"):
+            return False, str((body["error"] or {}).get("message") or body["error"])[:300]
+        return True, ""
+    except urllib.error.HTTPError as error:
+        try:
+            said = json.loads(error.read() or b"{}")
+            said = (said.get("error") or {}).get("message") if isinstance(said.get("error"), dict) else said.get("error") or said.get("message")
+        except (ValueError, AttributeError):
+            said = None
+        hint = {401: "the gateway refused the key", 403: "the gateway refused the key", 402: "the account has no credit",
+                404: "the gateway has no /responses endpoint or no such model", 429: "the gateway is rate-limiting this key"}.get(error.code, "")
+        return False, f"HTTP {error.code}" + (f": {hint}" if hint else "") + (f" ({str(said)[:200]})" if said else "")
+    except Exception as error:
+        return False, f"could not reach the gateway ({type(error).__name__})"
+
+
+price_lists: dict[str, tuple[float, dict]] = {}   # list URL -> (fetched, model id -> price)
+
+
+def listed_price(base_url: str, model: str) -> dict | None:
+    """The model's price from its gateway's public price list, if the gateway has one."""
+    host = urllib.parse.urlsplit(base_url).hostname or ""
+    url = next((u for h, u in PRICE_LISTS.items() if host == h or host.endswith("." + h)), None)
+    if not url:
+        return None
+    cached = price_lists.get(url)
+    if not cached or time.time() - cached[0] > 6 * 3600:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "eureka-prover"}), timeout=30) as response:
+                table = {}
+                for entry in json.loads(response.read()).get("data", []):
+                    cost = entry.get("pricing") or {}
+                    try:
+                        table[entry["id"]] = {"input": float(cost["prompt"]) * 1e6, "output": float(cost["completion"]) * 1e6,
+                                              "cached": float(cost.get("input_cache_read") or cost["prompt"]) * 1e6}
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            cached = (time.time(), table)
+            price_lists[url] = cached
+        except Exception as error:
+            print("reading the price list of", host, "failed:", error, flush=True)
+            if not cached:
+                return None
+    price = cached[1].get(model)
+    return {**price, "note": f"estimated at {host}'s list price"} if price else None
+
+
+def price_of(row: dict | None) -> dict | None:
+    """USD per million tokens ({input, cached, output, note}) for an account's model setting:
+    the prices the person entered, else the gateway's list price, else None (cost unknown)."""
+    if not row:
+        return None
+    if row.get("price_input") is not None and row.get("price_output") is not None:
+        cached = row.get("price_cached")
+        return {"input": float(row["price_input"]), "output": float(row["price_output"]),
+                "cached": float(cached if cached is not None else row["price_input"]), "note": "estimated at the prices you entered"}
+    return listed_price(row.get("base_url") or "", row.get("model") or "")
+
+
+def shared_price() -> dict | None:
+    env = os.environ
+    return price_of({"base_url": SHARED_BASE_URL, "model": SHARED_MODEL, "price_input": env.get("SHARED_PRICE_INPUT"),
+                     "price_output": env.get("SHARED_PRICE_OUTPUT"), "price_cached": env.get("SHARED_PRICE_CACHED")})
+
+
+def job_price(job: dict) -> dict | None:
+    """The price a job's tokens are counted at (None: unknown, or VISTA, which costs nothing here)."""
+    if job.get("provider") == SHARED:
+        return shared_price()
+    if job.get("provider") == OWN:
+        try:
+            return price_of(key_row(job["user_id"]))
+        except Exception as error:
+            print("job", job["id"], "reading the price failed:", error, flush=True)
+    return None
+
+
+def check_new_keys() -> None:
+    """Try each new or changed model setting once (one short request to its gateway) and write
+    down whether it answered, so the person sees it on the site within a moment."""
+    try:
+        rows = rest("model_keys", "GET", "?checked_at=is.null&select=user_id,api_key,base_url,model&limit=5")
+    except Exception as error:
+        print("reading unchecked model keys failed:", error, flush=True)
+        return
+    for row in rows:
+        problem = safe_endpoint(row["base_url"])
+        if not problem:
+            ok, detail = probe_responses(row["base_url"], row["api_key"], row["model"])
+            problem = None if ok else detail
+        try:
+            rest("model_keys", "PATCH", f"?user_id=eq.{row['user_id']}&checked_at=is.null",
+                 {"checked_at": now(), "check_error": problem}, prefer="return=minimal")
+        except Exception as error:
+            print("recording a key check failed:", error, flush=True)
 
 
 def shared_key() -> str | None:
@@ -437,21 +575,30 @@ def shared_usable() -> bool:
 
 
 def probe_shared() -> tuple[bool, str]:
+    """Is the operator's model for everyone usable? Asked for real at most every five minutes."""
     key = shared_key()
     if not key:
-        return False, f"no key in {SHARED_KEY_FILE.name}"
-    ok, detail = probe_models(DEEPSEEK["base_url"], key)
-    return ok, "" if ok else f"DeepSeek: {detail}"
+        return False, "the service provides no model of its own"
+    if not SHARED_MODEL:
+        return False, "SHARED_MODEL is not set"
+    if not shared_price():
+        return False, "no price is known for the shared model (set SHARED_PRICE_INPUT and SHARED_PRICE_OUTPUT), so its limits cannot be kept"
+    cached = answers.get("shared")
+    if cached and time.time() - cached[0] < 300:
+        return cached[1], cached[2]
+    ok, detail = probe_responses(SHARED_BASE_URL, key, SHARED_MODEL)
+    answers["shared"] = (time.time(), ok, "" if ok else f"the shared model does not answer: {detail}")
+    return answers["shared"][1], answers["shared"][2]
 
 
 def serving() -> tuple[str, str]:
     """(serving, detail) for the status bar: whose credentials a new job without a key of
     its own would use right now."""
     spent = shared_spent() if shared["ok"] else 0.0
-    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account (estimated at {PRICING_NOTE}); ${spent:.2f} used by everyone today"
+    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account; ${spent:.2f} used by everyone today"
               + (f" of ${SHARED_DAILY_LIMIT:.0f}" if SHARED_DAILY_LIMIT != float("inf") else ""))
-    key = "Eureka's DeepSeek key (DeepSeek V4.1 Flash, deepseek-flash)"
-    if SERVE_WITH == "deepseek" and shared["ok"]:
+    key = f"the model Eureka provides ({SHARED_MODEL})"
+    if SERVE_WITH == "shared" and shared["ok"]:
         if spent < SHARED_DAILY_LIMIT:
             return SHARED, f"{key}; {budget}"
         if not vista["online"]:
@@ -461,8 +608,10 @@ def serving() -> tuple[str, str]:
             (" through TACC's gateway" if vista["via"] == "litellm" else "")
     if shared["ok"] and spent < SHARED_DAILY_LIMIT:
         return SHARED, f"VISTA is not answering; {key}; {budget}"
-    reason = shared["detail"] or ("today's budget is used" if shared["ok"] else "")
-    return "", f"no model credentials are usable right now ({reason or vista['detail']})"
+    if shared_key():
+        reason = shared["detail"] or ("today's budget is used" if shared["ok"] else "")
+        return "", f"the model Eureka provides is not usable right now ({reason or vista['detail']}); jobs run on your own model key"
+    return "", "Eureka provides no model of its own; jobs run on the model, gateway and key you choose"
 
 
 # -- Status: sandboxes ---------------------------------------------------------------------
@@ -603,8 +752,9 @@ def refresh_status() -> None:
         ok, detail = probe_shared()
         if ok != shared["ok"]:
             changed = True
-            print("the service's DeepSeek key:", "answers" if ok else detail, flush=True)
+            print("the model the service provides:", "answers" if ok else detail, flush=True)
         shared.update(ok=ok, detail=detail, checked=time.time())
+        check_new_keys()
     if changed or time.time() - vista["published"] >= 60:
         publish_status()
     if not backend["probing"] and time.time() - backend["checked"] >= STATUS_EVERY:
@@ -620,9 +770,9 @@ def publish_status() -> None:
             "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
             "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
             "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
-            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else DEEPSEEK["base_url"]) or ""),
-            "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else DEEPSEEK["model"],
-            "vista_via": vista["via"], "fallback_model": DEEPSEEK["model"], "worker_alive_at": now(),
+            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else SHARED_BASE_URL if serve == SHARED else "") or ""),
+            "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else SHARED_MODEL if serve == SHARED else "",
+            "vista_via": vista["via"], "fallback_model": "", "worker_alive_at": now(),
             "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
         }, prefer="resolution=merge-duplicates,return=minimal")
         vista["published"] = time.time()
@@ -635,39 +785,39 @@ def publish_status() -> None:
 def usable_keys() -> dict:
     """user_id -> key row, for keys with budget left."""
     try:
-        rows = rest("model_keys", "GET", f"?provider=eq.{DEEPSEEK['provider']}"
-                    "&select=user_id,api_key,model,spend_limit_usd,spent_usd,use_when")
+        rows = rest("model_keys", "GET", f"?select={KEY_COLUMNS},check_error")
     except Exception as error:
         print("reading model keys failed:", error, flush=True)
         return {}
-    return {r["user_id"]: r for r in rows if float(r["spent_usd"]) < float(r["spend_limit_usd"])}
+    # Not one whose last check failed (the person is told why on the site and fixes it there).
+    return {r["user_id"]: r for r in rows
+            if float(r["spent_usd"]) < float(r["spend_limit_usd"]) and r.get("base_url") and not r.get("check_error")}
 
 
 def key_row(user_id: str) -> dict | None:
-    rows = rest("model_keys", "GET", f"?provider=eq.{DEEPSEEK['provider']}&user_id=eq.{user_id}"
-                "&select=user_id,api_key,model,spend_limit_usd,spent_usd,use_when")
+    rows = rest("model_keys", "GET", f"?user_id=eq.{user_id}&select={KEY_COLUMNS}")
     return rows[0] if rows else None
 
 
 def route_for(job: dict, online: bool, keys: dict, service: bool = False, prefer: str | None = None):
     """(provider, key row or None), or None when the job cannot run right now.
-    `online`: VISTA answers. `service`: the service's DeepSeek key is usable (it answers and
-    today's budget is not used up). `prefer`: SERVE_WITH."""
+    `online`: VISTA answers. `service`: the operator's model for everyone is usable (it answers
+    and today's budget is not used up). `prefer`: SERVE_WITH."""
     prefer = prefer or SERVE_WITH
     key = keys.get(job["user_id"])
     if key and key.get("use_when") == "always":
-        return (DEEPSEEK["provider"], key)
-    if service and prefer == "deepseek":
+        return (OWN, key)
+    if service and prefer == "shared":
         return (SHARED, None)
     if online:
         return ("vista", None)
     if service:
         return (SHARED, None)
-    return (DEEPSEEK["provider"], key) if key else None
+    return (OWN, key) if key else None
 
 
-def cost_usd(usage: dict, model: str) -> float:
-    price = PRICING.get(model)
+def cost_usd(usage: dict, price: dict | None) -> float:
+    """Estimated cost of a run's tokens at `price` (USD per million); 0 when no price is known."""
     if not price:
         return 0.0
     cached = usage.get("cached_input_tokens", 0)
@@ -865,14 +1015,14 @@ def read_trace(path: Path, state: dict) -> dict:
     return state
 
 
-def usage_record(state: dict, model: str | None) -> dict:
+def usage_record(state: dict, price: dict | None) -> dict:
     usage = dict(state["run_end"] or state["usage"])
     record = {k: int(usage.get(k, 0)) for k in USAGE_KEYS}
     record["turns"] = state["turns"]
     record["attempts"] = state["attempts"]
-    if model in PRICING:
-        record["cost_usd"] = round(cost_usd(record, model), 6)
-        record["pricing"] = PRICING_NOTE
+    if price:
+        record["cost_usd"] = round(cost_usd(record, price), 6)
+        record["pricing"] = price.get("note") or "estimated"
     return record
 
 
@@ -957,7 +1107,7 @@ def progress_files(state: dict) -> list[dict]:
     return out
 
 
-def progress_record(state: dict, model: str | None) -> dict:
+def progress_record(state: dict, price: dict | None) -> dict:
     """jobs.progress: the live summary the site renders."""
     agents = []
     for attempt, a in state["agents"].items():
@@ -978,8 +1128,8 @@ def progress_record(state: dict, model: str | None) -> dict:
               "candidate": files[0]["content"] if edited and files else None,
               "candidate_at": state["candidate_at"], "events": state["seq"],
               "last_event_at": iso_ms(state["last_ts"]) if state["last_ts"] else None}
-    if model in PRICING:
-        record["cost_usd"] = round(cost_usd(usage, model), 6)
+    if price:
+        record["cost_usd"] = round(cost_usd(usage, price), 6)
     return record
 
 
@@ -1075,20 +1225,27 @@ def run(job: dict) -> None:
     env = harness_env(base)
     env.update(LOGPROBS="false", MAX_TURNS=MAX_TURNS)
     key_file = None
-    if provider == DEEPSEEK["provider"]:
+    if provider == OWN:
+        # The person's gateway is checked again now: what its name resolves to can change.
+        problem = safe_endpoint(key.get("base_url") or "")
+        if problem or not key.get("model"):
+            local_jobs.discard(job["id"])
+            return finish(job, "failed", f"Error: your model setting cannot be used ({problem or 'no model is set'}); change it under Use your own key")
         # The key goes to the harness through a file only it can read, removed as soon as
         # the run has started (run.sh reads it before backgrounding the harness).
         key_file = key_file_for(base, key["api_key"])
-        model = key.get("model") or DEEPSEEK["model"]
-        env.update(API_KEY_FILE=str(key_file), MODEL=model)   # the harness's own endpoint default
+        model = key["model"]
+        env.update(BASE_URL=key["base_url"].rstrip("/"), API_KEY_FILE=str(key_file), MODEL=model)
+        job["price"] = price_of(key)
     elif provider == SHARED:
         secret = shared_key()
         if not secret:
             local_jobs.discard(job["id"])
             return finish(job, "failed", "Error: the service's model key is not available right now; submit again later")
         key_file = key_file_for(base, secret)
-        model = DEEPSEEK["model"]
-        env.update(API_KEY_FILE=str(key_file), MODEL=model)
+        model = SHARED_MODEL
+        env.update(BASE_URL=SHARED_BASE_URL, API_KEY_FILE=str(key_file), MODEL=model)
+        job["price"] = shared_price()
     elif vista["via"] == "litellm":
         # Through the gateway: a Tapis access token that outlives the run, handed over the same
         # way (the harness sends it as `Authorization: Bearer`, which the gateway accepts).
@@ -1129,7 +1286,7 @@ def run(job: dict) -> None:
             key_file.unlink(missing_ok=True)
     if start.returncode:
         local_jobs.discard(job["id"])
-        return finish(job, "failed", start.stdout + start.stderr, usage=usage_record(new_trace_state(), model))
+        return finish(job, "failed", start.stdout + start.stderr, usage=usage_record(new_trace_state(), job.get("price")))
     job["provider"], job["model"] = provider, model
     paper = (job.get("spec") or {}).get("paper") or {}
     if paper.get("text"):
@@ -1155,8 +1312,11 @@ def wait(job: dict, out: Path) -> None:
     """Wait for the harness run in `out` to exit, then write back its result and usage."""
     pid = int((out / "pid").read_text())
     provider, model = job.get("provider") or "vista", job.get("model")
-    metered = provider == DEEPSEEK["provider"]
+    metered = provider == OWN
     on_service = provider == SHARED
+    # What its tokens cost (a job picked up after a restart asks again).
+    price = job["price"] if "price" in job else job_price(job)
+    note = f" ({price['note']})" if price else ""
     started = datetime.fromisoformat(job["started_at"]).timestamp() if job.get("started_at") else time.time()
     launched = (out / "pid").stat().st_mtime
     deadline = started + JOB_TIMEOUT
@@ -1169,7 +1329,7 @@ def wait(job: dict, out: Path) -> None:
         nonlocal last_progress
         try:
             push_events(job, trace)
-            progress = progress_record(trace, model)
+            progress = progress_record(trace, price)
             key = json.dumps({k: v for k, v in progress.items() if k != "updated_at"}, sort_keys=True)
             if key != last_progress:
                 api("PATCH", f"?id=eq.{job['id']}", {"progress": progress})
@@ -1184,7 +1344,7 @@ def wait(job: dict, out: Path) -> None:
         while alive(pid, launched):
             read_trace(out / "trace.jsonl", trace)
             publish()
-            spent = cost_usd(trace["usage"], model)
+            spent = cost_usd(trace["usage"], price)
             if on_service:
                 live_cost[job["id"]] = spent
                 live_users[(job["user_id"], job["id"])] = spent
@@ -1203,10 +1363,10 @@ def wait(job: dict, out: Path) -> None:
                 stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
             elif on_service and before + spent >= SHARED_USER_LIMIT:
                 stopped = (f"stopped: your account has used the ${SHARED_USER_LIMIT:.2f} of model use this service "
-                           f"provides ({PRICING_NOTE}); add your own DeepSeek key to continue")
+                           f"provides{note}; add a model key of your own to continue")
             elif on_service and spent >= SHARED_JOB_LIMIT:
-                stopped = (f"stopped: the job reached this service's budget of ${SHARED_JOB_LIMIT:.2f} per job "
-                           f"({PRICING_NOTE}); add your own DeepSeek key to run longer")
+                stopped = (f"stopped: the job reached this service's budget of ${SHARED_JOB_LIMIT:.2f} per job"
+                           f"{note}; add a model key of your own to run longer")
             elif metered and time.time() - budget_checked >= 30:
                 budget_checked = time.time()
                 try:
@@ -1217,8 +1377,7 @@ def wait(job: dict, out: Path) -> None:
                 if row is None:
                     stopped = "stopped: you removed your model key"
                 elif row and float(row["spent_usd"]) + spent >= float(row["spend_limit_usd"]):
-                    stopped = (f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached "
-                               f"({PRICING_NOTE})")
+                    stopped = f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached{note}"
             if stopped:
                 print("job", job["id"], stopped, flush=True)
                 subprocess.run([EUREKA / "scripts/stop.sh", out], capture_output=True)
@@ -1229,7 +1388,7 @@ def wait(job: dict, out: Path) -> None:
         local_jobs.discard(job["id"])
         read_trace(out / "trace.jsonl", trace)
         publish()
-        usage = usage_record(trace, model)
+        usage = usage_record(trace, price)
         full_log = (out / "run.log").read_text(errors="replace") if (out / "run.log").exists() else ""
         result = harness_jobs.collect(out, full_log)
         log = full_log[-20000:]
@@ -1356,7 +1515,7 @@ def main() -> None:
     if not (EUREKA / "harness/target/debug/harness").is_file():
         sys.exit(f"no built harness in {EUREKA} (scripts/build.sh)")
     if not shared_key() and not (BASE_URL and API_KEY_FILE):
-        sys.exit(f"no model credentials: put the service's DeepSeek key in {SHARED_KEY_FILE}, or set BASE_URL and API_KEY_FILE")
+        print("the service has no model of its own: every job runs on the account's own gateway, model and key", flush=True)
     service_key()
     HARNESS, LEAN = harness_info()
     decide_shim()

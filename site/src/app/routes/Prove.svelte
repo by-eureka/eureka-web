@@ -200,6 +200,13 @@
         try { modelKey = await getModelKey(); } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
         keyLoaded = true;
     }
+    // A new or changed setting is tried by the worker within about half a minute: ask again
+    // until its answer is in.
+    $effect(() => {
+        if (!modelKey || modelKey.checked_at || preview) return;
+        const timer = setInterval(loadModelKey, 5000);
+        return () => clearInterval(timer);
+    });
     function manageKey() { showKey = !showKey; if (showKey) queueMicrotask(() => document.getElementById("model-key-title")?.scrollIntoView({ behavior: "smooth", block: "center" })); }
 
     // Jobs
@@ -289,12 +296,12 @@
         const unwatch = watchProverStatus(loadProverStatus);
         if (preview) {
             keyLoaded = true;
-            proverStatus = { vista_online: false, checked_at: new Date().toISOString(), worker_alive_at: new Date().toISOString(), detail: "unreachable (preview)", endpoint: "api.deepseek.com", model: "deepseek-flash", fallback_model: "deepseek-flash", serving: "eureka-deepseek", serving_detail: "Eureka's DeepSeek key (preview)", pool: "tapis", pool_online: true, pool_detail: "one TACC pod per agent", harness: "dev", lean: "Lean 4.35.0" };
+            proverStatus = { vista_online: false, checked_at: new Date().toISOString(), worker_alive_at: new Date().toISOString(), detail: "unreachable (preview)", endpoint: "", model: "", fallback_model: "", serving: "", serving_detail: "Eureka provides no model of its own; jobs run on the model, gateway and key you choose", pool: "tapis", pool_online: true, pool_detail: "one TACC pod per agent", harness: "dev", lean: "Lean 4.35.0" };
             const t = (m) => new Date(Date.now() - m * 60000).toISOString();
             jobs = [
-                { id: "a", status: "running", workflow: "autoprove", theorems: ["Demo.sum_sq_nonneg"], created_at: t(6), started_at: t(4), lean: EXAMPLE, provider: "eureka-deepseek", model: "deepseek-flash", pool: "tapis" },
-                { id: "e", status: "reported", workflow: "draft", theorems: [], created_at: t(40), started_at: t(39), finished_at: t(35), lean: STARTER, spec: { prompt: DRAFT_EXAMPLE }, provider: "eureka-deepseek", model: "deepseek-flash", pool: "tapis", report: "Two declarations, both elaborate. `even_add_even` and `even_mul_left` are stated with `Even` from Mathlib; the proofs are left as sorry.", result_files: [{ path: "Proofs/Solution.lean", content: "import Mathlib\n\ntheorem even_add_even (a b : ℕ) (ha : Even a) (hb : Even b) : Even (a + b) := by\n  sorry\n\ntheorem even_mul_left (a b : ℕ) (ha : Even a) : Even (a * b) := by\n  sorry\n" }] },
-                { id: "b", status: "verified", workflow: "autoprove", theorems: ["two_mul_eq"], created_at: t(90), started_at: t(88), finished_at: t(81), provider: "eureka-deepseek", model: "deepseek-flash", pool: "tapis", cost_usd: 0.0132, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900, turns: 6, cost_usd: 0.0132, attempts: [{ label: "agent-1", status: "verified", turns: 6, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900 } }] }, lean: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  sorry\n", proof: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  exact Nat.two_mul n\n", log: "Lean default kernel accepts the solution\nYour solution is okay!" },
+                { id: "a", status: "running", workflow: "autoprove", theorems: ["Demo.sum_sq_nonneg"], created_at: t(6), started_at: t(4), lean: EXAMPLE, provider: "own", model: "vendor/model-name", pool: "tapis" },
+                { id: "e", status: "reported", workflow: "draft", theorems: [], created_at: t(40), started_at: t(39), finished_at: t(35), lean: STARTER, spec: { prompt: DRAFT_EXAMPLE }, provider: "own", model: "vendor/model-name", pool: "tapis", report: "Two declarations, both elaborate. `even_add_even` and `even_mul_left` are stated with `Even` from Mathlib; the proofs are left as sorry.", result_files: [{ path: "Proofs/Solution.lean", content: "import Mathlib\n\ntheorem even_add_even (a b : ℕ) (ha : Even a) (hb : Even b) : Even (a + b) := by\n  sorry\n\ntheorem even_mul_left (a b : ℕ) (ha : Even a) : Even (a * b) := by\n  sorry\n" }] },
+                { id: "b", status: "verified", workflow: "autoprove", theorems: ["two_mul_eq"], created_at: t(90), started_at: t(88), finished_at: t(81), provider: "own", model: "vendor/model-name", pool: "tapis", cost_usd: 0.0132, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900, turns: 6, cost_usd: 0.0132, attempts: [{ label: "agent-1", status: "verified", turns: 6, usage: { input_tokens: 38120, cached_input_tokens: 21000, output_tokens: 4210, reasoning_tokens: 2900 } }] }, lean: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  sorry\n", proof: "theorem two_mul_eq (n : ℕ) : 2 * n = n + n := by\n  exact Nat.two_mul n\n", log: "Lean default kernel accepts the solution\nYour solution is okay!" },
                 { id: "c", status: "failed", workflow: "autoprove", theorems: ["hard_one"], created_at: t(1500), started_at: t(1499), finished_at: t(1380), lean: "theorem hard_one : False := by\n  sorry\n", log: "no agent produced a verified proof" },
                 { id: "d", status: "queued", workflow: "golf", theorems: ["next_one"], created_at: t(1), lean: "theorem next_one : True := by\n  trivial\n" },
             ];
@@ -339,7 +346,7 @@
             <ProverStatus status={proverStatus} {modelKey} {keyLoaded} {now} {spend} onmanage={manageKey} />
         </div>
         {#if showKey}
-            <div class="mt-4"><ModelKey {modelKey} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+            <div class="mt-4"><ModelKey {modelKey} serviceModel={!!proverStatus?.serving} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
         {/if}
         <p class="mt-4 rounded-lg border border-sky-400/20 bg-sky-400/[0.05] px-3 py-2 text-sm leading-6 text-zinc-300">The place to work with Eureka is now the <a href={href("workbench")} class={link}>workbench</a>: open a <a href={href("projects")} class={link}>project</a>, put the cursor on a declaration or select a passage of your paper, and press <span class="font-mono text-white">⌘I</span>. Results come back as suggestions in your files, with their history. This page is the record of every run on your account, with tokens and cost; free-standing jobs on a single file can still be started below.</p>
         {#if !approved && access !== undefined}
@@ -524,7 +531,7 @@
                                 {/if}
                                 {#if job.usage}
                                     <p class="mt-0.5 text-xs text-zinc-500" title="Tokens used by the harness run">
-                                        {usageLine(job.usage)}{#if job.cost_usd != null || job.usage.cost_usd != null} · <span class="text-zinc-300" title={job.provider === "deepseek" ? "Charged to your key (estimate)" : "Paid by Eureka (estimate)"}>{usd(job.cost_usd ?? job.usage.cost_usd, 4)}</span>{/if}
+                                        {usageLine(job.usage)}{#if job.cost_usd != null || job.usage.cost_usd != null} · <span class="text-zinc-300" title={job.provider === "own" ? "Charged to your key (estimate)" : "Paid by Eureka (estimate)"}>{usd(job.cost_usd ?? job.usage.cost_usd, 4)}</span>{/if}
                                     </p>
                                 {/if}
                                 {#if job.report && job.status !== "running"}

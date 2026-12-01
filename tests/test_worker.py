@@ -13,9 +13,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("BASE_URL", "http://vista.example:1/v1")
 os.environ.setdefault("API_KEY_FILE", "/nonexistent")
+os.environ.setdefault("LITELLM_MODEL", "vista-model")
+os.environ.setdefault("SHARED_MODEL", "lab/shared-model")
 import worker  # noqa: E402
 
-KEY = {"user_id": "u1", "api_key": "sk-x", "model": "deepseek-flash", "spend_limit_usd": "5", "spent_usd": "1", "use_when": "offline"}
+KEY = {"user_id": "u1", "api_key": "sk-x", "base_url": "https://gateway.example/v1", "model": "lab/model-a", "spend_limit_usd": "5", "spent_usd": "1", "use_when": "offline"}
+PRICE = {"input": 0.30, "cached": 0.006, "output": 1.20, "note": "estimated at the prices you entered"}
 
 
 class Routing(unittest.TestCase):
@@ -27,10 +30,10 @@ class Routing(unittest.TestCase):
 
     def test_vista_online_key_always(self):
         key = {**KEY, "use_when": "always"}
-        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {"u1": key}), ("deepseek", key))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {"u1": key}), (worker.OWN, key))
 
     def test_vista_offline_with_key(self):
-        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": KEY}), ("deepseek", KEY))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": KEY}), (worker.OWN, KEY))
 
     def test_vista_offline_without_key_waits(self):
         self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": KEY}))
@@ -40,8 +43,8 @@ class Service(unittest.TestCase):
     """The key the service provides for everyone, and VISTA when it is configured."""
 
     def test_service_key_serves_everyone_when_preferred(self):
-        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {}, True, "deepseek"), (worker.SHARED, None))
-        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {}, True, "deepseek"), (worker.SHARED, None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {}, True, "shared"), (worker.SHARED, None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {}, True, "shared"), (worker.SHARED, None))
 
     def test_vista_first_when_preferred(self):
         self.assertEqual(worker.route_for({"user_id": "u1"}, True, {}, True, "vista"), ("vista", None))
@@ -49,31 +52,34 @@ class Service(unittest.TestCase):
 
     def test_own_key_always_wins(self):
         key = {"use_when": "always"}
-        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {"u1": key}, True, "deepseek"), ("deepseek", key))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, True, {"u1": key}, True, "shared"), (worker.OWN, key))
 
     def test_own_key_is_the_last_resort(self):
         key = {"use_when": "offline"}
-        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, True, "deepseek"), (worker.SHARED, None))
-        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, False, "deepseek"), ("deepseek", key))
-        self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": key}, False, "deepseek"))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, True, "shared"), (worker.SHARED, None))
+        self.assertEqual(worker.route_for({"user_id": "u1"}, False, {"u1": key}, False, "shared"), (worker.OWN, key))
+        self.assertIsNone(worker.route_for({"user_id": "u2"}, False, {"u1": key}, False, "shared"))
 
     def test_serving_says_whose_credentials(self):
         saved = (dict(worker.shared), dict(worker.vista), worker.SERVE_WITH, worker.shared_spent)
+        key = worker.shared_key
+        self.addCleanup(lambda: setattr(worker, "shared_key", key))
+        worker.shared_key = lambda: "sk-operator"
         try:
-            worker.SERVE_WITH = "deepseek"
+            worker.SERVE_WITH = "shared"
             worker.shared.update(ok=True, detail="")
             worker.vista.update(online=False, via="", detail="port: HTTP 502")
             worker.shared_spent = lambda: 1.5
             serve, detail = worker.serving()
             self.assertEqual(serve, worker.SHARED)
-            self.assertIn("Eureka's DeepSeek key", detail)
+            self.assertIn("the model Eureka provides", detail)
             self.assertIn("$1.50", detail)
             worker.shared_spent = lambda: worker.SHARED_DAILY_LIMIT + 1
             self.assertEqual(worker.serving()[0], "")
             self.assertFalse(worker.shared_usable())
             worker.vista.update(online=True, via="direct")
             self.assertEqual(worker.serving()[0], "vista")
-            worker.shared.update(ok=False, detail="DeepSeek: HTTP 401")
+            worker.shared.update(ok=False, detail="the shared model does not answer: HTTP 401")
             worker.vista.update(online=False)
             serve, detail = worker.serving()
             self.assertEqual(serve, "")
@@ -210,10 +216,53 @@ class Pricing(unittest.TestCase):
     def test_cost_counts_cache_hits_separately(self):
         usage = {"input_tokens": 1_000_000, "cached_input_tokens": 500_000, "output_tokens": 100_000}
         # 500k misses at $0.30/M + 500k hits at $0.006/M + 100k out at $1.20/M
-        self.assertAlmostEqual(worker.cost_usd(usage, "deepseek-flash"), 0.15 + 0.003 + 0.12)
+        self.assertAlmostEqual(worker.cost_usd(usage, PRICE), 0.15 + 0.003 + 0.12)
 
     def test_unknown_model_costs_nothing(self):
-        self.assertEqual(worker.cost_usd({"input_tokens": 10}, "DeepSeek-V4.1-Flash"), 0.0)
+        self.assertEqual(worker.cost_usd({"input_tokens": 10}, None), 0.0)
+
+    def test_a_persons_own_prices_come_first(self):
+        row = {**KEY, "price_input": "2", "price_output": "8", "price_cached": None}
+        self.assertEqual(worker.price_of(row), {"input": 2.0, "output": 8.0, "cached": 2.0, "note": "estimated at the prices you entered"})
+
+    def test_a_gateway_with_a_price_list_is_looked_up(self):
+        saved = dict(worker.price_lists)
+        self.addCleanup(lambda: (worker.price_lists.clear(), worker.price_lists.update(saved)))
+        worker.price_lists["https://openrouter.ai/api/v1/models"] = (worker.time.time(), {"lab/model-a": {"input": 1.0, "output": 4.0, "cached": 0.1}})
+        row = {**KEY, "base_url": "https://openrouter.ai/api/v1"}
+        self.assertEqual(worker.price_of(row)["output"], 4.0)
+        self.assertIn("openrouter.ai", worker.price_of(row)["note"])
+        self.assertIsNone(worker.price_of({**row, "model": "lab/unknown"}))
+        self.assertIsNone(worker.price_of(KEY))   # a gateway without a list: cost unknown
+
+
+class OwnGateway(unittest.TestCase):
+    """A gateway a person names is called only if it is https and public."""
+
+    def resolves_to(self, address):
+        saved = worker.socket.getaddrinfo
+        self.addCleanup(lambda: setattr(worker.socket, "getaddrinfo", saved))
+        worker.socket.getaddrinfo = lambda host, port, **kw: [(2, 1, 6, "", (address, port))]
+
+    def test_a_public_https_gateway_is_allowed(self):
+        self.resolves_to("93.184.216.34")
+        self.assertIsNone(worker.safe_endpoint("https://gateway.example/api/v1"))
+
+    def test_this_machine_and_private_networks_are_refused(self):
+        for address in ("127.0.0.1", "10.0.0.5", "192.168.1.9", "169.254.169.254", "::1"):
+            self.resolves_to(address)
+            self.assertIn("private or local", worker.safe_endpoint("https://gateway.example/v1"))
+
+    def test_only_plain_https_addresses(self):
+        self.resolves_to("93.184.216.34")
+        for url in ("http://gateway.example/v1", "https://user:pw@gateway.example/v1", "https://gateway.example/v1?x=1", "ftp://gateway.example", ""):
+            self.assertIsNotNone(worker.safe_endpoint(url))
+
+    def test_a_setting_whose_check_failed_is_not_used(self):
+        saved = worker.rest
+        self.addCleanup(lambda: setattr(worker, "rest", saved))
+        worker.rest = lambda *a, **k: [{**KEY, "check_error": None}, {**KEY, "user_id": "u2", "check_error": "HTTP 401"}]
+        self.assertEqual(list(worker.usable_keys()), ["u1"])
 
 
 class Live(unittest.TestCase):
@@ -241,7 +290,7 @@ class Live(unittest.TestCase):
         model = next(e for e in state["pending"] if e["event"] == "model")
         self.assertTrue(model["data"]["text"].endswith("[10000 chars]"))
         self.assertNotIn("request", next(e for e in state["pending"] if e["event"] == "model_start")["data"])
-        progress = worker.progress_record(state, "deepseek-flash")
+        progress = worker.progress_record(state, PRICE)
         agent = progress["agents"][0]
         self.assertEqual((agent["label"], agent["role"], agent["phase"], agent["tool"], agent["turns"]), ("agent-1", "Lead", "tool", "lean_check", 1))
         self.assertEqual(progress["candidate"], "theorem t : True := trivial")
@@ -313,12 +362,12 @@ class Trace(unittest.TestCase):
             self.assertEqual(state["turns"], 2)
             self.assertEqual(state["usage"], {"input_tokens": 250, "cached_input_tokens": 90, "output_tokens": 50, "reasoning_tokens": 15})
             self.assertEqual(len(state["attempts"]), 1)
-            record = worker.usage_record(state, "deepseek-flash")
+            record = worker.usage_record(state, PRICE)
             self.assertEqual(record["turns"], 2)
             self.assertEqual(record["attempts"][0]["label"], "agent-1")
             self.assertAlmostEqual(record["cost_usd"], (160 * 0.30 + 90 * 0.006 + 50 * 1.20) / 1e6, places=6)
-            self.assertIn("peak", record["pricing"])
-            self.assertNotIn("cost_usd", worker.usage_record(state, "DeepSeek-V4.1-Flash"))
+            self.assertIn("estimated", record["pricing"])
+            self.assertNotIn("cost_usd", worker.usage_record(state, None))
 
     def test_missing_trace(self):
         state = worker.read_trace(Path("/nonexistent/trace.jsonl"), worker.new_trace_state())
