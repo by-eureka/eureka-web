@@ -5,8 +5,9 @@
     import { getJSON, base } from "../../lib/engine.js";
     import Markdown from "../components/Markdown.svelte";
     import { resolveDocLink, outline } from "../../lib/markdown.js";
-    import { catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
-    import { encodeShare, exampleBody } from "../lib/form.js";
+    import { catalog, loadCatalog } from "../lib/stores.svelte.js";
+    import { encodeShare, httpExampleBody } from "../lib/form.js";
+    import { indexDocs, searchDocs } from "../lib/docSearch.js";
     import { href, navigate } from "../lib/router.js";
     import { focus, primary, input as inputClass, link } from "../lib/styles.js";
 
@@ -16,6 +17,10 @@
     let body = $state(null); // markdown of the current page
     let bodyError = $state("");
     let q = $state("");
+    let resultsList = $state();
+    let searchIndex = $state.raw(null);
+    let searchLoading = $state(false);
+    let searchError = $state(false);
     const slug = $derived(route.params.slug ?? "index");
     const toolName = $derived(slug.startsWith("tools/") ? slug.slice(6) : null);
     const page = $derived(pages?.find((p) => p.slug === slug) ?? null);
@@ -44,19 +49,39 @@
             .filter((title) => groups.has(title)).map((title) => ({ title, pages: groups.get(title) }));
     });
     const navPages = $derived(groupsForNav.filter((g) => g.title !== "Matching environments").flatMap((g) => g.pages));
-    const sections = $derived.by(() => {
-        const query = q.trim().toLowerCase();
-        if (!query) return groupsForNav.filter((g) => g.title !== "Matching environments");
-        return groupsForNav.map((g) => ({
-            title: g.title,
-            pages: g.pages.filter((p) => [p.slug, p.title].some((text) => text.toLowerCase().includes(query))),
-        })).filter((g) => g.pages.length);
-    });
+    const sections = $derived(groupsForNav.filter((g) => g.title !== "Matching environments"));
+    const titleIndex = $derived(indexDocs(pages ?? []));
+    const matches = $derived(searchDocs(searchIndex ?? titleIndex, q));
     const position = $derived(navPages.findIndex((p) => p.slug === slug));
 
     async function loadPages() {
         try { const r = await getJSON("/v1/docs/pages.json"); pages = (r?.pages ?? []).sort(order); }
         catch (e) { pagesError = e.message || String(e); }
+    }
+    async function loadSearch() {
+        if (searchIndex || searchLoading) return;
+        searchLoading = true;
+        searchError = false;
+        try {
+            const result = await getJSON("/v1/docs/all.json");
+            if (!Array.isArray(result?.pages)) throw new Error("Missing pages");
+            searchIndex = indexDocs(result.pages);
+        } catch { searchError = true; }
+        finally { searchLoading = false; }
+    }
+    function updateSearch(event) {
+        q = event.currentTarget.value;
+        if (q.trim() && !searchError) loadSearch();
+    }
+    function searchKey(event) {
+        if (event.key === "Escape") q = "";
+        if (!q.trim() || !matches.length) return;
+        if (event.key === "ArrowDown" || event.key === "Enter") {
+            event.preventDefault();
+            const first = resultsList?.querySelector("a");
+            if (event.key === "ArrowDown") first?.focus();
+            else first?.click();
+        }
     }
     async function loadBody(s, signal) {
         body = null; bodyError = "";
@@ -90,12 +115,8 @@
         // Sign-in restores the path and query, so keep the public example there.
         return href("workbench") + encodeShare(tool, body).replace(/^#/, "?");
     }
-    function toolExampleUrl() {
-        const spec = catalog.tools?.[toolName];
-        const example = exampleBody(spec) ?? { environment: prefs.environment };
-        const environment = catalog.environments?.some((e) => e.name === example.environment) ? example.environment : prefs.environment;
-        return workbenchExample(toolName, { ...example, environment });
-    }
+    const toolExample = $derived(httpExampleBody(catalog.tools?.[toolName]));
+    const canRunExample = $derived(toolExample && catalog.environments?.some((e) => e.name === toolExample.environment));
 </script>
 
 <svelte:head><title>{page?.title ?? "Documentation"} · Eureka Engine</title></svelte:head>
@@ -106,15 +127,31 @@
             <option value="">Choose an environment</option>
             {#each versions as version}<option value={version.slug}>{version.title}</option>{/each}
         </select>
-        <input type="search" bind:value={q} placeholder="Find a guide or tool" class={inputClass} aria-label="Find a guide or tool" />
+        <input type="search" value={q} oninput={updateSearch} onkeydown={searchKey} placeholder="Search the docs" class={inputClass} aria-label="Search the docs" />
         {#if pagesError}
             <p class="text-sm text-rose-300" role="alert">{pagesError}</p>
         {:else if !pages}
             <p class="text-sm text-zinc-400">Loading guides…</p>
-        {:else if !sections.length}
-            <p class="text-sm text-zinc-400" role="status">No matching pages.</p>
+        {:else if q.trim()}
+            <div class="space-y-2">
+                <p class="text-xs text-zinc-400" role="status">
+                    {#if searchLoading}Searching page text…{:else if searchError}Page text unavailable. Showing title matches.{:else if matches.length}{matches.length} {matches.length === 1 ? "result" : "results"}{:else}No matching pages.{/if}
+                </p>
+                {#if searchError}<button type="button" class={link} onclick={loadSearch}>Retry search</button>{/if}
+                <ul bind:this={resultsList} aria-label="Search results" class="max-h-80 overflow-y-auto lg:max-h-none">
+                    {#each matches as m (m.slug)}
+                        <li><a href={href("doc", { slug: m.slug }) + (m.anchor ? "#" + m.anchor : "")}
+                            onclick={(e) => { if (!e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) q = ""; }}
+                            class="block rounded px-2 py-2 text-sm hover:bg-white/5 {focus}">
+                            <span class="block font-medium text-zinc-200">{m.title}</span>
+                            {#if m.heading}<span class="block text-xs text-sky-300">{m.heading}</span>{/if}
+                            {#if m.snippet}<span class="mt-0.5 block break-words text-xs text-zinc-400">{m.snippet}</span>{/if}
+                        </a></li>
+                    {/each}
+                </ul>
+            </div>
         {:else}
-            <div class={q.trim() ? "block" : "hidden lg:block"}>
+            <div class="hidden lg:block">
                 {#each sections as section}
                     <div class="mb-5">
                         <p class="mb-1 px-2 text-xs font-semibold text-zinc-300">{section.title}</p>
@@ -126,11 +163,9 @@
                     </div>
                 {/each}
             </div>
-            {#if !q.trim()}
-                <select aria-label="Browse documentation" class="{inputClass} lg:hidden" value={currentVersion ? "environments/index" : slug} onchange={(e) => navigate(href("doc", { slug: e.currentTarget.value }))}>
-                    {#each sections as section}<optgroup label={section.title}>{#each section.pages as p}<option value={p.slug}>{p.title}</option>{/each}</optgroup>{/each}
-                </select>
-            {/if}
+            <select aria-label="Browse documentation" class="{inputClass} lg:hidden" value={currentVersion ? "environments/index" : slug} onchange={(e) => navigate(href("doc", { slug: e.currentTarget.value }))}>
+                {#each sections as section}<optgroup label={section.title}>{#each section.pages as p}<option value={p.slug}>{p.title}</option>{/each}</optgroup>{/each}
+            </select>
         {/if}
     </nav>
 
@@ -140,10 +175,14 @@
             {#if currentVersion}<span>/</span><a class={link} href={href("doc", { slug: "environments/index" })}>Environments</a>{/if}
             {#if page && slug !== "index"}<span>/</span><span>{page.title}</span>{/if}
         </div>
-        {#if toolName && catalog.tools?.[toolName]}
+        {#if toolExample && catalog.environments}
             <div class="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] p-3">
-                <p class="text-sm text-zinc-300">Try <code class="font-mono text-zinc-100">{toolName}</code> on {exampleBody(catalog.tools[toolName]) ? "its example" : "your file"} in the workbench.</p>
-                <a href={toolExampleUrl()} class="{primary} ml-auto">Try this tool</a>
+                <p class="text-sm text-zinc-300">Example environment · <code class="font-mono text-zinc-100">{toolExample.environment}</code></p>
+                {#if canRunExample}
+                    <a href={workbenchExample(toolName, toolExample)} class="{primary} ml-auto">Try this tool</a>
+                {:else}
+                    <a href={href("doc", {slug:"environments/index"})} class="{link} ml-auto">Example worker unavailable · Find an environment</a>
+                {/if}
             </div>
         {/if}
         {#if bodyError}

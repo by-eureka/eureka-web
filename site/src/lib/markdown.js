@@ -185,11 +185,11 @@ export function renderMarkdown(source, options = {}) {
 export function outline(source) {
     const out = [];
     let inFence = false;
-    for (const line of String(source ?? "").split("\n")) {
+    for (const [lineNumber, line] of String(source ?? "").split("\n").entries()) {
         if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
         if (inFence) continue;
         const m = line.match(/^(#{1,6})\s+(.*)$/);
-        if (m) out.push({ level: m[1].length, text: m[2].replace(/`/g, ""), id: slugify(m[2]) });
+        if (m) out.push({ level: m[1].length, text: m[2].replace(/`/g, ""), id: slugify(m[2]), lineNumber });
     }
     return out;
 }

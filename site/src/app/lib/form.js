@@ -180,6 +180,11 @@ export function exampleBody(tool) {
             if (data && typeof data === "object") return data;
         } catch { /* fall through to the curl example */ }
     }
+    return httpExampleBody(tool);
+}
+
+// The documentation shows the HTTP request and its corresponding worker result.
+export function httpExampleBody(tool) {
     const m = /-d\s+'((?:[^'\\]|\\.)*)'/s.exec(tool?.http_example || "");
     if (m) {
         try { return JSON.parse(m[1].replace(/\\'/g, "'")); } catch { /* ignore */ }

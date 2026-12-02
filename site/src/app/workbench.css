@@ -55,9 +55,9 @@
 .prose-docs thead th { text-align: left; font-weight: 600; color: var(--color-zinc-200); padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 12%, transparent); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
 .prose-docs tbody td { padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); vertical-align: top; }
 .prose-docs details.collapsible { margin: 0.5rem 0; border: 1px solid color-mix(in oklab, var(--color-white) 8%, transparent); border-radius: 0.5rem; background: color-mix(in oklab, var(--color-white) 2%, transparent); }
-.prose-docs details.collapsible > summary { cursor: pointer; padding: 0.6rem 0.9rem; font-size: 0.875rem; color: var(--color-zinc-200); list-style: none; display: flex; gap: 0.5rem; align-items: baseline; }
+.prose-docs details.collapsible > summary { cursor: pointer; padding: 0.6rem 0.9rem; font-size: 0.875rem; color: var(--color-zinc-200); list-style: none; display: block; overflow-wrap: anywhere; }
 .prose-docs details.collapsible > summary::-webkit-details-marker { display: none; }
-.prose-docs details.collapsible > summary::before { content: "▸"; color: var(--color-zinc-500); font-size: 0.75rem; flex: none; }
+.prose-docs details.collapsible > summary::before { content: "▸"; color: var(--color-zinc-500); font-size: 0.75rem; margin-inline-end: 0.5rem; }
 .prose-docs details.collapsible[open] > summary::before { content: "▾"; }
 .prose-docs details.collapsible > div { padding: 0 0.9rem 0.6rem; border-top: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); font-size: 0.875rem; }
 .prose-docs details.collapsible > div > :first-child { margin-top: 0.6rem; }
