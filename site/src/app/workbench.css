@@ -86,3 +86,11 @@
 
 /* Keyboard focus for rows/cards acting as links */
 .wb-row-link:focus-visible { outline: 2px solid var(--color-sky-400); outline-offset: -2px; }
+
+/* Documentation examples retain their indentation and scroll independently on small screens. */
+.prose-docs .doc-code { margin: 1rem 0; border: 1px solid color-mix(in oklab, var(--color-white) 12%, transparent); border-radius: .625rem; overflow: hidden; }
+.doc-code-bar { display: flex; align-items: center; justify-content: space-between; padding: .35rem .8rem; background: var(--color-zinc-900); color: var(--color-zinc-400); font: 500 .75rem/1.4 var(--font-sans); }
+.doc-code-bar button { padding: .2rem .5rem; border-radius: .25rem; cursor: pointer; }
+.doc-code-bar button:hover, .doc-code-bar button:focus-visible { color: var(--color-white); background: var(--color-zinc-800); }
+.prose-docs .doc-code pre { margin: 0; border: 0; border-radius: 0; padding: .95rem 1rem; }
+.prose-docs td a { overflow-wrap: anywhere; }

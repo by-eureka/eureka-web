@@ -11,7 +11,7 @@ function workbenchFallback() {
         configureServer(server) {
             server.middlewares.use((req, _res, next) => {
                 const url = req.url.split("?")[0];
-                if (/^\/app\/(?!index\.html$)[^.]*$/.test(url) && url !== "/app/") req.url = "/app/index.html";
+                if ((url.startsWith("/app/docs/") || /^\/app\/(?!index\.html$)[^.]*$/.test(url)) && url !== "/app/") req.url = "/app/index.html";
                 next();
             });
         },

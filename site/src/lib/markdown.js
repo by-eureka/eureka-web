@@ -84,7 +84,13 @@ export function renderMarkdown(source, options = {}) {
             while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++]);
             i++; // closing fence
             const lang = fence[1] ? ` data-lang="${escapeHtml(fence[1])}"` : "";
-            out.push(`<pre${lang}><code>${escapeHtml(code.join("\n"))}</code></pre>`);
+            const block = `<pre${lang}><code>${escapeHtml(code.join("\n"))}</code></pre>`;
+            if (opts.copyable) {
+                const name = { bash: "Shell", sh: "Shell", lean: "Lean", python: "Python", json: "JSON" }[fence[1]] ?? fence[1];
+                out.push(`<div class="doc-code"><div class="doc-code-bar"><span>${escapeHtml(name || "Code")}</span><button type="button" data-doc-copy aria-live="polite">Copy</button></div>${block}</div>`);
+            } else {
+                out.push(block);
+            }
             continue;
         }
 
