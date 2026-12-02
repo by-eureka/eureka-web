@@ -14,7 +14,9 @@ export function indexDocs(pages) {
                 .map((line) => {
                     const text = line.replace(/^\s*(?:\?{3}|!{3})\+?(?:\s+\w+)?\s+"(.+)"\s*$/, "$1")
                         .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1").replace(/[`*|]/g, " ").replace(/\s+/g, " ").trim();
-                    return { text, value: normalize(text) };
+                    const cell = line.trim().match(/^\|\s*([^|]+)\|/);
+                    const label = cell ? normalize(cell[1].replace(/[`*]/g, "")) : "";
+                    return { text, value: normalize(text), label };
                 });
             return { anchor: heading.level === 1 ? "" : heading.id, heading: heading.text, value: normalize(heading.text), rows };
         });
@@ -42,7 +44,7 @@ export function searchDocs(index, query) {
                 match = { anchor: section.anchor, heading: section.heading, snippet: "" };
             }
             for (const row of section.rows) {
-                const rowRank = score(row.value);
+                const rowRank = row.label === phrase ? 4 : score(row.value);
                 if (rowRank <= rank) continue;
                 rank = rowRank;
                 const offset = row.value.indexOf(phrase);

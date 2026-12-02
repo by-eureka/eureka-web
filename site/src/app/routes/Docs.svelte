@@ -26,7 +26,7 @@
     const page = $derived(pages?.find((p) => p.slug === slug) ?? null);
     const toc = $derived(body ? outline(body).filter((h) => h.level === 2) : []);
 
-    const readingOrder = ["index", "setup/quickstart", "setup/docker", "environments/index", "guides/verify-a-proof", "setup/python-api", "setup/cli-reference", "setup/configuration", "setup/installation", "tools/index"];
+    const readingOrder = ["index", "setup/quickstart", "setup/installation", "setup/docker", "environments/index", "guides/verify-a-proof", "setup/python-api", "setup/cli-reference", "setup/configuration", "tools/index"];
     function order(a, b) {
         const rank = (slug) => readingOrder.includes(slug) ? readingOrder.indexOf(slug) : readingOrder.length;
         return rank(a.slug) - rank(b.slug) || a.title.localeCompare(b.title, undefined, { numeric: true });
@@ -41,7 +41,7 @@
             else if (p.slug === "changelog") group = "Releases";
             else if (p.slug.includes("troubleshooting")) group = "Troubleshooting";
             else if (p.slug.startsWith("tools/")) group = "Tool reference";
-            else if (p.slug.startsWith("guides/") || ["setup/configuration","setup/installation","setup/python-api","setup/cli-reference"].includes(p.slug)) group = "Guides";
+            else if (p.slug.startsWith("guides/") || ["setup/configuration","setup/python-api","setup/cli-reference"].includes(p.slug)) group = "Guides";
             if (!groups.has(group)) groups.set(group, []);
             groups.get(group).push(p);
         }
@@ -103,6 +103,7 @@
     });
 
     function resolve(target) {
+        if (target.startsWith("/v1/")) return base() + target;
         const r = resolveDocLink(slug, target);
         if (!r) return null;
         if (r.startsWith("#")) return r;

@@ -5,7 +5,8 @@ import { exampleBody, httpExampleBody } from "../site/src/app/lib/form.js";
 
 test("search links to rendered sections and ranks exact names ahead of mentions", () => {
     const index = indexDocs([
-        { slug: "setup/docker", title: "Run locally with Docker", markdown: "# Run locally with Docker\n## Run on macOS\nApple Silicon can use emulation." },
+        { slug: "setup/docker", title: "Run locally with Docker", markdown: "# Run locally with Docker\n## Run on macOS\n| Processor | Architecture |\n| --- | --- |\n| Apple Silicon | Use native ARM or emulation. |" },
+        { slug: "guides/lean-beam", title: "Compile with Beam", markdown: "# Compile with Beam\nThe image can run on Apple Silicon." },
         { slug: "tools/check", title: "check", markdown: "# check\n## HTTP API\n```sh\n# Check the compiler\n```\n`failed_declarations` lists incomplete declarations." },
         { slug: "setup/quickstart", title: "Check your first proof", markdown: "# Check your first proof\nChoose the check tool." },
     ]);
