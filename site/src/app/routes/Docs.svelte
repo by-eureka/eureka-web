@@ -5,8 +5,8 @@
     import { getJSON, base } from "../../lib/engine.js";
     import Markdown from "../components/Markdown.svelte";
     import { resolveDocLink, outline } from "../../lib/markdown.js";
-    import { catalog, loadCatalog, prefs, handoff } from "../lib/stores.svelte.js";
-    import { exampleBody } from "../lib/form.js";
+    import { catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
+    import { encodeShare, exampleBody } from "../lib/form.js";
     import { href, navigate } from "../lib/router.js";
     import { focus, primary, input as inputClass, link } from "../lib/styles.js";
 
@@ -86,16 +86,15 @@
     }
     const environmentId = $derived(currentVersion?.slug.slice("environments/".length));
     const proof = $derived(body?.match(/^```lean\n([\s\S]*?)\n```/m)?.[1]);
-    function openProof() {
-        if (!environmentId || !proof) return;
-        handoff.request = { tool: "check", body: { environment: environmentId, content: proof } };
-        navigate(href("workbench"));
+    function workbenchExample(tool, body) {
+        // Sign-in restores the path and query, so keep the public example there.
+        return href("workbench") + encodeShare(tool, body).replace(/^#/, "?");
     }
-    function tryTool() {
+    function toolExampleUrl() {
         const spec = catalog.tools?.[toolName];
         const example = exampleBody(spec) ?? { environment: prefs.environment };
-        handoff.request = { tool: toolName, body: { ...example, environment: catalog.environments?.some((e) => e.name === example.environment) ? example.environment : prefs.environment } };
-        navigate(href("workbench"));
+        const environment = catalog.environments?.some((e) => e.name === example.environment) ? example.environment : prefs.environment;
+        return workbenchExample(toolName, { ...example, environment });
     }
 </script>
 
@@ -144,7 +143,7 @@
         {#if toolName && catalog.tools?.[toolName]}
             <div class="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-white/[0.02] p-3">
                 <p class="text-sm text-zinc-300">Try <code class="font-mono text-zinc-100">{toolName}</code> on {exampleBody(catalog.tools[toolName]) ? "its example" : "your file"} in the workbench.</p>
-                <button type="button" onclick={tryTool} class="{primary} ml-auto">Try this tool</button>
+                <a href={toolExampleUrl()} class="{primary} ml-auto">Try this tool</a>
             </div>
         {/if}
         {#if bodyError}
@@ -154,7 +153,7 @@
         {:else}
             <Markdown source={body} compact={false} resolveLink={resolve} />
             {#if currentVersion && proof && catalog.environments?.some((e) => e.name === environmentId)}
-                <button class="{primary} mt-6" type="button" onclick={openProof}>Open this proof in the workbench</button>
+                <a class="{primary} mt-6" href={workbenchExample("check", { environment: environmentId, content: proof })}>Open this proof in the workbench</a>
             {/if}
             <footer class="mt-10 space-y-4 border-t border-white/10 pt-5 text-sm">
                 {#if position >= 0}
