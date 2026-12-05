@@ -17,7 +17,8 @@ export async function verifySignedInProofs(page, origin, environment) {
     const longProof = '/- ' + '∀'.repeat(60000) + ' -/\n' + good;
     const expected = new Map();
     for (const [content, okay] of [[good, true], [formal, false], ["theorem portal_proof : True := trivial", false], [longProof, true]]) {
-        const share = encodeShare("verify_proof", { environment, formal_statement: formal, content: content === longProof ? good : content });
+        const share = encodeShare("verify_proof", { environment, formal_statement: formal,
+            content: content === longProof ? good : content, use_comparator: content === good });
         // Workbench imports shared requests when opening the page, including its proof editor and options.
         await page.goto(origin + "/app/" + share.replace("#", "?"));
         if (content === longProof) {
@@ -40,6 +41,12 @@ export async function verifySignedInProofs(page, origin, environment) {
         expected.set(result.info.request_id, { okay, content });
         const status = page.getByRole("status").filter({ hasText: "okay: " + okay }).filter({ hasText: result.info.request_id.slice(0, 8) });
         await status.waitFor();
+        if (content === good) {
+            assert.equal(request.use_comparator, true);
+            assert.equal(result.comparator.okay, false);
+            assert.equal(result.comparator.verdict, "unavailable");
+            await status.getByText("Comparator: unavailable", { exact: true }).waitFor();
+        }
     }
     assert.equal(expected.size, 4);
     // History writes are asynchronous. A fresh page load also works when realtime is disabled.
@@ -75,6 +82,10 @@ export async function verifySignedInProofs(page, origin, environment) {
             assert.ok(asciiJson.length <= 256 * 1024, "Exported request fits the history budget");
         } else {
             assert.equal(row.request.content, content);
+        }
+        if (content === good) {
+            assert.equal(row.request.use_comparator, true);
+            assert.equal(row.response.comparator.verdict, "unavailable");
         }
         assert.equal(row.source, "web");
         assert.equal(row.tool, "verify_proof");
