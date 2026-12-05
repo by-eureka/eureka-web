@@ -1,4 +1,6 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { outline, renderMarkdown } from "../site/src/lib/markdown.js";
 import assert from "node:assert/strict";
 import { indexDocs, searchDocs } from "../site/src/app/lib/docSearch.js";
 import { exampleBody, httpExampleBody } from "../site/src/app/lib/form.js";
@@ -26,4 +28,14 @@ test("the docs open the HTTP example while the tool form keeps its own example",
     assert.deepEqual(httpExampleBody(tool), http);
     assert.deepEqual(exampleBody(tool), form);
     assert.equal(httpExampleBody({}), null);
+});
+
+test("the portal guide search result links to its rendered section", () => {
+    const markdown = readFileSync(new URL("../docs/portal.md", import.meta.url), "utf8");
+    const title = outline(markdown)[0].text;
+    const index = indexDocs([{ slug: "portal", title, markdown }]);
+    const [result] = searchDocs(index, "Review project changes");
+    assert.equal(result.slug, "portal");
+    assert.equal(result.anchor, "review-project-changes");
+    assert.ok(renderMarkdown(markdown).includes(`id="${result.anchor}"`));
 });

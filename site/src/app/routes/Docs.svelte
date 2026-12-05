@@ -11,6 +11,10 @@
     import { href, navigate } from "../lib/router.js";
     import { focus, primary, input as inputClass, link } from "../lib/styles.js";
 
+    import portalMarkdown from "../../../../docs/portal.md?raw";
+    import portalSource from "../../../../docs/portal.md?url&no-inline";
+
+    const portalGuide = { slug: "portal", title: outline(portalMarkdown)[0].text, markdown: portalMarkdown };
     let { route } = $props();
     let pages = $state(null);
     let pagesError = $state("");
@@ -26,7 +30,7 @@
     const page = $derived(pages?.find((p) => p.slug === slug) ?? null);
     const toc = $derived(body ? outline(body).filter((h) => h.level === 2) : []);
 
-    const readingOrder = ["index", "setup/quickstart", "setup/installation", "setup/docker", "environments/index", "guides/verify-a-proof", "setup/python-api", "setup/cli-reference", "setup/configuration", "tools/index"];
+    const readingOrder = ["index", "setup/quickstart", "portal", "setup/installation", "setup/docker", "environments/index", "guides/verify-a-proof", "setup/python-api", "setup/cli-reference", "setup/configuration", "tools/index"];
     function order(a, b) {
         const rank = (slug) => readingOrder.includes(slug) ? readingOrder.indexOf(slug) : readingOrder.length;
         return rank(a.slug) - rank(b.slug) || a.title.localeCompare(b.title, undefined, { numeric: true });
@@ -55,8 +59,13 @@
     const position = $derived(navPages.findIndex((p) => p.slug === slug));
 
     async function loadPages() {
-        try { const r = await getJSON("/v1/docs/pages.json"); pages = (r?.pages ?? []).sort(order); }
-        catch (e) { pagesError = e.message || String(e); }
+        try {
+            const result = await getJSON("/v1/docs/pages.json");
+            pages = [portalGuide, ...(result.pages ?? [])].sort(order);
+        } catch (e) {
+            pagesError = e.message || String(e);
+            pages = [portalGuide];
+        }
     }
     async function loadSearch() {
         if (searchIndex || searchLoading) return;
@@ -65,7 +74,7 @@
         try {
             const result = await getJSON("/v1/docs/all.json");
             if (!Array.isArray(result?.pages)) throw new Error("Missing pages");
-            searchIndex = indexDocs(result.pages);
+            searchIndex = indexDocs([portalGuide, ...result.pages]);
         } catch { searchError = true; }
         finally { searchLoading = false; }
     }
@@ -86,9 +95,12 @@
     async function loadBody(s, signal) {
         body = null; bodyError = "";
         try {
-            const res = await fetch(`${base()}/v1/docs/raw/${s}.md`, { signal });
-            if (!res.ok) throw new Error(res.status === 404 ? "There is no page with this address." : `HTTP ${res.status}`);
-            const text = await res.text();
+            let text = portalMarkdown;
+            if (s !== portalGuide.slug) {
+                const res = await fetch(`${base()}/v1/docs/raw/${s}.md`, { signal });
+                if (!res.ok) throw new Error(res.status === 404 ? "There is no page with this address." : `HTTP ${res.status}`);
+                text = await res.text();
+            }
             if (signal.aborted) return;
             body = text;
             await tick();
@@ -130,8 +142,9 @@
         </select>
         <input type="search" value={q} oninput={updateSearch} onkeydown={searchKey} placeholder="Search the docs" class={inputClass} aria-label="Search the docs" />
         {#if pagesError}
-            <p class="text-sm text-rose-300" role="alert">{pagesError}</p>
-        {:else if !pages}
+            <p class="text-sm text-rose-300" role="alert">Engine guides unavailable. {pagesError}</p>
+        {/if}
+        {#if !pages}
             <p class="text-sm text-zinc-400">Loading guides…</p>
         {:else if q.trim()}
             <div class="space-y-2">
@@ -202,7 +215,7 @@
                         {#if navPages[position+1]}<a class="{link} ml-auto" href={href("doc", { slug: navPages[position+1].slug })}>{navPages[position+1].title} →</a>{/if}
                     </nav>
                 {/if}
-                <a class="text-xs text-zinc-400 underline" href="{base()}/v1/docs/raw/{slug}.md">View Markdown</a>
+                <a class="text-xs text-zinc-400 underline" href={slug === portalGuide.slug ? portalSource : `${base()}/v1/docs/raw/${slug}.md`}>View Markdown</a>
             </footer>
         {/if}
     </article>
