@@ -1,0 +1,76 @@
+name: Packaged Beam with the Web worker and VS Code
+on:
+  pull_request:
+    paths:
+      - harness_jobs.py
+      - worker.py
+      - 'tests/integration/harness_*'
+      - .github/workflows/packaged-harness.yml
+  workflow_dispatch:
+  schedule:
+    - cron: '33 6 * * 3'
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HARNESS_IMAGE: debganguly/lean-beam@sha256:6ee47f108562f2d919ba669ad6eb24ad065c5a3d05a1b164a5832798be7d65a8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: web
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '75a95b2b1fd3a27f39826cb92466ec2069a8e756' }}
+          submodules: true
+          path: controller
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka-vscode
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '4a2d39f53be8f9e4776f90fb539411ab7b342b71' }}
+          path: extension
+          persist-credentials: false
+      - name: Prepare the disposable Linux runner
+        run: |
+          git -C controller rev-parse HEAD
+          git -C extension rev-parse HEAD
+          echo "HARNESS_PACKAGES=$RUNNER_TEMP/lean-packages" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap elan libgmp-dev
+          bash extension/scripts/ci-bubblewrap.sh
+          systemd-run --user --wait --pipe --quiet true
+      - name: Build the controller and install its verification toolchain
+        working-directory: controller
+        run: |
+          elan toolchain install "$(cat examples/simple/lean-toolchain)"
+          cargo build --locked --manifest-path harness/Cargo.toml
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Compile the extension
+        working-directory: extension
+        run: |
+          npm ci
+          npm run compile
+      - name: Extract the matching Mathlib packages from the published image
+        run: |
+          docker pull "$HARNESS_IMAGE"
+          expected=$(jq -er '.packages[] | select(.name == "mathlib") | .rev' controller/examples/simple/lake-manifest.json)
+          actual=$(docker image inspect --format '{{index .Config.Labels "dev.lean.mathlib.revision"}}' "$HARNESS_IMAGE")
+          test "$actual" = "$expected"
+          container=$(docker create "$HARNESS_IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$HARNESS_PACKAGES"
+          docker cp "$container:/opt/beam-project/.lake/packages/." "$HARNESS_PACKAGES/"
+      - name: Compare the Web and VS Code views of verified, reported and rejected runs
+        working-directory: web
+        run: python3 tests/integration/harness_run.py ../controller ../extension
