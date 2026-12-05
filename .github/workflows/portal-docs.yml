@@ -22,3 +22,5 @@ jobs:
         run: |
           npm ci
           npm run build
+          npx --no-install playwright install --with-deps chromium
+          npm run test:browser

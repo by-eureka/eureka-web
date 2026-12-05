@@ -24,6 +24,20 @@ node --test tests/*.test.mjs
 
 The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks on pull requests. The production build writes `site/dist/`. For a route change, open its address directly in a fresh browser tab as well as by navigation. For documentation changes, follow a section link, run the example and check the narrow-screen reader.
 
+### Check the portal in Chromium
+
+In `site/`, run `npx playwright install chromium`, `npm run build` and `npm run test:browser`. This loads the built site in a fresh profile, searches the local guide with the gateway offline and checks the signed-out experience.
+
+To exercise the catalog and guide reader against Engine, prepare the compiled worker in the [Engine integration fixture](https://github.com/by-eureka/eureka-engine/pull/4). From the Engine checkout, run the following with the path to your Web checkout. Both servers bind to loopback and the browser uses a fresh profile.
+
+```sh
+python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site run test:engine
+```
+
+The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs these checks with a pinned Engine checkout on a hosted runner. To enable it, register a read-only deploy key on the private Engine repository, store its private half as `ENGINE_READONLY_DEPLOY_KEY` in Web's `engine-integration` environment, and restrict that environment to `main`. Maintain the Engine pin with the other test inputs. Local runs use the checkouts already on disk.
+
+To check a harness change, run `node tests/contracts/harness-workflows.mjs /path/to/eureka` and `python3 tests/contracts/harness_jobs_contract.py /path/to/eureka`. CI uses a pinned harness revision for PRs and checks the current `dev` revision nightly.
+
 ## Change a guide
 
 Describe the task and expected result in an issue before changing a reader-facing workflow. Update the guide in the same PR and record the account type and paths you tested. [Report a documentation issue](https://github.com/by-eureka/eureka-web/issues/new)

@@ -1,0 +1,44 @@
+name: Portal against Engine
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  paired-browser:
+    if: github.ref == 'refs/heads/main'
+    environment: engine-integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: web
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka-engine
+          ref: 4681baafaa6c16f4c8f87f601790f897c0735a65
+          path: engine
+          ssh-key: ${{ secrets.ENGINE_READONLY_DEPLOY_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the portal and install Chromium
+        working-directory: web/site
+        run: |
+          npm ci
+          npm run build
+          npx --no-install playwright install --with-deps chromium
+      - name: Build the pinned Lean worker
+        working-directory: engine/lean
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y elan
+          elan toolchain install "$(cat lean-toolchain)"
+          lake build
+      - name: Exercise the provider and the portal
+        working-directory: engine
+        run: |
+          python3 -m unittest tests.integration.proof_contract -v
+          python3 -m tests.integration.core_gateway npm --prefix ../web/site run test:engine

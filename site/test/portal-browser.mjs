@@ -1,0 +1,71 @@
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright";
+import { preview } from "vite";
+
+const paired = process.argv.includes("--engine");
+const gateway = process.env.EUREKA_ENGINE_URL;
+const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
+if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
+    throw new Error("Run the paired test with the Engine core_gateway fixture.");
+}
+const server = await preview({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    preview: {
+        host: "127.0.0.1", port: 0, open: false,
+        proxy: paired ? { "/v1/": gateway, "/api/v1/": gateway } : {},
+    },
+    plugins: [{
+        name: "local-portal-routes",
+        configurePreviewServer(server) {
+            server.middlewares.use((req, res, next) => {
+                if (req.url.startsWith("/app/")) req.url = "/app/index.html";
+                if (!paired && req.url.startsWith("/v1/")) {
+                    res.writeHead(503, { "Content-Type": "application/json" });
+                    res.end(JSON.stringify({ detail: "Gateway offline" }));
+                } else next();
+            });
+        },
+    }],
+});
+let browser;
+try {
+    const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+    browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined });
+    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block" });
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("**/*", route =>
+        new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    if (paired) {
+        await page.goto(origin + "/app/environments");
+        await page.getByRole("heading", { name: environment, exact: true }).waitFor();
+        await page.getByText("Core proof contract", { exact: true }).waitFor();
+        await page.getByRole("link", { name: "Docs", exact: true }).click();
+        const search = page.getByRole("searchbox", { name: "Search the docs" });
+        const index = page.waitForResponse(r => r.url() === origin + "/v1/docs/all.json" && r.ok());
+        await search.fill("Read the verdict");
+        await index;
+        const result = page.locator('a[href="/app/docs/guides/verify-a-proof#read-the-verdict"]');
+        await result.first().click();
+        await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
+        assert.equal(new URL(page.url()).hash, "#read-the-verdict");
+        await page.reload();
+        await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
+    } else {
+        await page.goto(origin + "/app/docs/portal");
+        await page.getByRole("heading", { name: "Review project changes", exact: true }).waitFor();
+        await page.getByText(/Engine guides unavailable/).waitFor();
+        await page.getByRole("searchbox").fill("Review project changes");
+        await page.locator('a[href="/app/docs/portal#review-project-changes"]').first().click();
+        assert.equal(new URL(page.url()).hash, "#review-project-changes");
+    }
+    await page.goto(origin + "/app/prove");
+    await page.getByRole("heading", { name: "Sign in to use Eureka", exact: true }).waitFor();
+    const signIn = page.getByRole("link", { name: "Sign in with TACC", exact: true });
+    assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
+    assert.deepEqual(errors, []);
+    console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
+} finally {
+    try { await browser?.close(); } finally { await server.close(); }
+}
