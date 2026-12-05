@@ -293,10 +293,25 @@
     let rail = $state.raw(null);
     // Everything asked of Eureka is asked of the saved project: commit unsaved edits first.
     async function commitOpenEdits() {
-        const dirtyTabs = tabs.filter((t) => t.file?.repo && tabDirty(t));
+        if (saving) { toast("A save is in progress.", { tone: "amber" }); return false; }
+        const projectId = repoProject?.id;
+        if (!projectId) return true;
+        const dirtyTabs = tabs.filter(t => t.file?.repo?.pid === projectId && tabDirty(t));
         if (!dirtyTabs.length) return true;
-        try { for (const t of dirtyTabs) await saveTab(t); await loadRepo(); return true; }
+        saving = true;
+        try {
+            for (const t of dirtyTabs) await saveTab(t);
+            if (repoProject?.id !== projectId) return false;
+            await loadRepo(projectId);
+            if (repoProject?.id !== projectId) return false;
+            if (tabs.some(t => t.file?.repo?.pid === projectId && tabDirty(t))) {
+                toast("The project has newer unsaved edits.", { tone: "amber" });
+                return false;
+            }
+            return true;
+        }
         catch (error) { toast(`Could not save your edits first: ${error.message}`, { tone: "rose" }); return false; }
+        finally { saving = false; }
     }
     async function openAsk(source = null, anchor = null) {
         if (!repoProject) { toast("Open a project to ask Eureka in place. Projects keep your files with their history.", { tone: "amber", action: { label: "Projects", run: () => navigate(href("projects")) } }); return; }
@@ -645,35 +660,44 @@
     let saving = $state(false);
     let saveAs = $state(null); // {name, mode: "save" | "copy" | "rename" | "project"}
     async function save() {
+        if (saving) return;
         if (!auth.session) { toast("Sign in to save files.", { tone: "amber", action: { label: "Sign in", run: () => { rememberReturn(); navigate(signInHref); } } }); return; }
         if (readOnly) { saveAs = { name: `${fileName.replace(/\.lean$/, "")} (fork).lean`, mode: "copy" }; return; }
         if (!file) { saveAs = { name: suggestName(), mode: currentProject?.role && currentProject.role !== "viewer" ? "project" : "save" }; return; }
         saving = true;
         try {
-            const changed = text !== file.content;
-            file = await saveFile(file.id, { content: text, environment: prefs.environment }, file.content);
-            const t = tabs.find((x) => x.key === activeKey);
-            if (t) { t.file = file; t.text = text; }
-            forgetDraft(file.id);
-            pinTab(activeKey);
+            await saveTab(activeTab);
             toast("Saved", { tone: "emerald", timeout: 1500 });
-            if (changed && !file.repo) notifyProjects(file);
-            if (changed) explorer?.refresh();
-            if (changed && file.repo) loadRepo(file.repo.pid);
         } catch (error) {
             toast(`Could not save: ${error.message}`, { tone: "rose" });
         } finally { saving = false; }
     }
-    // Save a tab that is not active (Save all).
-    async function saveTab(t) {
-        if (t.key === activeKey) return save();
-        if (!t.file || !auth.session) return;
-        const changed = t.text !== t.file.content;
-        t.file = await saveFile(t.file.id, { content: t.text, environment: prefs.environment }, t.file.content);
-        forgetDraft(t.file.id);
-        if (changed && !t.file.repo) notifyProjects(t.file);
+    async function saveTab(tab) {
+        if (!auth.session) throw new Error("Sign in to save files.");
+        if (tab.key === activeKey && readOnly) throw new Error("Save a copy to keep edits to this read-only file.");
+        const original = tab.file;
+        const active = tab.key === activeKey;
+        const submitted = active ? text : tab.text;
+        const projects = active ? shared.filter(p => p.role).map(p => p.id) : [];
+        const saved = await saveFile(original.id, { content: submitted, environment: prefs.environment }, original.content);
+
+        const open = tabs.find(t => t.file?.id === original.id);
+        if (open) {
+            open.file = saved;
+            open.preview = false;
+            if (open.key === activeKey) file = saved;
+            rememberDraft(open);
+        } else if (loadDrafts()[original.id]?.text === submitted) {
+            forgetDraft(original.id);
+        }
+        if (submitted !== original.content) {
+            if (!saved.repo) notifyProjects(saved, projects);
+            if (saved.repo && saved.repo.pid === repoProject?.id) loadRepo(saved.repo.pid);
+            explorer?.refresh();
+        }
     }
     async function saveAll() {
+        if (saving) return;
         const open = tabs.filter((t) => t.file && tabDirty(t));
         if (!open.length) { toast("Nothing to save.", { timeout: 1200 }); return; }
         saving = true;
@@ -682,8 +706,8 @@
         finally { saving = false; }
     }
     // The change feed of every project this file belongs to (where I may write).
-    function notifyProjects(f) {
-        const ids = new Set(shared.filter((x) => x.role).map((x) => x.id));
+    function notifyProjects(f, projects) {
+        const ids = new Set(projects);
         const owner = projectOf(f.id);
         if (owner?.role) ids.add(owner.id);
         if (currentProject?.role && currentProject.files?.some((x) => x.id === f.id)) ids.add(currentProject.id);

@@ -63,4 +63,50 @@ export async function checkSignedInProject(page, origin, environment) {
     }
     assert.equal(await source.innerText(), broken);
     console.log("Passed signed-in Git project checks for a valid and a broken unsaved dependency");
+    await checkDelayedGitSave(page, repo, helper, main);
+}
+
+async function checkDelayedGitSave(page, repo, helper, main) {
+    const editor = page.getByRole("textbox", { name: "Lean source" });
+    const save = async () => {
+        await page.getByRole("button", { name: "File", exact: true }).click();
+        await page.getByRole("menuitem", { name: /^Save\s/ }).first().click();
+    };
+    const commit = repo + "/commit";
+    const firstText = helper + "\n-- saved from the first tab";
+    const secondText = main + "\n-- saved from the second tab";
+    const release = Promise.withResolvers();
+    // Deliver the real service reply after the user switches tabs and edits the next file.
+    await page.route(commit, async route => {
+        const response = await route.fetch();
+        await release.promise;
+        await route.fulfill({ response });
+    }, { times: 1 });
+    await editor.fill(firstText);
+    const started = page.waitForRequest(r => r.url() === commit && r.method() === "POST");
+    const firstReply = page.waitForResponse(r => r.url() === commit && r.request().method() === "POST");
+    try {
+        await save();
+        const request = await started;
+        assert.deepEqual(request.postDataJSON().changes, [{ path: "Helper.lean", content: firstText }]);
+        const tab = page.getByRole("tab", { name: "Main.lean", exact: true });
+        await tab.getByRole("button", { name: "Main.lean", exact: true }).click();
+        await editor.fill(secondText);
+    } finally {
+        release.resolve();
+    }
+    assert.equal((await firstReply).status(), 200);
+    const secondReply = page.waitForResponse(r => r.url() === commit && r.request().method() === "POST");
+    await save();
+    const response = await secondReply;
+    assert.equal(response.status(), 200);
+    assert.deepEqual(response.request().postDataJSON().changes, [{ path: "Main.lean", content: secondText }]);
+
+    const reload = page.waitForResponse(r => new URL(r.url()).pathname === new URL(repo).pathname + "/files" && r.ok());
+    await page.reload();
+    const { files } = await (await reload).json();
+    for (const [path, content] of [["Helper.lean", firstText], ["Main.lean", secondText]]) {
+        assert.equal(files.find(f => f.path === path)?.content, content, path + " in the committed project");
+    }
+    console.log("Passed a delayed Git save across tabs and reloaded both committed files");
 }
