@@ -27,10 +27,11 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def check_run(controller, extension, run, server, job, expected, verdict, web_status, contract):
+def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract):
     from lifecycle import call
 
-    template = run / "problem"
+    template = base / "problem"
+    run = base / "run"
     store = run / "store"
     store.mkdir(parents=True)
     trace = run / "trace.jsonl"
@@ -99,11 +100,29 @@ def check_run(controller, extension, run, server, job, expected, verdict, web_st
         incomplete = harness_jobs.collect(run, result.stdout)
         assert incomplete["status"] == "none" and not incomplete["files"], incomplete
         assert dependency in incomplete["report"], incomplete
-    print(f"{run.name}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
+    if workflow == "autoprove":
+        # The Web worker uses the captured attempt and its original template when it has to
+        # recheck a submitted proof. The model is idle and only the fresh verifier can publish.
+        assert record["id"] in live["submitted"], live["submitted"]
+        recovered = worker.reverify({"id": base.name}, run, live)
+        assert recovered == observed["files"], recovered
+        check_dir = base / ("recheck-" + record["id"])
+        receipt, = check_dir.glob("store/pool-*/attempts/reverification/result.json")
+        verified = json.loads(receipt.read_text())
+        schema = json.loads((controller / "harness/contracts/v1/reverification-result.schema.json").read_text())
+        Draft202012Validator(schema).validate(verified)
+        assert verified["status"] == "verified" and verified["detail"] is None, verified
+        assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == recovered
+        assert (receipt.parent / "verification.txt").is_file()
+        assert turns == 2 and not server.errors
+        print(f"{base.name}: Web returned {len(recovered)} independently reverified file(s)", flush=True)
+    print(f"{base.name}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
 
 
 def main():
     controller, extension = (Path(arg).resolve() for arg in sys.argv[1:])
+    worker.EUREKA = controller
+    worker.PACKAGES = Path(os.environ["HARNESS_PACKAGES"]).resolve()
     sys.path.insert(0, str(controller / "harness/tests"))
     from lifecycle import Model
     schema = json.loads((controller / "harness/contracts/v1/attempt-result.schema.json").read_text())
