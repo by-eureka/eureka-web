@@ -17,10 +17,29 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: python3 -m unittest discover -s tests
-      - run: node --test tests/*.test.mjs
+      - name: Measure Python unit coverage
+        env:
+          PYTHONPATH: tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/coverage-env"
+          py="$RUNNER_TEMP/coverage-env/bin/python"
+          "$py" -m pip install coverage==7.13.4
+          "$py" -m coverage run -m unittest test_harness_jobs test_worker.Routing test_worker.Service test_worker.Pricing test_worker.Summaries
+          "$py" -m coverage report
+          "$py" -m coverage json -o python-unit.json
       - working-directory: site
         run: |
           npm ci
+          npm run test:unit
           npm run build
           npx --no-install playwright install --with-deps chromium
+          npm run test:components
           npm run test:browser
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portal-unit-coverage
+          path: |
+            python-unit.json
+            site/coverage/*/coverage-summary.json
+            site/coverage/*/lcov.info
+          if-no-files-found: error

@@ -1,0 +1,23 @@
+import { defineConfig } from "vitest/config";
+import { playwright } from "@vitest/browser-playwright";
+import { svelte } from "@sveltejs/vite-plugin-svelte";
+
+export default defineConfig({
+    plugins: [svelte()],
+    optimizeDeps: { include: ["@supabase/supabase-js", "katex"] },
+    test: {
+        include: ["test/**/*.component.test.js"],
+        browser: {
+            enabled: true,
+            headless: true,
+            provider: playwright({ launchOptions: { executablePath: process.env.CHROME_BIN || undefined } }),
+            instances: [{ browser: "chromium" }],
+        },
+        coverage: {
+            provider: "v8",
+            include: ["src/**/*.svelte", "src/**/*.svelte.js"],
+            reporter: ["text-summary", "json-summary", "lcovonly"],
+            reportsDirectory: "coverage/components",
+        },
+    },
+});

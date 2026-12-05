@@ -11,3 +11,5 @@ repos/
 warm/
 warm-test/
 cache/
+site/coverage/
+.coverage

@@ -24,6 +24,10 @@ node --test tests/*.test.mjs
 
 The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks on pull requests. The production build writes `site/dist/`. For a route change, open its address directly in a fresh browser tab as well as by navigation. For documentation changes, follow a section link, run the example and check the narrow-screen reader.
 
+### Measure unit coverage
+
+The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
+
 ### Check the portal in Chromium
 
 In `site/`, run `npx playwright install chromium`, `npm run build` and `npm run test:browser`. This loads the built site in a fresh profile, searches the local guide with the gateway offline and checks the signed-out experience.
