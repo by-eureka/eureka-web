@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { errors } from "playwright";
 import { encodeShare } from "../src/app/lib/form.js";
 
 export async function verifySignedInProofs(page, origin, environment) {
@@ -35,17 +37,24 @@ export async function verifySignedInProofs(page, origin, environment) {
         await status.waitFor();
     }
     assert.equal(expected.size, 3);
-    // The gateway records history asynchronously. Read as the signed-in user through the actual Runs page.
+    // History writes are asynchronous. A fresh page load also works when realtime is disabled.
+    await page.goto(origin + "/app/runs");
+    const runLinks = page.getByRole("table").getByRole("link", { name: "Open →" });
     const deadline = Date.now() + 15000;
-    let records = [];
-    do {
-        const response = page.waitForResponse(r => new URL(r.url()).pathname === "/rest/v1/engine_runs" && r.request().method() === "GET");
-        await page.goto(origin + "/app/runs");
-        const runs = await response;
-        assert.equal(runs.status(), 200);
-        records = (await runs.json()).filter(row => expected.has(row.request_id));
-    } while (records.length !== expected.size && Date.now() < deadline);
-    assert.equal(records.length, expected.size);
+    while (true) {
+        try {
+            await runLinks.nth(expected.size - 1).waitFor({ timeout: 1500 });
+            break;
+        } catch (error) {
+            if (!(error instanceof errors.TimeoutError) || Date.now() >= deadline) throw error;
+            await page.reload();
+        }
+    }
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export JSON", exact: true }).click();
+    const exported = await download;
+    const records = JSON.parse(await readFile(await exported.path(), "utf8"));
+    assert.deepEqual(records.map(row => row.request_id).sort(), [...expected.keys()].sort());
     for (const row of records) {
         assert.equal(row.okay, expected.get(row.request_id));
         assert.equal(row.source, "web");
