@@ -86,5 +86,14 @@ if __name__ == "__main__":
     import worker
 
     worker.HERE = Path(sys.argv[1])
+    if "--interrupt-delivery" in sys.argv[3:]:
+        original = worker.api
+
+        def interrupt_terminal_write(method, query, body=None):
+            if method == "PATCH" and body is not None and "finished_at" in body:
+                os._exit(75)
+            return original(method, query, body)
+
+        worker.api = interrupt_terminal_write
     job, = worker.api("GET", "?id=eq." + sys.argv[2])
     worker.resume(job)

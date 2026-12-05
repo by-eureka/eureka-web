@@ -1,11 +1,8 @@
 name: Packaged Beam with the Web worker and VS Code
 on:
   pull_request:
-    paths:
-      - harness_jobs.py
-      - worker.py
-      - 'tests/integration/harness_*'
-      - .github/workflows/packaged-harness.yml
+    paths-ignore:
+      - '**/*.md'
   workflow_dispatch:
   schedule:
     - cron: '33 6 * * 3'
@@ -76,4 +73,37 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/contracts"
           "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
-          "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension
+          "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
+      - name: Keep the published proofs for the portal test
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: published-proof-fixtures
+          path: ${{ runner.temp }}/recovery
+          if-no-files-found: error
+          retention-days: 1
+
+  signed-in-delivery:
+    needs: run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: published-proof-fixtures
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install the local Supabase test runner
+        run: bash tests/integration/install-supabase-ci.sh
+      - name: Install the portal and Chromium
+        working-directory: site
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Read the recovered controller proofs through a signed-in account
+        run: python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery"

@@ -4,9 +4,11 @@ import { chromium } from "playwright";
 import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
 import { checkToolExamples } from "./tool-catalog.mjs";
+import { checkRecoveredJobs } from "./recovered-jobs.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
+const recovery = process.argv.includes("--recovered-jobs");
 const paired = signedIn || process.argv.includes("--engine");
 const gateway = process.env.EUREKA_ENGINE_URL;
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
@@ -16,9 +18,9 @@ if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
 const proxy = paired ? { "/v1/": gateway, "/api/v1/": gateway } : {};
 if (signedIn) {
     if (new URL(process.env.EUREKA_TEST_REPO).hostname !== "127.0.0.1") throw new Error("Use the local project Git fixture.");
-    proxy["/auth/tapis/"] = process.env.EUREKA_TEST_SIGNIN;
     proxy["/repo/"] = process.env.EUREKA_TEST_REPO;
 }
+if (signedIn || recovery) proxy["/auth/tapis/"] = process.env.EUREKA_TEST_SIGNIN;
 const server = await preview({
     root: fileURLToPath(new URL("../", import.meta.url)),
     build: { outDir: process.env.EUREKA_TEST_DIST || "dist" },
@@ -47,7 +49,7 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const allowed = new Set([origin]);
-    if (signedIn) {
+    if (signedIn || recovery) {
         for (const url of [process.env.EUREKA_TEST_SUPABASE, process.env.EUREKA_TEST_TENANT]) {
             if (new URL(url).hostname !== "127.0.0.1") throw new Error("Expected loopback fixture");
             allowed.add(url);
@@ -71,7 +73,7 @@ try {
         assert.equal(new URL(page.url()).hash, "#read-the-verdict");
         await page.reload();
         await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
-    } else {
+    } else if (!recovery) {
         await page.goto(origin + "/app/docs/portal");
         await page.getByRole("heading", { name: "Review project changes", exact: true }).waitFor();
         await page.getByText(/Engine guides unavailable/).waitFor();
@@ -87,9 +89,10 @@ try {
         await verifySignedInProofs(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }
+    if (recovery) await checkRecoveredJobs(page, origin, process.env.EUREKA_TEST_RECOVERED_JOBS);
     assert.deepEqual(errors, []);
     if (signedIn) console.log("Passed signed-in proof submission, verdict display and account history");
-    console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
+    if (!recovery) console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
 } finally {
     try { await browser?.close(); } finally { await server.close(); }
 }

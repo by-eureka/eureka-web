@@ -5,9 +5,11 @@ Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKA
 Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
 and run npm ci && npm run compile in the extension first.
 """
+import argparse
 from http.server import ThreadingHTTPServer
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -28,7 +30,27 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract):
+def export_recovery(base, recheck, destination, job, expected):
+    """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
+    winner, = recheck.glob("store/pool-*/results/**/winner/project")
+    pool, = recheck.glob("store/pool-*")
+    paths = [base / "meta.json", base / "run/trace.jsonl"]
+    for source in (pool / "source", winner):
+        manifest = source / "proof-files.json"
+        if manifest.is_file():
+            paths.append(manifest)
+    for name in expected:
+        paths.extend((base / "problem" / name, winner / name))
+    for source in paths:
+        target = destination / "launch" / source.relative_to(base)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    inputs = {**job, "lean": (base / "problem" / next(iter(expected))).read_text()}
+    (destination / "expected.json").write_text(json.dumps({"job": inputs, "files": [
+        {"path": name, "content": content} for name, content in expected.items()]}))
+
+
+def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export):
     from lifecycle import call
 
     job_id = base.parent.name
@@ -126,11 +148,18 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == observed["files"]
         assert (receipt.parent / "verification.txt").is_file()
         assert turns == 2 and not server.errors
+        if export is not None:
+            export_recovery(base, check_dir, export / job_id, job, expected)
     print(f"{job_id}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
 
 
 def main():
-    controller, extension = (Path(arg).resolve() for arg in sys.argv[1:])
+    parser = argparse.ArgumentParser()
+    parser.add_argument("controller", type=Path)
+    parser.add_argument("extension", type=Path)
+    parser.add_argument("--export-recovery", type=Path)
+    args = parser.parse_args()
+    controller, extension = args.controller.resolve(), args.extension.resolve()
     worker.EUREKA = controller
     worker.PACKAGES = Path(os.environ["HARNESS_PACKAGES"]).resolve()
     sys.path.insert(0, str(controller / "harness/tests"))
@@ -151,14 +180,14 @@ def main():
             ):
                 job = {"workflow": workflow, "lean": source, "theorems": ["demo"]}
                 check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
-                          {TARGET: candidate}, verdict, web_status, contract)
+                          {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
             project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
                        "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
             check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
-                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified", contract)
+                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified", contract, args.export_recovery)
         finally:
             server.shutdown()
             thread.join()

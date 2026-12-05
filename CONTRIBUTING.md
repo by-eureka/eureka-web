@@ -55,7 +55,14 @@ The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml
 
 To check a harness change, run `node tests/contracts/harness-workflows.mjs /path/to/eureka` and `python3 tests/contracts/harness_jobs_contract.py /path/to/eureka`. CI uses a pinned harness revision for PRs and checks the current `dev` revision nightly.
 
-For result delivery, the [packaged harness workflow](.github/workflows/packaged-harness.yml) runs single-file and multi-file jobs on Linux with the published Beam image. It validates the controller's result and terminal event, then checks that Web and VS Code return the same files. The Web worker rechecks submitted single-file and multi-file candidates with the real verifier. The test kills the worker before its final job update commits. A fresh process must then deliver the exact published files through the job API after the original candidate is withdrawn. A verified result must contain every declared file in full. If Web cannot deliver the complete source, the job report identifies the problem. The workflow uses pinned revisions on PRs and follows both public `dev` branches weekly.
+### Test a recovered proof in the portal
+
+The [packaged harness workflow](.github/workflows/packaged-harness.yml) runs one-file and two-file jobs on Linux using the published Beam image. It checks the controller’s result and terminal event against the harness contract, then compares the files delivered to Web and VS Code. It uses pinned revisions on pull requests and follows both public `dev` branches weekly.
+
+The workflow kills a Web worker before its final job update commits. A fresh process must deliver the complete, independently verified project after the original candidate is withdrawn. A second runner restores the published proof files in an isolated Supabase project and interrupts the database write once. Chromium signs in through the TACC test tenant and opens and copies every verified file from the job page.
+
+To repeat the database and browser check, download the `published-proof-fixtures` artifact from that workflow and extract it. Install the portal dependencies, Chromium, Docker and Supabase CLI as for the signed-in tests. From the Web checkout, run `python3 tests/integration/harness_delivery.py /path/to/extracted-fixtures`.
+
 
 ## Change a guide
 
