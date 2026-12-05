@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
+import { checkSignedInProject } from "./workbench-project.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
 const paired = signedIn || process.argv.includes("--engine");
@@ -12,7 +13,11 @@ if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
     throw new Error("Run the paired test with the Engine core_gateway fixture.");
 }
 const proxy = paired ? { "/v1/": gateway, "/api/v1/": gateway } : {};
-if (signedIn) proxy["/auth/tapis/"] = process.env.EUREKA_TEST_SIGNIN;
+if (signedIn) {
+    if (new URL(process.env.EUREKA_TEST_REPO).hostname !== "127.0.0.1") throw new Error("Use the local project Git fixture.");
+    proxy["/auth/tapis/"] = process.env.EUREKA_TEST_SIGNIN;
+    proxy["/repo/"] = process.env.EUREKA_TEST_REPO;
+}
 const server = await preview({
     root: fileURLToPath(new URL("../", import.meta.url)),
     build: { outDir: process.env.EUREKA_TEST_DIST || "dist" },
@@ -76,7 +81,10 @@ try {
     await page.getByRole("heading", { name: "Sign in to use Eureka", exact: true }).waitFor();
     const signIn = page.getByRole("link", { name: "Sign in with TACC", exact: true });
     assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
-    if (signedIn) await verifySignedInProofs(page, origin, environment);
+    if (signedIn) {
+        await verifySignedInProofs(page, origin, environment);
+        await checkSignedInProject(page, origin, environment);
+    }
     assert.deepEqual(errors, []);
     if (signedIn) console.log("Passed signed-in proof submission, verdict display and account history");
     console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");

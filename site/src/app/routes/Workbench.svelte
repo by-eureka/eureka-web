@@ -261,7 +261,7 @@
     const leanNow = $derived.by(() => { void text; void tabs; return committed.files.filter((f) => isLean(f.path)).map((f) => ({ path: f.path, content: liveText(f.path) ?? f.content })); });
     const sourcesNow = $derived(committed.files.filter((f) => isSource(f.path)));
     const activePath = $derived(file?.repo && repoProject && file.repo.pid === repoProject.id ? file.repo.path : null);
-    const moduleTexts = $derived(new Map(leanNow.filter((f) => f.path !== activePath).map((f) => [moduleOfPath(f.path), f.content])));
+    const moduleTexts = $derived(new Map(leanNow.map((f) => [moduleOfPath(f.path), f.content])));
 
     // Main moved (a save here or elsewhere, an accepted suggestion, a restore): read it again
     // and bring open tabs that have no unsaved edits up to date.
@@ -375,15 +375,24 @@
     }
     // Request body for a tool: the form values plus the editor's text as content
     // (or the first merge document). Returns {body, problems}.
-    function requestFor(name, content = text) {
+    function requestFor(name, content = text, {
+        path = activePath, modules = moduleTexts, environment = prefs.environment, values = valuesFor(name),
+    } = {}) {
         const spec = tools?.[name];
         if (!spec) return { body: {}, problems: ["Unknown tool."] };
-        const { body, problems } = toBody(spec, valuesFor(name), prefs.environment);
-        if (name === "merge") body.documents = [content, ...(body.documents ?? []).filter((d) => d.trim())];
-        else body.content = activePath && isLean(activePath) && content === text ? flattenImports(content, moduleTexts).content : content;
+        const { body, problems } = toBody(spec, values, environment);
         const filtered = problems.filter((p) => !p.startsWith("content ") && !p.startsWith("documents "));
+        if (name === "merge") {
+            body.documents = [content, ...(body.documents ?? []).filter((d) => d.trim())];
+        } else if (path && isLean(path)) {
+            const expanded = flattenImports(content, modules, moduleOfPath(path));
+            body.content = expanded.content;
+            if (expanded.problem) filtered.push(expanded.problem);
+        } else {
+            body.content = content;
+        }
         if (!content.trim()) filtered.unshift("The editor is empty.");
-        if (!prefs.environment) filtered.unshift("Choose an environment.");
+        if (!environment) filtered.unshift("Choose an environment.");
         return { body, problems: filtered };
     }
     const panelProblems = $derived(panelTool && attempted ? requestFor(panelTool).problems : []);
@@ -402,7 +411,7 @@
     let multi = $state(null); // null | {problems: [...with file/fileId], at}
 
     async function execute(name, { fromPanel = false } = {}) {
-        if (!tools?.[name] || running) return;
+        if (!tools?.[name] || running || checkingAll) return;
         ensureValues(name);
         attempted = true;
         const { body, problems } = requestFor(name);
@@ -465,40 +474,75 @@
     }
 
     // Check every project file in turn; the Problems panel then groups by file.
-    let checkingAll = $state(null); // null | {index, total, name}
+    let checkingAll = $state(null);
+    $effect(() => {
+        if (checkingAll && checkingAll.projectId !== currentProject?.id) untrack(cancel);
+    });
     async function checkAll() {
         if (!currentProject || running || checkingAll || !tools?.check) return;
         stash();
+        const mine = new AbortController();
+        controller = mine;
+        const projectId = currentProject.id;
+        const environment = prefs.environment;
+        const values = $state.snapshot(valuesFor("check"));
+        const drafts = new Map(tabs.filter(t => t.file).map(t => [t.file.id, t.text]));
         const problems = [];
-        const summary = [];
-        checkingAll = { index: 0, total: 0, name: "loading files" };
+        let failed = 0;
+        checkingAll = { projectId, index: 0, total: 0, name: "loading files" };
         try {
-            const list = await projectFiles(currentProject.id);
-            for (let i = 0; i < list.length; i++) {
-                const f = list[i];
-                checkingAll = { index: i, total: list.length, name: f.name };
-                const content = tabs.find((t) => t.file?.id === f.id)?.text ?? f.content;
-                const { body, problems: issues } = requestFor("check", content);
-                if (issues.length) { summary.push({ file: f, note: issues[0] }); continue; }
+            const list = await projectFiles(projectId);
+            if (mine !== controller) return;
+            if (!list.length) { toast("The project has no Lean files to check.", { tone: "amber" }); return; }
+            const files = list.map(f => ({ ...f, content: drafts.get(f.id) ?? f.content }));
+            const modules = new Map(files.filter(f => isLean(f.name)).map(f => [moduleOfPath(f.name), f.content]));
+            for (const [i, f] of files.entries()) {
+                checkingAll = { projectId, index: i, total: files.length, name: f.name };
+                const { body, problems: issues } = requestFor("check", f.content, { path: f.name, modules, environment, values });
+                function fileError(message) {
+                    problems.push({ line: null, col: null, severity: "error", text: message, source: "tool", file: f.name, fileId: f.id });
+                }
+                if (issues.length) {
+                    issues.forEach(fileError);
+                    failed++;
+                    continue;
+                }
                 const started = Date.now();
-                const result = await runTool("check", body);
+                let result;
+                try {
+                    result = await runTool("check", body, { signal: mine.signal });
+                } catch (error) {
+                    if (mine !== controller) return;
+                    fileError(error.message || String(error));
+                    rememberRun({ tool: "check", body, result: null, error, startedAt: started, durationMs: Date.now() - started });
+                    failed++;
+                    continue;
+                }
+                if (mine !== controller) return;
                 rememberRun({ tool: "check", body, result, error: null, startedAt: started, durationMs: Date.now() - started });
                 const bad = fatal(result);
-                if (bad) { problems.push({ line: null, col: null, severity: "error", text: bad.message, source: "tool", file: f.name, fileId: f.id }); continue; }
-                const d = diagnosticsOf(result, content);
+                if (bad) { fileError(bad.message); failed++; continue; }
+                const d = diagnosticsOf(result, f.content);
                 for (const p of d.problems) problems.push({ ...p, file: f.name, fileId: f.id });
-                const tab = tabs.find((t) => t.file?.id === f.id);
-                if (tab && tab.text === content) tab.diag = d;
-                if (tab?.key === activeKey) { diag = d; editor?.setDiagnostics(d.problems.filter((p) => p.line != null)); }
-                summary.push({ file: f, okay: result.okay, errors: d.problems.filter((p) => p.severity === "error").length });
+                const errors = d.problems.some(p => p.severity === "error");
+                if (result.okay !== true || errors) {
+                    failed++;
+                    if (!errors) fileError("Engine did not report a successful check.");
+                }
+                const tab = tabs.find(t => t.file?.id === f.id);
+                if (tab && (tab.key === activeKey ? text : tab.text) === f.content) {
+                    tab.diag = d;
+                    if (tab.key === activeKey) { diag = d; editor?.setDiagnostics(d.problems.filter(p => p.line != null)); }
+                }
             }
             multi = { problems, at: Date.now() };
             prefs.problemsOpen = true;
-            const failing = summary.filter((s) => s.okay === false).length;
-            toast(failing ? `${failing} of ${summary.length} files have errors` : `All ${summary.length} files check`, { tone: failing ? "amber" : "emerald" });
+            toast(failed ? `${failed} of ${files.length} files did not pass` : `All ${files.length} files check`, { tone: failed ? "amber" : "emerald" });
         } catch (error) {
-            toast(error.message || String(error), { tone: "rose" });
-        } finally { checkingAll = null; }
+            if (mine === controller) toast(error.message || String(error), { tone: "rose" });
+        } finally {
+            if (mine === controller) { controller = null; checkingAll = null; }
+        }
     }
 
     // A #L<n> link: move to that line once the editor exists.
@@ -935,7 +979,7 @@
                 {#each environments as env}<option value={env.name} title={describeEnvironment(env)}>{optionLabel(env)}</option>{/each}
             </select>
             {#if running || checkingAll}
-                <button type="button" onclick={cancel} class={btn}>Cancel <span class="text-xs text-zinc-500">{checkingAll ? `${checkingAll.index + 1}/${checkingAll.total}` : `${elapsed} s`}</span></button>
+                <button type="button" onclick={cancel} class={btn}>Cancel <span class="text-xs text-zinc-500">{checkingAll ? (checkingAll.total ? `${checkingAll.index + 1}/${checkingAll.total}` : "loading") : `${elapsed} s`}</span></button>
             {:else}
                 <button type="button" onclick={() => execute("check")} disabled={!tools} class={primary} title="Run check (Ctrl/Cmd+Enter)">Check</button>
             {/if}
@@ -965,7 +1009,7 @@
                     {/each}
                 {/snippet}
             </Menu>
-            <button type="button" onclick={() => execute("extract_proof_states")} disabled={!tools || running} class={btn} title="Refresh goals (Ctrl/Cmd+Shift+Enter)">Goals</button>
+            <button type="button" onclick={() => execute("extract_proof_states")} disabled={!tools || running || !!checkingAll} class={btn} title="Refresh goals (Ctrl/Cmd+Shift+Enter)">Goals</button>
             <button type="button" onclick={() => (repoProject ? openAsk() : prove())} class={btn} title={repoProject ? "Ask Eureka about the declaration or lines at the cursor (⌘I)" : "Hand this file to Eureka's AI prover"}><span class="eureka animate-flow font-semibold">{repoProject ? "Ask" : "Prove"}</span><span class="hidden 2xl:inline">{repoProject ? " Eureka" : " with Eureka"}</span></button>
             <button type="button" onclick={copyShare} class={icon} title="Copy a share link to this request" aria-label="Copy share link">
                 <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" class="size-4" aria-hidden="true"><path d="M8.5 11.5l3-3M7 13a3 3 0 0 1 0-4.2l1.8-1.8M13 7a3 3 0 0 1 0 4.2l-1.8 1.8"/><path d="M5.5 14.5a3.5 3.5 0 0 1 0-5l1-1M14.5 5.5a3.5 3.5 0 0 1 0 5l-1 1"/></svg>

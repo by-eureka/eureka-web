@@ -32,6 +32,7 @@ jobs:
         run: |
           npm ci
           npm run test:unit
+          npx --no-install c8 check-coverage --include=src/app/lib/flatten.js --100
           npm run build
           npx --no-install playwright install --with-deps chromium
           npm run test:components

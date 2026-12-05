@@ -14,6 +14,8 @@ example : 1 + 1 = 2 := by decide
 
 A file containing `sorry` can elaborate while still containing unfinished declarations. To check a proposed solution against a separate statement, use the Engine proof verification tool. [Engine tool guides](https://by-eureka.org/app/docs) · [Your tool runs](https://by-eureka.org/app/runs)
 
+To check a project, open it in the workbench and choose **Tools → Check all files**. Each file uses the edits that were open when you started the check, including changes to modules it imports. Open **Problems** to see failures grouped by file. **Cancel** stops the remaining checks.
+
 ## Submit a prover job
 
 1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.

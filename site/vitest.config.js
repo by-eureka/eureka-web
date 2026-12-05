@@ -4,7 +4,13 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 
 export default defineConfig({
     plugins: [svelte()],
-    optimizeDeps: { include: ["@supabase/supabase-js", "katex"] },
+    optimizeDeps: {
+        include: [
+            "@codemirror/autocomplete", "@codemirror/commands", "@codemirror/language", "@codemirror/lint",
+            "@codemirror/search", "@codemirror/state", "@codemirror/view", "@lezer/highlight",
+            "@supabase/supabase-js", "katex",
+        ],
+    },
     test: {
         include: ["test/**/*.component.test.js"],
         browser: {

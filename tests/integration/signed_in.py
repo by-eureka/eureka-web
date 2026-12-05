@@ -70,9 +70,9 @@ def local_supabase(root, portal_origin):
 
 
 @contextmanager
-def sign_in_server(root, port, env):
-    with (root / "signin.log").open("w") as log:
-        process = subprocess.Popen([sys.executable, str(WEB / "tapis_auth.py")], env=env, stdout=log, stderr=log)
+def local_service(root, script, port, env):
+    with (root / (script + ".log")).open("w") as log:
+        process = subprocess.Popen([sys.executable, str(WEB / script)], env=env, stdout=log, stderr=log)
     try:
         deadline = time.monotonic() + 15
         while process.poll() is None and time.monotonic() < deadline:
@@ -82,7 +82,7 @@ def sign_in_server(root, port, env):
             except OSError:
                 time.sleep(0.05)
         else:
-            raise RuntimeError("The local Tapis sign-in service did not start.")
+            raise RuntimeError(f"The local {script} service did not start.")
         yield
     finally:
         process.terminate()
@@ -93,7 +93,7 @@ def sign_in_server(root, port, env):
             process.wait()
 
 
-def signed_in(root, settings, portal_port, auth_port, core_gateway, environment):
+def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment):
     portal = f"http://127.0.0.1:{portal_port}"
     api = settings["API_URL"]
     if urlsplit(api).hostname != "127.0.0.1":
@@ -109,13 +109,18 @@ def signed_in(root, settings, portal_port, auth_port, core_gateway, environment)
         client_path.write_text(json.dumps(client))
         auth_env = {**env, "PUBLIC_URL": portal, "TAPIS_BASE": tenant, "AUTH_PORT": str(auth_port),
                     "TAPIS_CLIENT_FILE": str(client_path), "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(service_key)}
-        with sign_in_server(root, auth_port, auth_env), core_gateway(
+        repo_env = {**env, "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(service_key),
+                    "REPOS": str(root / "repos"), "REPO_PORT": str(repo_port), "BACKUP_BUCKET": "",
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with local_service(root, "tapis_auth.py", auth_port, auth_env), local_service(
+                root, "project_git.py", repo_port, repo_env), core_gateway(
                 supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"], service_key_file=service_key) as gateway:
             subprocess.run(["node", "test/portal-browser.mjs", "--signed-in"], cwd=SITE, check=True,
                            env={**env, "EUREKA_ENGINE_URL": gateway, "EUREKA_ENGINE_ENVIRONMENT": environment,
                                 "EUREKA_TEST_DIST": str(build), "EUREKA_PORTAL_PORT": str(portal_port),
                                 "EUREKA_TEST_SUPABASE": api, "EUREKA_TEST_TENANT": tenant,
-                                "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}"})
+                                "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}",
+                                "EUREKA_TEST_REPO": f"http://127.0.0.1:{repo_port}"})
 
 
 if __name__ == "__main__":
@@ -123,8 +128,8 @@ if __name__ == "__main__":
         sys.exit(__doc__)
     sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
     from tests.integration.core_gateway import core_gateway, ENVIRONMENT
-    portal_port, auth_port = ports(2)
+    portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
         with local_supabase(root, f"http://127.0.0.1:{portal_port}") as settings:
-            signed_in(root, settings, portal_port, auth_port, core_gateway, ENVIRONMENT)
+            signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, ENVIRONMENT)

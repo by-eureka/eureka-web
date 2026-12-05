@@ -28,7 +28,7 @@ The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks
 
 The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
 
-CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The Python report also shows the remaining gaps in the worker and other services.
+CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The frontend job requires full coverage for project import expansion in `flatten.js`. Each report includes the remaining gaps.
 
 ### Check the portal in Chromium
 
@@ -42,9 +42,9 @@ python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site 
 
 ### Test signed-in proof submission
 
-From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
+From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Git, Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
 
-Chromium signs in through the Tapis callback, submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It checks each verdict in the workbench, the exported history and the truncation notice on the saved run. Only the external TACC tenant is simulated. Supabase Auth, Postgres, PostgREST, the gateway, and Lean run locally. The test removes its project and volumes at the end. The test build supplies both `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` for its own project.
+Chromium signs in through the Tapis callback, submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It checks each verdict in the workbench, the exported history and the truncation notice on the saved run. It also creates a Git project, saves a file that imports a second module, leaves the second module edited in the workbench, and checks both files against Lean with a valid draft and a broken one. The external TACC tenant is simulated. The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. The test removes its project and volumes at the end. The test build supplies both `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` for its own project.
 
 The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs these checks with a pinned Engine checkout on a hosted runner. To enable it, register a read-only deploy key on the private Engine repository, store its private half as `ENGINE_READONLY_DEPLOY_KEY` in Web's `engine-integration` environment, and restrict that environment to `main`. Maintain the Engine pin with the other test inputs. Local runs use the checkouts already on disk.
 
