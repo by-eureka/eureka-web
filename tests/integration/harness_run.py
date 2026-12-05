@@ -2,7 +2,8 @@
 
 Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKAGES:
     python3 tests/integration/harness_run.py /path/to/eureka /path/to/eureka-vscode
-Build the harness debug binary and run npm ci && npm run compile in the extension first.
+Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
+and run npm ci && npm run compile in the extension first.
 """
 from http.server import ThreadingHTTPServer
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from jsonschema import Draft202012Validator
 
 WEB = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(WEB))
@@ -25,14 +27,15 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def check_run(controller, extension, run, server, workflow, initial, candidate, verdict, web_status):
+def check_run(controller, extension, run, server, job, expected, verdict, web_status, contract):
     from lifecycle import call
 
     template = run / "problem"
     store = run / "store"
     store.mkdir(parents=True)
     trace = run / "trace.jsonl"
-    built = harness_jobs.build({"workflow": workflow, "lean": initial, "theorems": ["demo"]}, template, controller)
+    workflow = job["workflow"]
+    built = harness_jobs.build(job, template, controller)
     turns = 0
 
     def respond(body):
@@ -45,8 +48,11 @@ def check_run(controller, extension, run, server, workflow, initial, candidate, 
         assert json.loads(output)[0]["success"], output
         if workflow == "review":
             return [call("finish_report", {"note": NOTE})]
-        write = call("write_file", {"path": TARGET, "content": candidate})
-        return [write, call("submit", {})] if workflow == "autoprove" else [write]
+        edits = [call("write_file", {"path": p, "content": content})
+                 for p, content in expected.items() if content != built["sources"][p]]
+        if workflow == "autoprove":
+            edits.append(call("submit", {}))
+        return edits
 
     server.respond = respond
     command = [controller / "harness/target/debug/harness", "--template", template, "--store", store,
@@ -64,30 +70,45 @@ def check_run(controller, extension, run, server, workflow, initial, candidate, 
     record_path, = store.glob("pool-*/attempts/*/result.json")
     record = json.loads(record_path.read_text())
     terminal, = [e for e in map(json.loads, trace.read_text().splitlines()) if e["event"] == "attempt_end"]
+    contract.validate(record)
+    contract.validate(terminal)
     assert record["workflow"] == workflow and record["status"] == verdict, record
     assert terminal["attempt"] == record["id"] and terminal["status"] == verdict, terminal
     assert terminal["candidate"] == record["candidate"], terminal
-    assert (template / TARGET).read_text() == initial
+    for path, original in built["sources"].items():
+        assert (template / path).read_text() == original, path
     winners = list(store.glob("pool-*/results/**/winner/project"))
     assert len(winners) == int(verdict == "verified"), winners
 
     observed = harness_jobs.collect(run, result.stdout)
     assert observed["status"] == web_status, observed
-    assert observed["files"] == [{"path": TARGET, "content": candidate}], observed
+    assert observed["files"] == [{"path": path, "content": text} for path, text in expected.items()], observed
     if workflow == "review":
         assert observed["report"] == NOTE, observed
     live = worker.read_trace(trace, worker.new_trace_state(built["sources"]))
     assert live["agents"][record["id"]]["status"] == verdict, live["agents"]
-    assert live["tracker"].files(record["id"]) == {TARGET: candidate}
+    assert live["tracker"].files(record["id"]) == expected
     subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"],
-                    verdict], input=json.dumps(observed), text=True, check=True)
-    print(f"{workflow}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
+                    verdict], input=json.dumps({"paths": built["files"], "result": observed}), text=True, check=True)
+    if len(expected) > 1 and verdict == "verified":
+        # A file lost in transit must never become a partial verified project on Web.
+        dependency = built["files"][1]
+        file = winners[0] / dependency
+        file.parent.chmod(0o700)
+        file.unlink()
+        incomplete = harness_jobs.collect(run, result.stdout)
+        assert incomplete["status"] == "none" and not incomplete["files"], incomplete
+        assert dependency in incomplete["report"], incomplete
+    print(f"{run.name}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
 
 
 def main():
     controller, extension = (Path(arg).resolve() for arg in sys.argv[1:])
     sys.path.insert(0, str(controller / "harness/tests"))
     from lifecycle import Model
+    schema = json.loads((controller / "harness/contracts/v1/attempt-result.schema.json").read_text())
+    Draft202012Validator.check_schema(schema)
+    contract = Draft202012Validator(schema)
 
     with tempfile.TemporaryDirectory(prefix="eureka-cross-repo-") as directory, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.errors = []
@@ -99,7 +120,16 @@ def main():
                 ("review", OPEN, OPEN, "reported", "reported"),
                 ("golf", LONG_PROOF, OPEN, "rejected", "none"),
             ):
-                check_run(controller, extension, Path(directory) / workflow, server, workflow, source, candidate, verdict, web_status)
+                job = {"workflow": workflow, "lean": source, "theorems": ["demo"]}
+                check_run(controller, extension, Path(directory) / workflow, server, job,
+                          {TARGET: candidate}, verdict, web_status, contract)
+            primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
+            basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
+            original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
+            project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
+                       "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
+            check_run(controller, extension, Path(directory) / "multi-file", server, project,
+                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified", contract)
         finally:
             server.shutdown()
             thread.join()

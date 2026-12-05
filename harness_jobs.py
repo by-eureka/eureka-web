@@ -326,14 +326,46 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_RESULT_FILE else text[:MAX_RESULT_FILE] + "\n-- [cut: the file is longer than is kept here]\n"
 
 
-def declared(pool: Path) -> list[str]:
+def declared(pool: Path, winner: Path | None = None) -> list[str]:
     """The run's proof paths, primary first (for a refutation, its generated solution file)."""
-    manifest = pool / "source/proof-files.json"
-    try:
-        paths = json.loads(manifest.read_text())
-        return [p for p in paths if isinstance(p, str)] or [SINGLE]
-    except (OSError, ValueError):
-        return [SINGLE]
+    paths = None
+    projects = [pool / "source"]
+    if winner is not None:
+        projects.append(winner)
+    for project in projects:
+        try:
+            names = json.loads((project / "proof-files.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue  # Legacy single-file runs have no manifest.
+        except (OSError, ValueError) as error:
+            raise JobError("Could not read proof-files.json.") from error
+        if not isinstance(names, list) or not names or not all(
+            isinstance(p, str) and p.endswith(".lean") and not any(part in ("", ".", "..") for part in p.split("/"))
+            for p in names
+        ) or len(set(names)) != len(names):
+            raise JobError("Invalid proof paths in proof-files.json.")
+        if paths is not None and paths != names:
+            raise JobError("The source and winner disagree on proof-files.json.")
+        paths = names
+    return paths or [SINGLE]
+
+
+def winner_files(project: Path, paths: list[str]) -> list[dict]:
+    """Deliver all verified sources with their original characters and line endings."""
+    files = []
+    for path in paths:
+        file = project / path
+        if not file.is_file():
+            raise JobError(f"The verified project is missing {path}.")
+        try:
+            with file.open(encoding="utf-8", newline="") as stream:
+                text = stream.read(MAX_RESULT_FILE + 1)
+        except (OSError, UnicodeError) as error:
+            raise JobError(f"Could not read the verified source {path}.") from error
+        if len(text) > MAX_RESULT_FILE:
+            raise JobError(f"The verified source {path} exceeds the Web delivery limit of {MAX_RESULT_FILE:,} characters.")
+        files.append({"path": path, "content": text})
+    return files
 
 
 def read_candidate(candidate, paths: list[str]) -> list[dict]:
@@ -361,14 +393,15 @@ def collect(out: Path, log: str) -> dict:
     last words when there are any, so an unfinished run is not empty-handed."""
     pools = sorted((out / "store").glob("pool-*"))
     pool = pools[0] if pools else None
-    paths = declared(pool) if pool else [SINGLE]
+    paths = [SINGLE]
     if pool:
-        winners = sorted(pool.glob("results/**/winner/project"))
-        for winner in winners:
-            files = [{"path": p, "content": _clip((winner / p).read_text(errors="replace"))}
-                     for p in paths if (winner / p).is_file()]
-            if files:
+        try:
+            for winner in sorted(pool.glob("results/**/winner/project")):
+                files = winner_files(winner, declared(pool, winner))
                 return {"status": "verified", "files": files, "report": lead_note(pool)}
+            paths = declared(pool)
+        except JobError as error:
+            return {"status": "none", "files": [], "report": str(error)}
     reports = []
     for line in log.splitlines():
         if line.startswith("REPORT "):

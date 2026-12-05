@@ -8,7 +8,7 @@ async function main() {
   const { TraceReader } = require(path.join(extension, 'dist/src/trace'));
   const { readArtifact } = require(path.join(extension, 'dist/src/paths'));
   const { candidateReceipt, checkCandidateReceipt } = require(path.join(extension, 'dist/src/candidate'));
-  const web = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const { paths, result: web } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const trace = path.join(run, 'trace.jsonl');
   const size = fs.statSync(trace).size;
   const reader = new TraceReader(trace);
@@ -22,11 +22,16 @@ async function main() {
   const agent = reader.agents.get(id);
   assert.ok(agent, id);
   assert.equal(agent.status, verdict);
-  const text = await readArtifact(run, agent.candidate);
-  const sources = [{ file: 'Proofs/Solution.lean', text }];
-  assert.deepEqual(web.files, [{ path: sources[0].file, content: text }]);
+  const sources = await Promise.all(paths.map(async file => {
+    const artifact = paths.length === 1 ? agent.candidate : path.join(agent.candidate, file);
+    return { file, text: await readArtifact(run, artifact) };
+  }));
+  assert.deepEqual(web.files, sources.map(({ file, text }) => ({ path: file, content: text })));
   const receipt = candidateReceipt(agent.status, sources);
   assert.equal(checkCandidateReceipt(receipt, sources), web.status === 'verified');
+  if (sources.length > 1) {
+    assert.throws(() => checkCandidateReceipt(receipt, sources.slice(0, 1)), /changed after capture/i);
+  }
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

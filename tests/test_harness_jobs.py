@@ -161,6 +161,66 @@ class Results(unittest.TestCase):
         result = hj.collect(self.out, "")
         self.assertEqual([f["path"] for f in result["files"]], ["A/Main.lean", "A/Basic.lean"])
 
+    def test_missing_dependency_does_not_return_a_verified_project(self):
+        (self.pool / "source/proof-files.json").write_text(json.dumps(["A/Main.lean", "A/Basic.lean"]))
+        winner = self.pool / "results/task/winner/project/A"
+        winner.mkdir(parents=True)
+        (winner / "Main.lean").write_text("import A.Basic\n" + DONE)
+        result = hj.collect(self.out, "")
+        self.assertEqual((result["status"], result["files"]), ("none", []))
+        self.assertIn("A/Basic.lean", result["report"])
+
+    def test_winner_preserves_exact_source_up_to_the_delivery_limit(self):
+        winner = self.pool / "results/task/winner/project/Proofs"
+        winner.mkdir(parents=True)
+        source = "α" * (hj.MAX_RESULT_FILE - 2) + "\r\n"
+        (winner / "Solution.lean").write_bytes(source.encode("utf-8"))
+        result = hj.collect(self.out, "")
+        self.assertEqual(result["status"], "verified")
+        self.assertTrue(result["files"][0]["content"] == source, "verified source changed on delivery")
+        (winner / "Solution.lean").write_bytes((source + "x").encode("utf-8"))
+        result = hj.collect(self.out, "")
+        self.assertEqual((result["status"], result["files"]), ("none", []))
+        self.assertIn("Proofs/Solution.lean", result["report"])
+        self.assertIn(f"{hj.MAX_RESULT_FILE:,}", result["report"])
+
+    def test_unreadable_winner_source_does_not_return_substituted_text(self):
+        winner = self.pool / "results/task/winner/project/Proofs"
+        winner.mkdir(parents=True)
+        (winner / "Solution.lean").write_bytes(b"-- comment\xff\n")
+        result = hj.collect(self.out, "")
+        self.assertEqual((result["status"], result["files"]), ("none", []))
+        self.assertIn("Proofs/Solution.lean", result["report"])
+
+    def test_corrupt_manifest_does_not_certify_the_single_file_wrapper(self):
+        winner = self.pool / "results/task/winner/project/Proofs"
+        winner.mkdir(parents=True)
+        (winner / "Solution.lean").write_text("import A.Basic\n")
+        for raw in ("{", "[]", '"not a file list"', '["A/Basic.lean", null]'):
+            with self.subTest(raw=raw):
+                (self.pool / "source/proof-files.json").write_text(raw)
+                result = hj.collect(self.out, "")
+                self.assertEqual((result["status"], result["files"]), ("none", []))
+                self.assertIn("proof-files.json", result["report"])
+
+    def test_winner_manifest_recovers_order_when_the_source_manifest_is_missing(self):
+        winner = self.pool / "results/task/winner/project"
+        (winner / "A").mkdir(parents=True)
+        (winner / "Proofs").mkdir()
+        (winner / "Proofs/Solution.lean").write_text("import A.Main\n")
+        paths = ["A/Main.lean", "A/Basic.lean"]
+        (winner / "proof-files.json").write_text(json.dumps(paths))
+        (winner / paths[0]).write_text("import A.Basic\n")
+        (winner / paths[1]).write_text(DONE)
+        result = hj.collect(self.out, "")
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["files"], [{"path": paths[0], "content": "import A.Basic\n"},
+                                          {"path": paths[1], "content": DONE}])
+        (self.pool / "source/proof-files.json").write_text(json.dumps(["Proofs/Solution.lean"]))
+        result = hj.collect(self.out, "")
+        self.assertEqual((result["status"], result["files"]), ("none", []))
+        self.assertIn("proof-files.json", result["report"])
+
     def test_report_with_its_candidate(self):
         arts = self.attempt(note="Two declarations drafted.", candidate=None)
         (arts / "candidate.lean").write_text("theorem drafted : 2 = 2 := rfl")

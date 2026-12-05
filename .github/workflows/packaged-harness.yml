@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '75a95b2b1fd3a27f39826cb92466ec2069a8e756' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'bb017c0ee620fdf5680193c8caf0ac73230cca7c' }}
           submodules: true
           path: controller
           persist-credentials: false
@@ -73,4 +73,7 @@ jobs:
           docker cp "$container:/opt/beam-project/.lake/packages/." "$HARNESS_PACKAGES/"
       - name: Compare the Web and VS Code views of verified, reported and rejected runs
         working-directory: web
-        run: python3 tests/integration/harness_run.py ../controller ../extension
+        run: |
+          python3 -m venv "$RUNNER_TEMP/contracts"
+          "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
+          "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension
