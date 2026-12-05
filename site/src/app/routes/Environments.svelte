@@ -66,6 +66,7 @@
                         <span class={badge(s.tone)}>{s.label}</span>
                     </div>
                     <p class="mt-1 text-sm text-zinc-400">{e.description}</p>
+                    <a href={href("doc", { slug: `environments/${e.name}` })} class="mt-1 text-xs text-sky-300 underline">Version guide and Docker image</a>
                     <p class="mt-2 font-mono text-xs text-zinc-300" title={describeEnvironment(e)}>{describeEnvironment(e)}</p>
                     <!-- Contents: what the image was recorded to contain -->
                     <section class="mt-3 rounded-md border border-white/10 bg-zinc-950/40 p-2.5" aria-label="Contents of {e.name}">

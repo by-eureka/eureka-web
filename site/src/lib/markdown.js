@@ -84,7 +84,13 @@ export function renderMarkdown(source, options = {}) {
             while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++]);
             i++; // closing fence
             const lang = fence[1] ? ` data-lang="${escapeHtml(fence[1])}"` : "";
-            out.push(`<pre${lang}><code>${escapeHtml(code.join("\n"))}</code></pre>`);
+            const block = `<pre${lang}><code>${escapeHtml(code.join("\n"))}</code></pre>`;
+            if (opts.copyable) {
+                const name = { bash: "Shell", sh: "Shell", lean: "Lean", python: "Python", json: "JSON" }[fence[1]] ?? fence[1];
+                out.push(`<div class="doc-code"><div class="doc-code-bar"><span>${escapeHtml(name || "Code")}</span><button type="button" data-doc-copy aria-live="polite">Copy</button></div>${block}</div>`);
+            } else {
+                out.push(block);
+            }
             continue;
         }
 
@@ -179,11 +185,11 @@ export function renderMarkdown(source, options = {}) {
 export function outline(source) {
     const out = [];
     let inFence = false;
-    for (const line of String(source ?? "").split("\n")) {
+    for (const [lineNumber, line] of String(source ?? "").split("\n").entries()) {
         if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
         if (inFence) continue;
         const m = line.match(/^(#{1,6})\s+(.*)$/);
-        if (m) out.push({ level: m[1].length, text: m[2].replace(/`/g, ""), id: slugify(m[2]) });
+        if (m) out.push({ level: m[1].length, text: m[2].replace(/`/g, ""), id: slugify(m[2]), lineNumber });
     }
     return out;
 }

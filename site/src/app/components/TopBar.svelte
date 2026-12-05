@@ -35,7 +35,7 @@
         <span class="hidden text-zinc-700 sm:inline" aria-hidden="true">/</span>
         <span class="hidden text-sm font-medium text-zinc-200 sm:inline" aria-current="page">{crumb}</span>
 
-        <ul class="ml-3 hidden items-center gap-0.5 md:flex">
+        <ul class="ml-3 hidden items-center gap-0.5 xl:flex">
             {#each NAV as [name, label, names]}
                 <li>
                     <a href={href(name)} aria-current={current(names) ? "page" : undefined}
@@ -50,12 +50,14 @@
                     <span class="size-1.5 rounded-full bg-emerald-400" aria-hidden="true"></span>{prefs.environment}
                 </a>
             {/if}
-            <button type="button" onclick={onpalette} class="{btn} hidden h-7 gap-2 border-white/10 text-xs text-zinc-400 sm:inline-flex" title="Command palette">
+            <div class="hidden items-center gap-1.5 sm:flex">
+            <button type="button" onclick={onpalette} class="{btn} h-7 gap-2 border-white/10 text-xs text-zinc-400" title="Command palette">
                 Jump to… <span class={kbd}>⌘K</span>
             </button>
-            <button type="button" onclick={onshortcuts} class="{icon} hidden sm:inline-flex" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+            <button type="button" onclick={onshortcuts} class={icon} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
                 <span class="font-mono text-sm">?</span>
             </button>
+            </div>
             <ThemeToggle />
             {#if auth.session}
                 <Menu label="Account" align="right" width="w-56">
@@ -72,7 +74,7 @@
             {:else if auth.session === null}
                 <a href={signInHref} onclick={rememberReturn} class="inline-flex h-7 items-center rounded-md bg-white px-3 text-xs font-semibold text-zinc-900 transition hover:bg-zinc-200 {focus}">Sign in</a>
             {/if}
-            <div class="md:hidden">
+            <div class="xl:hidden">
                 <Menu label="Pages" align="right" width="w-56">
                     {#snippet trigger({ open })}
                         <button type="button" class={icon} aria-label="Pages" aria-expanded={open}>

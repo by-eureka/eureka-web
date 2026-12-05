@@ -1,0 +1,51 @@
+# Use the workbench and prover
+
+Use **Check** when you have Lean code and want diagnostics. Use **Prove with Eureka** when you want an agent to work on a theorem, improve a proof or propose a formalization. An interactive check and a prover job have separate histories.
+
+## Check a theorem
+
+1. [Sign in with TACC](https://by-eureka.org/app/signin) and open the [workbench](https://by-eureka.org/app/). If prompted, choose **Just show me the editor**.
+2. Pick an available environment that matches your file. The [environment catalog](https://by-eureka.org/app/environments) lists compilers, libraries and imports.
+3. Paste the example below and choose **Check**. It should succeed. Change `2` to `3` and check again to see the diagnostic at the failing line.
+
+```lean
+example : 1 + 1 = 2 := by decide
+```
+
+A file containing `sorry` can elaborate while still containing unfinished declarations. To check a proposed solution against a separate statement, use the Engine proof verification tool. [Engine tool guides](https://by-eureka.org/app/docs) · [Your tool runs](https://by-eureka.org/app/runs)
+
+## Submit a prover job
+
+1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.
+2. Check the serving status. If you need your own model, choose **Choose your model**, enter a gateway, model ID and API key, and wait for the connection check. The gateway must support the Responses API. A model key pays for prover work. An [Engine API key](https://by-eureka.org/app/api) is for calling Lean tools from a script.
+3. Choose a proof workflow and paste the file below. Select `add_zero_demo` as the theorem and submit. The form shows the harness toolchain used for jobs.
+4. Open the job from the list. Follow the agents, file versions and timeline. The finished job shows the proof or report, along with the files it produced.
+
+```lean
+import Mathlib
+
+theorem add_zero_demo (n : Nat) : n + 0 = n := by sorry
+```
+
+| If your input is… | Choose a workflow |
+| --- | --- |
+| A theorem with missing proof steps | `autoprove`, `prove` or `checkpoint`. Use `disprove` for a search for a refutation. |
+| An existing proof to shorten or reorganize | `golf` or `refactor`. Supply a proof that already checks. |
+| Informal text, a paper or a proposed statement | `draft`, `formalize` or `autoformalize`. Review the proposed Lean against the source. |
+| Code to inspect or explain | `review`, `diagnose` or `learn`. Read the report. |
+
+## Read the result
+
+**Verified** means the independent verifier accepted the submitted candidate against the supplied statements. **Reported** means there is a report, draft or inconclusive result to inspect. **Failed** and **Cancelled** jobs can still have a saved candidate. Check its status before reusing it. [Your proofs](https://by-eureka.org/app/proofs)
+
+## Review project changes
+
+Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. If someone edited the same file after you opened it, reload and reconcile the changes before saving.
+
+Select a declaration, passage or file and choose **Ask Eureka** in the workbench. The job starts from the project revision you saw. Its edits go to a thread branch. Open **Review** to compare the suggestion with the current project, inspect any changed statement, and choose which changes to accept. Accepting writes a new commit. If the project owner enables automatic acceptance, qualifying verified proofs and golfs can be committed when the affected files still match.
+
+For a paper, add it under **Sources**, select a passage and choose **Formalize this**. Check that the proposed statement expresses the passage before accepting it. Project history lets you inspect earlier versions and restore one as a new commit.
+
+## Get help
+
+If a job waits, check your approval, model settings and [service status](https://by-eureka.org/app/status). To report a problem, include the page, the step you tried and the result you saw. The landing page lists the project contacts. [Contact Eureka](https://by-eureka.org/#contact-title)

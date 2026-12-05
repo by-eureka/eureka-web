@@ -55,9 +55,9 @@
 .prose-docs thead th { text-align: left; font-weight: 600; color: var(--color-zinc-200); padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 12%, transparent); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; }
 .prose-docs tbody td { padding: 0.5rem 0.75rem; border-bottom: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); vertical-align: top; }
 .prose-docs details.collapsible { margin: 0.5rem 0; border: 1px solid color-mix(in oklab, var(--color-white) 8%, transparent); border-radius: 0.5rem; background: color-mix(in oklab, var(--color-white) 2%, transparent); }
-.prose-docs details.collapsible > summary { cursor: pointer; padding: 0.6rem 0.9rem; font-size: 0.875rem; color: var(--color-zinc-200); list-style: none; display: flex; gap: 0.5rem; align-items: baseline; }
+.prose-docs details.collapsible > summary { cursor: pointer; padding: 0.6rem 0.9rem; font-size: 0.875rem; color: var(--color-zinc-200); list-style: none; display: block; overflow-wrap: anywhere; }
 .prose-docs details.collapsible > summary::-webkit-details-marker { display: none; }
-.prose-docs details.collapsible > summary::before { content: "▸"; color: var(--color-zinc-500); font-size: 0.75rem; flex: none; }
+.prose-docs details.collapsible > summary::before { content: "▸"; color: var(--color-zinc-500); font-size: 0.75rem; margin-inline-end: 0.5rem; }
 .prose-docs details.collapsible[open] > summary::before { content: "▾"; }
 .prose-docs details.collapsible > div { padding: 0 0.9rem 0.6rem; border-top: 1px solid color-mix(in oklab, var(--color-white) 6%, transparent); font-size: 0.875rem; }
 .prose-docs details.collapsible > div > :first-child { margin-top: 0.6rem; }
@@ -86,3 +86,11 @@
 
 /* Keyboard focus for rows/cards acting as links */
 .wb-row-link:focus-visible { outline: 2px solid var(--color-sky-400); outline-offset: -2px; }
+
+/* Documentation examples retain their indentation and scroll independently on small screens. */
+.prose-docs .doc-code { margin: 1rem 0; border: 1px solid color-mix(in oklab, var(--color-white) 12%, transparent); border-radius: .625rem; overflow: hidden; }
+.doc-code-bar { display: flex; align-items: center; justify-content: space-between; padding: .35rem .8rem; background: var(--color-zinc-900); color: var(--color-zinc-400); font: 500 .75rem/1.4 var(--font-sans); }
+.doc-code-bar button { padding: .2rem .5rem; border-radius: .25rem; cursor: pointer; }
+.doc-code-bar button:hover, .doc-code-bar button:focus-visible { color: var(--color-white); background: var(--color-zinc-800); }
+.prose-docs .doc-code pre { margin: 0; border: 0; border-radius: 0; padding: .95rem 1rem; }
+.prose-docs td a { overflow-wrap: anywhere; }

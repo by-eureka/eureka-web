@@ -534,6 +534,7 @@
     // Load a request (share link, hand-off from Runs/Docs): tool + body.
     function loadRequest(name, body) {
         if (!tools?.[name]) return false;
+        welcomeOff = true;
         const spec = tools[name];
         toolValues[name] = fromBody(spec, body);
         const content = name === "merge" ? body.documents?.[0] : body.content;
