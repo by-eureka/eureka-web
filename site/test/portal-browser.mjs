@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
+import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
@@ -55,6 +56,7 @@ try {
     await page.route("**/*", route =>
         allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     if (paired) {
+        await checkToolExamples(origin);
         await page.goto(origin + "/app/environments");
         await page.getByRole("heading", { name: environment, exact: true }).waitFor();
         await page.getByText("Core proof contract", { exact: true }).waitFor();

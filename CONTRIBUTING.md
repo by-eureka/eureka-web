@@ -28,13 +28,13 @@ The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks
 
 The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
 
-CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The frontend job requires full coverage for project import expansion in `flatten.js`. Each report includes the remaining gaps.
+CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The frontend job requires full coverage for project import expansion in `flatten.js` and tool request forms in `form.js`. Each report includes the remaining gaps.
 
 ### Check the portal in Chromium
 
 In `site/`, run `npx playwright install chromium`, `npm run build` and `npm run test:browser`. This loads the built site in a fresh profile, searches the local guide with the gateway offline and checks the signed-out experience.
 
-To exercise the catalog and guide reader against Engine, prepare the compiled worker in the [Engine integration fixture](https://github.com/by-eureka/eureka-engine/pull/4). From the Engine checkout, run the following with the path to your Web checkout. Both servers bind to loopback and the browser uses a fresh profile.
+To exercise the catalog and guide reader against Engine, prepare the compiled worker in the [Engine integration fixture](https://github.com/by-eureka/eureka-engine/pull/4). From the Engine checkout, run the following with the path to your Web checkout. Both servers bind to loopback and the browser uses a fresh profile. The test loads the live tool catalog and checks that the Web form can submit and share each advertised example with its published arguments and defaults.
 
 ```sh
 python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site run test:engine
