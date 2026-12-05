@@ -1227,10 +1227,10 @@ def run(job: dict) -> None:
     key_file = None
     if provider == OWN:
         # The person's gateway is checked again now: what its name resolves to can change.
-        problem = safe_endpoint(key.get("base_url") or "")
-        if problem or not key.get("model"):
+        endpoint_error = safe_endpoint(key.get("base_url") or "")
+        if endpoint_error or not key.get("model"):
             local_jobs.discard(job["id"])
-            return finish(job, "failed", f"Error: your model setting cannot be used ({problem or 'no model is set'}); change it under Use your own key")
+            return finish(job, "failed", f"Error: your model setting cannot be used ({endpoint_error or 'no model is set'}); change it under Use your own key")
         # The key goes to the harness through a file only it can read, removed as soon as
         # the run has started (run.sh reads it before backgrounding the harness).
         key_file = key_file_for(base, key["api_key"])
