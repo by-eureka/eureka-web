@@ -38,6 +38,12 @@ To exercise the catalog and guide reader against Engine, prepare the compiled wo
 python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site run test:engine
 ```
 
+### Test signed-in proof submission
+
+From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
+
+Chromium signs in through the Tapis callback, submits a complete proof, a placeholder and a changed theorem, and checks each verdict in the workbench and the account's Runs page. Only the external TACC tenant is simulated. Supabase Auth, Postgres, PostgREST, the gateway, and Lean run locally. The test removes its project and volumes at the end. The test build supplies both `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` for its own project.
+
 The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs these checks with a pinned Engine checkout on a hosted runner. To enable it, register a read-only deploy key on the private Engine repository, store its private half as `ENGINE_READONLY_DEPLOY_KEY` in Web's `engine-integration` environment, and restrict that environment to `main`. Maintain the Engine pin with the other test inputs. Local runs use the checkouts already on disk.
 
 To check a harness change, run `node tests/contracts/harness-workflows.mjs /path/to/eureka` and `python3 tests/contracts/harness_jobs_contract.py /path/to/eureka`. CI uses a pinned harness revision for PRs and checks the current `dev` revision nightly.

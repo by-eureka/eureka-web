@@ -7,7 +7,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     environment: engine-integration
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: 4681baafaa6c16f4c8f87f601790f897c0735a65
+          ref: 1beefffdcdcb2ee3cd14319f88ce1dc8f27d5015
           path: engine
           ssh-key: ${{ secrets.ENGINE_READONLY_DEPLOY_KEY }}
           persist-credentials: false
@@ -30,6 +30,13 @@ jobs:
           npm ci
           npm run build
           npx --no-install playwright install --with-deps chromium
+      - name: Install the local Supabase test runner
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --retry 3 https://github.com/supabase/cli/releases/download/v3.5.0/supabase_3.5.0_linux_amd64.tar.gz -o supabase.tar.gz
+          echo 'bde26c74b368a8f564e931fd2094c1549405ed62e047e42238eb8e38a9fa869c  supabase.tar.gz' | sha256sum --check -
+          tar -xzf supabase.tar.gz supabase
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Build the pinned Lean worker
         working-directory: engine/lean
         run: |
@@ -42,3 +49,6 @@ jobs:
         run: |
           python3 -m unittest tests.integration.proof_contract -v
           python3 -m tests.integration.core_gateway npm --prefix ../web/site run test:engine
+      - name: Sign in and verify proofs through the built workbench
+        working-directory: web
+        run: python3 tests/integration/signed_in.py ../engine

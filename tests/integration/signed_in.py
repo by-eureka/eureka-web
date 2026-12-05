@@ -1,0 +1,130 @@
+"""Run the built workbench and Engine with a disposable Supabase project and a local TACC tenant.
+
+Usage: python3 tests/integration/signed_in.py /path/to/eureka-engine
+Requires Docker, supabase 3.5.0, the built Engine worker and the portal's locked npm dependencies.
+"""
+from contextlib import ExitStack, contextmanager
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from tapis_provider import test_tenant
+
+WEB = Path(__file__).resolve().parents[2]
+SITE = WEB / "site"
+SCHEMAS = ("schema", "schema-byok", "schema-live", "schema-workflows", "schema-models", "schema-engine",
+           "schema-workbench", "schema-projects", "schema-collaboration", "schema-repos", "schema-tapis",
+           "schema-lockdown")
+
+
+def ports(count):
+    with ExitStack() as stack:
+        sockets = [stack.enter_context(socket.socket()) for _ in range(count)]
+        for sock in sockets:
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+
+
+@contextmanager
+def local_supabase(root, portal_origin):
+    project = "eureka-test-" + uuid4().hex[:12]
+    api, db, shadow = ports(3)
+    folder = root / "supabase"
+    migrations = folder / "migrations"
+    migrations.mkdir(parents=True)
+    for i, name in enumerate(SCHEMAS, 1):
+        shutil.copyfile(WEB / (name + ".sql"), migrations / f"20200101{i:06d}_{name}.sql")
+    (folder / "config.jsonc").write_text(json.dumps({
+        "project_id": project, "api": {"port": api},
+        "db": {"port": db, "shadow_port": shadow, "major_version": 17, "seed": {"enabled": False}},
+        "auth": {"site_url": portal_origin, "enable_signup": False, "hook": {"custom_access_token": {
+            "enabled": True, "uri": "pg-functions://postgres/public/tacc_access_token_hook"}}},
+    }))
+    cli = ["supabase", "--workdir", str(root)]
+    if subprocess.check_output(["supabase", "--version"], text=True).strip() != "3.5.0":
+        raise RuntimeError("Use Supabase CLI 3.5.0 for this test.")
+    subprocess.run(["docker", "network", "create", "--opt", "com.docker.network.bridge.host_binding_ipv4=127.0.0.1",
+                    project], check=True, stdout=subprocess.DEVNULL)
+    try:
+        # The CLI's successful startup report includes credentials. Read only the local status JSON.
+        subprocess.run([*cli, "start", "--network-id", project, "-x",
+                        "realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor"],
+                       check=True, stdout=subprocess.DEVNULL)
+        settings = json.loads(subprocess.check_output([*cli, "status", "-o", "json"], text=True))
+        if settings["API_URL"] != f"http://127.0.0.1:{api}":
+            raise RuntimeError("Unexpected API address for the local Supabase project.")
+        yield settings
+    finally:
+        try:
+            subprocess.run([*cli, "stop", "--project-id", project, "--no-backup"], check=True, stdout=subprocess.DEVNULL)
+        finally:
+            subprocess.run(["docker", "network", "rm", project], check=True, stdout=subprocess.DEVNULL)
+
+
+@contextmanager
+def sign_in_server(root, port, env):
+    with (root / "signin.log").open("w") as log:
+        process = subprocess.Popen([sys.executable, str(WEB / "tapis_auth.py")], env=env, stdout=log, stderr=log)
+    try:
+        deadline = time.monotonic() + 15
+        while process.poll() is None and time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise RuntimeError("The local Tapis sign-in service did not start.")
+        yield
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def signed_in(root, settings, portal_port, auth_port, core_gateway, environment):
+    portal = f"http://127.0.0.1:{portal_port}"
+    api = settings["API_URL"]
+    if urlsplit(api).hostname != "127.0.0.1":
+        raise ValueError("Use a disposable loopback Supabase project.")
+    service_key = root / "service-key"
+    service_key.write_text(settings["SECRET_KEY"])
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "CHROME_BIN") if key in os.environ}
+    build = root / "site"
+    subprocess.run(["npm", "run", "build", "--", "--outDir", str(build)], cwd=SITE, check=True,
+                   env={**env, "VITE_SUPABASE_URL": api, "VITE_SUPABASE_PUBLISHABLE_KEY": settings["PUBLISHABLE_KEY"]})
+    with test_tenant(portal + "/auth/tapis/callback") as (tenant, client):
+        client_path = root / "client"
+        client_path.write_text(json.dumps(client))
+        auth_env = {**env, "PUBLIC_URL": portal, "TAPIS_BASE": tenant, "AUTH_PORT": str(auth_port),
+                    "TAPIS_CLIENT_FILE": str(client_path), "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(service_key)}
+        with sign_in_server(root, auth_port, auth_env), core_gateway(
+                supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"], service_key_file=service_key) as gateway:
+            subprocess.run(["node", "test/portal-browser.mjs", "--signed-in"], cwd=SITE, check=True,
+                           env={**env, "EUREKA_ENGINE_URL": gateway, "EUREKA_ENGINE_ENVIRONMENT": environment,
+                                "EUREKA_TEST_DIST": str(build), "EUREKA_PORTAL_PORT": str(portal_port),
+                                "EUREKA_TEST_SUPABASE": api, "EUREKA_TEST_TENANT": tenant,
+                                "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}"})
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+    from tests.integration.core_gateway import core_gateway, ENVIRONMENT
+    portal_port, auth_port = ports(2)
+    with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
+        root = Path(temp)
+        with local_supabase(root, f"http://127.0.0.1:{portal_port}") as settings:
+            signed_in(root, settings, portal_port, auth_port, core_gateway, ENVIRONMENT)

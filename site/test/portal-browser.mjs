@@ -2,18 +2,23 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { preview } from "vite";
+import { verifySignedInProofs } from "./workbench-proof.mjs";
 
-const paired = process.argv.includes("--engine");
+const signedIn = process.argv.includes("--signed-in");
+const paired = signedIn || process.argv.includes("--engine");
 const gateway = process.env.EUREKA_ENGINE_URL;
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
 if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
     throw new Error("Run the paired test with the Engine core_gateway fixture.");
 }
+const proxy = paired ? { "/v1/": gateway, "/api/v1/": gateway } : {};
+if (signedIn) proxy["/auth/tapis/"] = process.env.EUREKA_TEST_SIGNIN;
 const server = await preview({
     root: fileURLToPath(new URL("../", import.meta.url)),
+    build: { outDir: process.env.EUREKA_TEST_DIST || "dist" },
     preview: {
-        host: "127.0.0.1", port: 0, open: false,
-        proxy: paired ? { "/v1/": gateway, "/api/v1/": gateway } : {},
+        host: "127.0.0.1", port: Number(process.env.EUREKA_PORTAL_PORT || 0), strictPort: true, open: false,
+        proxy,
     },
     plugins: [{
         name: "local-portal-routes",
@@ -35,8 +40,15 @@ try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block" });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
+    const allowed = new Set([origin]);
+    if (signedIn) {
+        for (const url of [process.env.EUREKA_TEST_SUPABASE, process.env.EUREKA_TEST_TENANT]) {
+            if (new URL(url).hostname !== "127.0.0.1") throw new Error("Expected loopback fixture");
+            allowed.add(url);
+        }
+    }
     await page.route("**/*", route =>
-        new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+        allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     if (paired) {
         await page.goto(origin + "/app/environments");
         await page.getByRole("heading", { name: environment, exact: true }).waitFor();
@@ -64,7 +76,9 @@ try {
     await page.getByRole("heading", { name: "Sign in to use Eureka", exact: true }).waitFor();
     const signIn = page.getByRole("link", { name: "Sign in with TACC", exact: true });
     assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
+    if (signedIn) await verifySignedInProofs(page, origin, environment);
     assert.deepEqual(errors, []);
+    if (signedIn) console.log("Passed signed-in proof submission, verdict display and account history");
     console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
 } finally {
     try { await browser?.close(); } finally { await server.close(); }
