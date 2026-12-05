@@ -14,11 +14,16 @@ export async function verifySignedInProofs(page, origin, environment) {
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "Check", exact: true }).waitFor();
 
+    const longProof = '/- ' + '∀'.repeat(60000) + ' -/\n' + good;
     const expected = new Map();
-    for (const [content, okay] of [[good, true], [formal, false], ["theorem portal_proof : True := trivial", false]]) {
-        const share = encodeShare("verify_proof", { environment, formal_statement: formal, content });
+    for (const [content, okay] of [[good, true], [formal, false], ["theorem portal_proof : True := trivial", false], [longProof, true]]) {
+        const share = encodeShare("verify_proof", { environment, formal_statement: formal, content: content === longProof ? good : content });
         // Workbench imports shared requests when opening the page, including its proof editor and options.
         await page.goto(origin + "/app/" + share.replace("#", "?"));
+        if (content === longProof) {
+            // Enter large source in the editor, keeping it out of the URL.
+            await page.getByRole("textbox", { name: "Lean source", exact: true }).fill(content);
+        }
         const reply = page.waitForResponse(r => r.url() === verify && r.request().method() === "POST");
         await page.getByRole("button", { name: "Run verify_proof", exact: true }).click();
         const response = await reply;
@@ -32,11 +37,11 @@ export async function verifySignedInProofs(page, origin, environment) {
         assert.deepEqual(result.failed_declarations, okay ? [] : ["portal_proof"]);
         assert.equal(result.info.environment, environment);
         assert.match(result.info.request_id, /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
-        expected.set(result.info.request_id, okay);
+        expected.set(result.info.request_id, { okay, content });
         const status = page.getByRole("status").filter({ hasText: "okay: " + okay }).filter({ hasText: result.info.request_id.slice(0, 8) });
         await status.waitFor();
     }
-    assert.equal(expected.size, 3);
+    assert.equal(expected.size, 4);
     // History writes are asynchronous. A fresh page load also works when realtime is disabled.
     await page.goto(origin + "/app/runs");
     const runLinks = page.getByRole("table").getByRole("link", { name: "Open →" });
@@ -56,10 +61,27 @@ export async function verifySignedInProofs(page, origin, environment) {
     const records = JSON.parse(await readFile(await exported.path(), "utf8"));
     assert.deepEqual(records.map(row => row.request_id).sort(), [...expected.keys()].sort());
     for (const row of records) {
-        assert.equal(row.okay, expected.get(row.request_id));
+        const { okay, content } = expected.get(row.request_id);
+        assert.equal(row.okay, okay);
+        assert.equal(row.truncated, content === longProof);
+        if (row.truncated) {
+            const match = /^(.*)… \[(\d+) more characters\]$/s.exec(row.request.content);
+            assert.ok(match, "History export includes a positive omitted-character count");
+            assert.ok(match[1].length > 0 && content.startsWith(match[1]));
+            assert.equal(Number(match[2]), content.length - match[1].length);
+            assert.ok(Number(match[2]) > 0);
+            assert.equal(row.request.formal_statement, formal);
+            const asciiJson = JSON.stringify(row.request).replace(/[^\x00-\x7F]/g, ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"));
+            assert.ok(asciiJson.length <= 256 * 1024, "Exported request fits the history budget");
+        } else {
+            assert.equal(row.request.content, content);
+        }
         assert.equal(row.source, "web");
         assert.equal(row.tool, "verify_proof");
         assert.equal(row.environment, environment);
         await page.locator(`a[href="/app/runs/${row.id}"]`).waitFor();
     }
+    const truncated = records.find(row => row.truncated);
+    await page.locator(`a[href="/app/runs/${truncated.id}"]`).click();
+    await page.getByText("The stored request or response was cut down to fit", { exact: false }).waitFor();
 }
