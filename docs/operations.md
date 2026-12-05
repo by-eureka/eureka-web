@@ -8,7 +8,7 @@ On the Linux service host you need Node and npm, Python, Git, Caddy, cloudflared
 ./start.sh
 ```
 
-The script builds `site/dist/` and starts each missing service. Check `logs/worker.log` and the signed-in [Status page](https://by-eureka.org/app/status) for the harness revision, model availability and sandbox backend. The separate Engine gateway must already be running for interactive Lean checks. To rebuild only the site, run `(cd site && npm run build)`. To stop the services started here, run `./stop.sh`. Active harness processes run independently and the worker resumes tracking them after a restart.
+The script builds `site/dist/` and starts each missing service. Check `logs/worker.log` and the signed-in [Status page](https://by-eureka.org/app/status) for the harness revision, model availability and sandbox backend. The separate Engine gateway must already be running for interactive Lean checks. To rebuild only the site, run `(cd site && npm run build)`. To stop the services started here, run `./stop.sh`. Active harness processes run independently and the worker resumes tracking them after a restart. Keep the job’s run directory when restarting the worker. It contains the stop reason, submitted files and any independently verified proof that still needs to reach the job row.
 
 ## Configure a service host
 

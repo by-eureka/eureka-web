@@ -101,6 +101,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1308,7 +1309,7 @@ def sources_of(base: Path) -> dict:
         return {}
 
 
-def wait(job: dict, out: Path) -> None:
+def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
     """Wait for the harness run in `out` to exit, then write back its result and usage."""
     pid = int((out / "pid").read_text())
     provider, model = job.get("provider") or "vista", job.get("model")
@@ -1321,7 +1322,19 @@ def wait(job: dict, out: Path) -> None:
     launched = (out / "pid").stat().st_mtime
     deadline = started + JOB_TIMEOUT
     trace = new_trace_state(sources_of(out.parent))
-    stopped = ""
+    stop_record = out.parent / "stop.json"
+    cancelled = bool(job.get("cancel_requested_at"))
+    stopped = "stopped by you" if cancelled else ""
+    try:
+        saved_stop = json.loads(stop_record.read_text())
+        if not (isinstance(saved_stop, dict) and isinstance(saved_stop.get("reason"), str)
+                and isinstance(saved_stop.get("cancelled"), bool)):
+            raise ValueError("invalid stop record")
+        stopped, cancelled = saved_stop["reason"], saved_stop["cancelled"]
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        print("job", job["id"], "could not read stop reason:", error, flush=True)
     budget_checked = 0.0
     last_progress = None
 
@@ -1338,7 +1351,6 @@ def wait(job: dict, out: Path) -> None:
             print("job", job["id"], "live update failed:", error, flush=True)
 
     cancel_checked = 0.0
-    cancelled = False
     before = user_spent(job["user_id"]) if on_service else 0.0
     try:
         while alive(pid, launched):
@@ -1348,16 +1360,15 @@ def wait(job: dict, out: Path) -> None:
             if on_service:
                 live_cost[job["id"]] = spent
                 live_users[(job["user_id"], job["id"])] = spent
-            if time.time() - cancel_checked >= 10:
+            if not stopped and time.time() - cancel_checked >= 10:
                 cancel_checked = time.time()
                 try:
                     row = api("GET", f"?id=eq.{job['id']}&select=cancel_requested_at")
                     if row and row[0].get("cancel_requested_at"):
-                        cancelled = True
-                        stopped = "stopped by you"
+                        stopped, cancelled = "stopped by you", True
                 except Exception as error:
                     print("job", job["id"], "cancel check failed:", error, flush=True)
-            if cancelled:
+            if stopped:
                 pass
             elif time.time() > deadline:
                 stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
@@ -1379,6 +1390,10 @@ def wait(job: dict, out: Path) -> None:
                 elif row and float(row["spent_usd"]) + spent >= float(row["spend_limit_usd"]):
                     stopped = f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached{note}"
             if stopped:
+                try:
+                    write_private(stop_record, json.dumps({"reason": stopped, "cancelled": cancelled}))
+                except OSError as error:
+                    print("job", job["id"], "could not save stop reason:", error, flush=True)
                 print("job", job["id"], stopped, flush=True)
                 subprocess.run([EUREKA / "scripts/stop.sh", out], capture_output=True)
                 while alive(pid, launched):
@@ -1394,8 +1409,8 @@ def wait(job: dict, out: Path) -> None:
         log = full_log[-20000:]
         if stopped:
             log = (log + "\n" + stopped).strip()
-        if result["status"] == "none" and stopped and trace["submitted"]:
-            files = reverify(job, out, trace)
+        if result["status"] == "none" and trace["submitted"] and (stopped or resuming):
+            files = reverify(job, out, trace, start=bool(stopped))
             if files:
                 result = {"status": "verified", "files": files, "report": result["report"]}
                 log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
@@ -1442,30 +1457,85 @@ def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
 
 
-def reverify(job: dict, out: Path, trace: dict) -> list | None:
-    """A candidate that was submitted but whose verification the harness did not finish (stopped
-    by the user, or out of time) is re-checked with the harness's own reverify.sh against the
-    run's trusted template. Returns the verified files, or None."""
-    pools = sorted((out / "store").glob("pool-*"))
-    if not pools:
-        return None
-    for attempt in sorted(trace["submitted"]):
-        agent = trace["agents"].get(attempt) or {}
-        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
-        candidate = next((p for p in (arts / "candidate", arts / "candidate.lean") if p.exists()), None) if arts else None
-        recheck = out.parent / f"recheck-{attempt}"
-        if not candidate or recheck.exists():
-            continue
-        print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
-        try:
-            subprocess.run([EUREKA / "scripts/reverify.sh", pools[0] / "source", candidate, recheck],
-                           capture_output=True, text=True, timeout=2400, env=harness_env(out.parent))
-        except subprocess.TimeoutExpired:
-            print("job", job["id"], "re-verification timed out", flush=True)
-            continue
-        result = harness_jobs.collect(recheck, "")
+def saved_recheck(recheck: Path) -> tuple[list | None, bool]:
+    """Find a fully published project or a conclusive rejection among previous checks."""
+    rejected = False
+    for folder in (recheck, *sorted(recheck.glob("retry-*"))):
+        result = harness_jobs.collect(folder, "")
         if result["status"] == "verified":
-            return result["files"]
+            return result["files"], False
+        for receipt in folder.glob("store/pool-*/attempts/reverification/result.json"):
+            try:
+                record = json.loads(receipt.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("status") == "rejected":
+                rejected = True
+    return None, rejected
+
+
+def legacy_verifier_running(folder: Path) -> bool:
+    """Find an existing Linux reverify.sh or its controller from before verifier locks."""
+    script = os.fsencode(EUREKA / "scripts/reverify.sh")
+    destination = os.fsencode(folder)
+    store = os.fsencode(folder / "store")
+    for proc in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = proc.read_bytes().rstrip(b"\0").split(b"\0")
+        except OSError:
+            continue
+        if script in args and args[-1] == destination:
+            return True
+        if os.path.basename(args[0]) == b"harness" and (b"--store", store) in zip(args, args[1:]):
+            return True
+    return False
+
+
+def reverify(job: dict, out: Path, trace: dict, *, start: bool = True) -> list | None:
+    """Deliver a published recheck, or independently verify a stopped run's submitted files."""
+    import fcntl  # The verifier runs on a Unix host.
+
+    attempts = {attempt: out.parent / f"recheck-{attempt}" for attempt in sorted(trace["submitted"])}
+    for folder in attempts.values():
+        if folder.is_dir():
+            files, _ = saved_recheck(folder)
+            if files:
+                return files
+    pools = sorted((out / "store").glob("pool-*"))
+    for attempt, recheck in attempts.items():
+        lock = recheck.parent / (recheck.name + ".lock")
+        if not start and not lock.exists() and not recheck.exists() and not legacy_verifier_running(recheck):
+            continue
+        with lock.open("a") as guard:
+            # The script inherits this open file description, so a replacement worker waits
+            # even if the parent dies while Lean is still running.
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            # A verifier launched by an older worker did not inherit this lock.
+            while legacy_verifier_running(recheck):
+                time.sleep(1)
+            files, rejected = saved_recheck(recheck)
+            if files:
+                return files
+            if not start or not pools or rejected:
+                continue
+            agent = trace["agents"].get(attempt) or {}
+            if not agent.get("artifacts"):
+                continue
+            artifacts = Path(agent["artifacts"])
+            candidate = next((p for p in (artifacts / "candidate", artifacts / "candidate.lean") if p.exists()), None)
+            if candidate is None:
+                continue
+            target = recheck / ("retry-" + uuid.uuid4().hex) if recheck.exists() else recheck
+            print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
+            try:
+                subprocess.run([EUREKA / "scripts/reverify.sh", pools[0] / "source", candidate, target],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2400,
+                               env=harness_env(out.parent), pass_fds=(guard.fileno(),))
+            except subprocess.TimeoutExpired:
+                print("job", job["id"], "re-verification timed out", flush=True)
+            result = harness_jobs.collect(target, "")
+            if result["status"] == "verified":
+                return result["files"]
     return None
 
 
@@ -1493,7 +1563,7 @@ def resume(job: dict) -> None:
     print("job", job["id"], "resumed", flush=True)
     if job.get("pool") == "local":
         local_jobs.add(job["id"])
-    wait(job, attempts[-1].parent)
+    wait(job, attempts[-1].parent, resuming=True)
 
 
 def guarded(action, job: dict) -> None:

@@ -19,6 +19,7 @@ WEB = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(WEB))
 import harness_jobs
 import worker
+from harness_resume import restart_before_delivery
 
 TARGET = "Proofs/Solution.lean"
 OPEN = "theorem demo : 1 + 1 = 2 := by sorry\n"
@@ -30,6 +31,7 @@ NOTE = "Reviewed the submitted theorem."
 def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract):
     from lifecycle import call
 
+    job_id = base.parent.name
     template = base / "problem"
     run = base / "run"
     store = run / "store"
@@ -37,6 +39,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     trace = run / "trace.jsonl"
     workflow = job["workflow"]
     built = harness_jobs.build(job, template, controller)
+    (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": workflow}))
     turns = 0
 
     def respond(body):
@@ -62,11 +65,17 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
                "--no-bearer-auth", "--model", "scripted", "--max-turns", "2", "--logprobs=false", *built["args"]]
     if workflow == "golf":
         command.append("--verify-shorter-at-limit")
-    result = subprocess.run(command, cwd=controller, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=420)
+    with subprocess.Popen(command, cwd=controller, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        (run / "pid").write_text(str(process.pid))
+        try:
+            log, _ = process.communicate(timeout=420)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
     assert not server.errors, server.errors
-    assert result.returncode == (2 if verdict == "rejected" else 0), result.stdout
-    assert turns == 2, result.stdout
+    assert process.returncode == (2 if verdict == "rejected" else 0), log
+    assert turns == 2, log
 
     record_path, = store.glob("pool-*/attempts/*/result.json")
     record = json.loads(record_path.read_text())
@@ -81,7 +90,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     winners = list(store.glob("pool-*/results/**/winner/project"))
     assert len(winners) == int(verdict == "verified"), winners
 
-    observed = harness_jobs.collect(run, result.stdout)
+    observed = harness_jobs.collect(run, log)
     assert observed["status"] == web_status, observed
     assert observed["files"] == [{"path": path, "content": text} for path, text in expected.items()], observed
     if workflow == "review":
@@ -97,26 +106,27 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         file = winners[0] / dependency
         file.parent.chmod(0o700)
         file.unlink()
-        incomplete = harness_jobs.collect(run, result.stdout)
+        incomplete = harness_jobs.collect(run, log)
         assert incomplete["status"] == "none" and not incomplete["files"], incomplete
         assert dependency in incomplete["report"], incomplete
     if workflow == "autoprove":
         # The Web worker uses the captured attempt and its original template when it has to
         # recheck a submitted proof. The model is idle and only the fresh verifier can publish.
         assert record["id"] in live["submitted"], live["submitted"]
-        recovered = worker.reverify({"id": base.name}, run, live)
-        assert recovered == observed["files"], recovered
+        winners[0].parent.rename(base / "original-winner")
+        assert harness_jobs.collect(run, log)["status"] == "none"
+        artifacts = Path(live["agents"][record["id"]]["artifacts"])
+        restart_before_delivery(base.parents[2], controller, job_id, artifacts, observed["files"])
         check_dir = base / ("recheck-" + record["id"])
         receipt, = check_dir.glob("store/pool-*/attempts/reverification/result.json")
         verified = json.loads(receipt.read_text())
         schema = json.loads((controller / "harness/contracts/v1/reverification-result.schema.json").read_text())
         Draft202012Validator(schema).validate(verified)
         assert verified["status"] == "verified" and verified["detail"] is None, verified
-        assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == recovered
+        assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == observed["files"]
         assert (receipt.parent / "verification.txt").is_file()
         assert turns == 2 and not server.errors
-        print(f"{base.name}: Web returned {len(recovered)} independently reverified file(s)", flush=True)
-    print(f"{base.name}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
+    print(f"{job_id}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
 
 
 def main():
@@ -140,14 +150,14 @@ def main():
                 ("golf", LONG_PROOF, OPEN, "rejected", "none"),
             ):
                 job = {"workflow": workflow, "lean": source, "theorems": ["demo"]}
-                check_run(controller, extension, Path(directory) / workflow, server, job,
+                check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
                           {TARGET: candidate}, verdict, web_status, contract)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
             project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
                        "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
-            check_run(controller, extension, Path(directory) / "multi-file", server, project,
+            check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
                       {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified", contract)
         finally:
             server.shutdown()

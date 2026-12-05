@@ -304,13 +304,26 @@ class Live(unittest.TestCase):
 
 
 class Alive(unittest.TestCase):
-    def test_grace_for_a_pid_that_has_not_exec_d_yet(self):
-        import time
-        me = os.getpid()  # a python process, not a harness
-        self.assertFalse(worker.alive(me))
-        self.assertTrue(worker.alive(me, time.time()))                       # just launched: still allowed
-        self.assertFalse(worker.alive(me, time.time() - worker.EXEC_GRACE - 1))  # too old to be the launch shell
-        self.assertFalse(worker.alive(2 ** 22 - 1, time.time()))             # no such process
+    def test_grace_for_the_launch_shell_and_exit_of_the_harness(self):
+        from unittest.mock import patch
+        started = 1000
+        with patch.object(worker.time, "time", return_value=started + 2), patch.object(Path, "read_bytes") as cmdline:
+            cmdline.return_value = b"/bin/sh\0run.sh\0"
+            self.assertFalse(worker.alive(123))
+            self.assertTrue(worker.alive(123, started))
+            self.assertFalse(worker.alive(123, started - worker.EXEC_GRACE))
+            cmdline.return_value = b"/opt/eureka/harness\0--store\0/run/store\0"
+            self.assertTrue(worker.alive(123, started - worker.EXEC_GRACE))
+            cmdline.side_effect = FileNotFoundError()
+            self.assertFalse(worker.alive(123, started))
+
+
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "Linux process command lines")
+    def test_self_pid_only_matches_during_the_launch_grace_period(self):
+        self.assertFalse(worker.alive(os.getpid()))
+        self.assertTrue(worker.alive(os.getpid(), time.time()))
+        self.assertFalse(worker.alive(os.getpid(), time.time() - worker.EXEC_GRACE - 1))
 
 
 class Summaries(unittest.TestCase):
