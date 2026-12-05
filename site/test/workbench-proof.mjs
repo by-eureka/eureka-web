@@ -16,7 +16,8 @@ export async function verifySignedInProofs(page, origin, environment) {
 
     const longProof = '/- ' + '∀'.repeat(60000) + ' -/\n' + good;
     const expected = new Map();
-    for (const [content, okay] of [[good, true], [formal, false], ["theorem portal_proof : True := trivial", false], [longProof, true]]) {
+    const submissions = [[good, true], [formal, false], [good, true], ["theorem portal_proof : True := trivial", false], [longProof, true]];
+    for (const [content, okay] of submissions) {
         const share = encodeShare("verify_proof", { environment, formal_statement: formal,
             content: content === longProof ? good : content, use_comparator: content === good });
         // Workbench imports shared requests when opening the page, including its proof editor and options.
@@ -45,10 +46,11 @@ export async function verifySignedInProofs(page, origin, environment) {
             assert.equal(request.use_comparator, true);
             assert.equal(result.comparator.okay, false);
             assert.equal(result.comparator.verdict, "unavailable");
+            assert.equal(result.info.cached_response, false, "A retry must check Comparator availability again");
             await status.getByText("Comparator: unavailable", { exact: true }).waitFor();
         }
     }
-    assert.equal(expected.size, 4);
+    assert.equal(expected.size, submissions.length, "Each submission must have its own history entry");
     // History writes are asynchronous. A fresh page load also works when realtime is disabled.
     await page.goto(origin + "/app/runs");
     const runLinks = page.getByRole("table").getByRole("link", { name: "Open →" });

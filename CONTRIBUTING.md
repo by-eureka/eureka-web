@@ -44,7 +44,12 @@ python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site 
 
 From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Git, Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
 
-Chromium signs in through the Tapis callback, submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It checks each verdict in the workbench, the exported history and the truncation notice on the saved run. It also creates a Git project, saves a file that imports a second module, leaves the second module edited in the workbench, and checks both files against Lean with a valid draft and a broken one. It delays one Git reply while switching tabs, saves the next file, and reloads both committed sources. The external TACC tenant is simulated. The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. The test removes its project and volumes at the end. The test build supplies both `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` for its own project.
+Chromium signs in through the Tapis callback and checks two workflows.
+
+- **Submit a proof.** The workbench submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It repeats the complete proof while Comparator is unavailable and checks that the gateway attempts it again. The browser checks every verdict, finds each submission in the exported history, and opens the truncated run.
+- **Edit a Git project.** The workbench saves a file that imports a second module, leaves that module edited, and checks both files against Lean with a valid draft and a broken one. It delays one Git reply while switching tabs, saves the next file, and reloads both committed sources.
+
+The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. A fixture supplies the external TACC tenant. The build uses the temporary project's `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. The test removes its project and volumes at the end.
 
 The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs these checks with a pinned Engine checkout on a hosted runner. To enable it, register a read-only deploy key on the private Engine repository, store its private half as `ENGINE_READONLY_DEPLOY_KEY` in Web's `engine-integration` environment, and restrict that environment to `main`. Maintain the Engine pin with the other test inputs. Local runs use the checkouts already on disk.
 
