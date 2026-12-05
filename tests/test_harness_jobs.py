@@ -9,6 +9,8 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -59,6 +61,9 @@ class Templates(unittest.TestCase):
             (dict(workflow="draft", lean="import Mathlib\n"), "describe what to formalize"),
             (dict(workflow="disprove", lean=SORRY, theorems=["t", "u"]), "one theorem to disprove"),
             (dict(workflow="nope", lean=SORRY), "unknown workflow"),
+            (dict(workflow="review", lean=" "), "Lean file is empty"),
+            (dict(workflow="checkpoint", lean=SORRY), "name the theorems"),
+            (dict(workflow="review", lean=DONE, spec={"prompt": "p" * (hj.MAX_PROMPT + 1)}), "instructions"),
             (dict(lean=SORRY, theorems=["t"], spec={"paper": {"text": "x"}}), "paper is the informal source"),
         ]:
             with self.assertRaises(hj.JobError) as raised:
@@ -128,6 +133,33 @@ class Templates(unittest.TestCase):
         with self.assertRaises(hj.JobError) as raised:
             self.build(lean="x", theorems=["a"], spec={"files": [{"path": "Ab.lean", "content": "sorry"}, {"path": "AB.lean", "content": ""}]})
         self.assertIn("two files", str(raised.exception))
+
+    def test_project_size_and_explicit_primary(self):
+        def files(count, size):
+            return [{"path": f"Part{i}.lean", "content": "-" * size} for i in range(count)]
+
+        with (patch.object(hj, "MAX_FILES", 3), patch.object(hj, "MAX_FILE", 4),
+              patch.object(hj, "MAX_PROJECT", 8)):
+            for parts, error in [(files(4, 1), "at most"), (files(1, 5), "Part0.lean"), (files(3, 3), "in all")]:
+                with self.subTest(error=error), self.assertRaisesRegex(hj.JobError, error):
+                    self.build(workflow="review", spec={"files": parts})
+            _, built = self.build(workflow="review", spec={"files": files(2, 4), "primary": "Part1.lean"})
+            self.assertEqual(built["files"], ["Part1.lean", "Part0.lean"])
+
+    def test_theorem_names_match_their_declaring_namespaces_in_source_order(self):
+        source = ("namespace Outer\nnamespace Inner\nlemma one(n : Nat) : True := trivial\nend Inner\n"
+                  "theorem two: True := trivial\nend Outer\n\n-- comment\nlemma three : True := trivial\n")
+        self.assertEqual(hj.declared_theorems(source + source), ["Outer.Inner.one", "Outer.two", "three"])
+
+    def test_pasted_paper_is_bounded_and_an_empty_source_has_a_diagnostic(self):
+        with self.assertRaisesRegex(hj.JobError, "paper is empty"):
+            self.build(workflow="review", lean=DONE, spec={"paper": {"text": " "}})
+        with patch.object(hj, "MAX_PAPER", 6):
+            problem, built = self.build(workflow="draft", lean=DONE, spec={"paper": {"name": "Note", "text": "1234567"}})
+        text = (problem / "Paper.txt").read_text()
+        self.assertTrue(text.startswith("123456\n"), text)
+        self.assertIn("cut", text)
+        self.assertEqual(built["paper"], "Note")
 
 
 class Results(unittest.TestCase):
@@ -243,6 +275,34 @@ class Results(unittest.TestCase):
     def test_nothing_at_all(self):
         self.assertEqual(hj.collect(Path(self.dir.name) / "missing", ""), {"status": "none", "files": [], "report": None})
 
+    def test_stale_report_entries_do_not_hide_readable_reports(self):
+        arts = self.attempt()
+        first, second = arts / "one.json", arts / "two.json"
+        first.write_text(json.dumps({"id": "lead", "note": "Reviewed main"}))
+        second.write_text(json.dumps({"label": "Helper", "last_message": "Reviewed dependency"}))
+        invalid = arts / "invalid.json"
+        invalid.write_text("[]")
+        log = "\n".join(f"REPORT {file}" for file in [arts / "missing", invalid, first, second])
+        self.assertEqual(hj.collect(self.out, log), {"status": "reported", "files": [],
+                         "report": "## lead\nReviewed main\n\n## Helper\nReviewed dependency"})
+
+    def test_incomplete_attempt_metadata_does_not_hide_a_later_candidate(self):
+        arts = self.attempt()
+        (arts / "result.json").write_text("{")
+        for name, data in [("attempt-000002", []), ("attempt-000003", {"last_message": "ran out of turns"})]:
+            other = arts.parent / name
+            other.mkdir()
+            (other / "result.json").write_text(json.dumps(data))
+        self.assertEqual(hj.collect(self.out, ""), {"status": "none", "files": [], "report": "ran out of turns"})
+
+    def test_unavailable_candidate_or_missing_file_list_is_recoverable(self):
+        self.assertEqual(hj.read_candidate(self.out / "missing", [hj.SINGLE]), [])
+        candidate = self.out / "candidate.lean"
+        candidate.write_text(DONE)
+        self.assertEqual(hj.read_candidate(candidate, []), [])
+        with patch.object(Path, "read_text", side_effect=OSError("read failed")):
+            self.assertEqual(hj.read_candidate(candidate, [hj.SINGLE]), [])
+
 
 class Patches(unittest.TestCase):
     FILES = {"A.lean": "theorem a : True := by\n  sorry\n", "B.lean": "import A\ntheorem b : True := by\n  sorry\n"}
@@ -256,6 +316,20 @@ class Patches(unittest.TestCase):
     def test_a_hunk_that_does_not_fit(self):
         with self.assertRaises(ValueError):
             hj.apply_patch(self.FILES, "*** Begin Patch\n*** Update File: A.lean\n@@\n-  nonsense\n+  trivial\n*** End Patch")
+
+    def test_multiple_hunks_insertions_and_missing_trailing_newline(self):
+        text = ("*** Update File: A.lean\n-first\n+changed\n@@\n-last\n+final\n \n"
+                "*** Add File: Other.lean\n+untracked\n*** Update File: A.lean\n@@\n+appended")
+        self.assertEqual(hj.apply_patch({"A.lean": "first\nlast"}, text), {"A.lean": "changed\nfinal\n\nappended"})
+        with self.assertRaisesRegex(ValueError, "unknown file"):
+            hj.apply_patch({}, "*** Update File: Missing.lean\n@@\n+example : True := trivial")
+
+    def test_irrelevant_or_incomplete_tool_records_leave_the_live_sources_intact(self):
+        tracker = hj.FileTracker(self.FILES)
+        for name, args in [("write_file", "{"), ("write_file", "[]"), ("apply_patch", "{}"), ("lean_check", "{}")]:
+            self.assertEqual(tracker.edit("lead", name, args), [])
+        tracker.seed("lead", [{"path": "Another.lean", "content": "unrelated"}])
+        self.assertEqual(tracker.files("lead"), self.FILES)
 
     def test_tracker_follows_writes_and_patches_per_attempt(self):
         tracker = hj.FileTracker(self.FILES)
@@ -274,6 +348,41 @@ class Patches(unittest.TestCase):
 
 
 class Arxiv(unittest.TestCase):
+    def test_fetch_decodes_source_and_reports_service_failures(self):
+        tex = b"\\documentclass{article}\n\\title{Example}\n"
+        with patch("harness_jobs.urllib.request.urlopen", return_value=io.BytesIO(tex)) as download:
+            text, title = hj.fetch_arxiv("arXiv:2401.01234", timeout=3)
+        self.assertEqual((text, title), (tex.decode(), "Example"))
+        self.assertEqual(download.call_args.args[0].full_url, "https://arxiv.org/e-print/2401.01234")
+        self.assertEqual(download.call_args.kwargs["timeout"], 3)
+        for error, message in [(HTTPError("", 404, "missing", {}, None), "HTTP 404"), (TimeoutError(), "TimeoutError")]:
+            with patch("harness_jobs.urllib.request.urlopen", side_effect=error), self.assertRaisesRegex(hj.JobError, message):
+                hj.fetch_arxiv("2401.01234")
+        with self.assertRaisesRegex(hj.JobError, "not TeX"):
+            hj.read_eprint(b"plain text")
+
+    def test_includes_without_a_main_file_stop_at_the_depth_limit(self):
+        with self.assertRaisesRegex(hj.JobError, "no TeX file"):
+            hj.flatten_tex({})
+        files = {"main.tex": r"Opening text with a missing input \input{missing} and a nested one \input{part1}"}
+        for n in range(1, 8):
+            files[f"part{n}.tex"] = "level-" + str(n) + r" \input{part" + str(n + 1) + "}"
+        text, title = hj.flatten_tex(files)
+        self.assertEqual(title, "")
+        self.assertIn(r"\input{missing}", text)
+        self.assertIn("level-6", text)
+        self.assertNotIn("level-7", text)
+
+    def test_archive_skips_files_that_exceed_the_individual_or_total_allowance(self):
+        bundle = io.BytesIO()
+        with tarfile.open(fileobj=bundle, mode="w") as archive:
+            for name, data in [("big.tex", b"123456"), ("main.tex", b"12345"), ("other.tex", b"xy"), ("end.tex", b"!")]:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        with patch.object(hj, "MAX_TEX_FILE", 5), patch.object(hj, "MAX_TEX_TOTAL", 6):
+            self.assertEqual(hj.read_eprint(bundle.getvalue()), {"main.tex": "12345", "end.tex": "!"})
+
     def test_identifiers(self):
         for text, ident in [("2401.01234", "2401.01234"), ("arXiv:2401.01234v3", "2401.01234v3"),
                             ("https://arxiv.org/abs/2401.01234", "2401.01234"), ("https://arxiv.org/pdf/math/0309136v1.pdf", "math/0309136v1"),

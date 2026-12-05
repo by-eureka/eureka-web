@@ -39,6 +39,8 @@ MAX_FILE = 100_000          # characters per Lean file (jobs.lean has the same c
 MAX_PROJECT = 1_000_000     # characters over all files
 MAX_PROMPT = 20_000
 MAX_PAPER = 1_500_000       # characters of Paper.txt
+MAX_TEX_FILE = 8_000_000    # bytes from one TeX archive member
+MAX_TEX_TOTAL = 30_000_000  # bytes across extracted TeX sources
 MAX_RESULT_FILE = 200_000
 PLACEHOLDER = "no_trusted_theorem"
 PAPER_FILE = "Paper.txt"
@@ -147,7 +149,7 @@ def read_eprint(raw: bytes) -> dict[str, str]:
             for member in archive:
                 if not member.isfile() or not member.name.lower().endswith((".tex", ".ltx")):
                     continue
-                if member.size > 8_000_000 or total > 30_000_000:
+                if member.size > MAX_TEX_FILE or total + member.size > MAX_TEX_TOTAL:
                     continue
                 total += member.size
                 files[member.name.removeprefix("./")] = archive.extractfile(member).read().decode("utf-8", "replace")
@@ -370,7 +372,7 @@ def winner_files(project: Path, paths: list[str]) -> list[dict]:
 
 def read_candidate(candidate, paths: list[str]) -> list[dict]:
     """[{path, content}] from a saved candidate: candidate.lean, or a candidate/ directory."""
-    if not candidate:
+    if not candidate or not paths:
         return []
     candidate = Path(candidate)
     out = []
@@ -406,7 +408,9 @@ def collect(out: Path, log: str) -> dict:
     for line in log.splitlines():
         if line.startswith("REPORT "):
             try:
-                reports.append(json.loads(Path(line[7:].strip()).read_text()))
+                report = json.loads(Path(line[7:].strip()).read_text())
+                if isinstance(report, dict):
+                    reports.append(report)
             except (OSError, ValueError):
                 continue
     if reports:
@@ -521,6 +525,8 @@ class FileTracker:
         try:
             args = json.loads(arguments or "{}")
         except ValueError:
+            return []
+        if not isinstance(args, dict):
             return []
         files, unknown = self.files(attempt), self.unknown.setdefault(attempt, set())
         changed: dict[str, str] = {}

@@ -26,6 +26,7 @@ jobs:
           "$py" -m pip install coverage==7.13.4
           "$py" -m coverage run -m unittest test_harness_jobs test_worker.Routing test_worker.Service test_worker.Pricing test_worker.Summaries
           "$py" -m coverage report
+          "$py" -m coverage report --include=harness_jobs.py --fail-under=100
           "$py" -m coverage json -o python-unit.json
       - working-directory: site
         run: |

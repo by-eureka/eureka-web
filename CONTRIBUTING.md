@@ -28,6 +28,8 @@ The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks
 
 The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
 
+CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The Python report also shows the remaining gaps in the worker and other services.
+
 ### Check the portal in Chromium
 
 In `site/`, run `npx playwright install chromium`, `npm run build` and `npm run test:browser`. This loads the built site in a fresh profile, searches the local guide with the gateway offline and checks the signed-out experience.
