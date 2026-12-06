@@ -52,6 +52,6 @@ export async function checkProjectReview(page, origin, fixture, environment) {
         console.log("Compiled Lean verified the accepted Git file against the original request");
     }
     assert.equal(await getFile("Other.lean"), "-- unrelated edit\n");
-    await checkSourcePassage(page, origin, project, headers);
+    await checkSourcePassage(page, origin, project, headers, path);
     console.log("Passed worker suggestion delivery, stale review, reload and Git acceptance in signed-in Chromium");
 }

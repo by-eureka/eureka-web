@@ -667,8 +667,10 @@ def compose_prompt(workflow: str, scope: dict, prompt: str) -> str:
     lines = []
     if kind == "declaration" and name:
         lines.append(f"This request is about the declaration `{name}` in {path}. Leave the rest of the project as it is unless the task needs otherwise.")
-    elif kind == "selection" and path:
-        where = f"lines {scope.get('from_line')}-{scope.get('to_line')}" if scope.get("to_line") != scope.get("from_line") else f"line {scope.get('from_line')}"
+    elif kind == "selection" and path and scope.get("from_line") is not None:
+        first = scope["from_line"]
+        last = scope.get("to_line") or first
+        where = f"line {first}" if first == last else f"lines {first}-{last}"
         lines.append(f"This request is about {where} (1-based) of {path}" + (f":\n{str(scope.get('quote'))[:3000]}" if scope.get("quote") else "."))
         if workflow in harness_jobs.DRAFT:
             lines.append("Put what you draft at that place in the file; keep everything else in the file.")

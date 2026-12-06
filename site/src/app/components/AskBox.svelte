@@ -54,11 +54,11 @@
                 workflow: chosen.workflow, prompt, theorems: theorems.slice(0, 200),
                 scope: { kind: scope, path: context.path ?? null, name: scope === "declaration" ? context.declaration?.name : null,
                     from_line: scope === "selection" && !fromSource ? sel.fromLine : scope === "declaration" ? context.declaration?.line : sel?.cursorLine ?? null,
-                    to_line: scope === "selection" && !fromSource ? sel.toLine : null, quote: scope === "selection" && !fromSource ? sel.text.slice(0, 3000) : null,
+                    to_line: scope === "selection" && !fromSource ? sel.toLine : null, quote: scope === "selection" && !fromSource ? Array.from(sel.text).slice(0, 3000).join("") : null,
                     source: fromSource ? context.source : null },
             };
-            // "Draft here" without a selection still needs the place.
-            if (action === "draft" && scope !== "selection" && context.path) { body.scope.kind = "selection"; body.scope.from_line = sel?.cursorLine ?? 1; body.scope.to_line = sel?.cursorLine ?? 1; }
+            // Source offsets refer to the paper. The destination in Lean is the cursor.
+            if (context.path && (fromSource || (action === "draft" && scope !== "selection"))) { body.scope.kind = "selection"; body.scope.from_line = sel?.cursorLine ?? 1; body.scope.to_line = sel?.cursorLine ?? 1; }
             const row = await ask(context.project.id, body);
             onsent?.(row);
         } catch (e) { toast(e.message || String(e), { tone: "rose" }); }

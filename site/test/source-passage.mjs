@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-export async function checkSourcePassage(page, origin, project, headers) {
+export async function checkSourcePassage(page, origin, project, headers, destination) {
     const repo = origin + "/repo/" + project;
     const paper = "\\section{Introduction 🧮}\r\nBackground.\r\n\r\n\\begin{lemma}[The claim]\r\nA bound on $x$.\r\n\\end{lemma}\r\n\r\nAfterword.";
     async function save(text) {
@@ -12,6 +12,14 @@ export async function checkSourcePassage(page, origin, project, headers) {
     const dialog = page.getByRole("dialog", { name: "Ask Eureka" });
     async function pick(text) {
         await page.goto(origin + "/app/?project=" + project);
+        const tree = page.getByRole("tree", { name: "Projects" });
+        const folder = tree.locator('li[data-project-id="' + project + '"][aria-expanded]').first();
+        if (await folder.getAttribute("aria-expanded") === "false") await folder.getByRole("button").first().click();
+        const file = folder.getByRole("treeitem", { name: destination, exact: true });
+        await file.getByRole("button", { name: destination, exact: true }).click();
+        const editor = page.locator(".cm-content[contenteditable=true]").first();
+        await editor.click();
+        await editor.press("ControlOrMeta+Home");
         await page.getByRole("tab", { name: "Sources", exact: true }).click();
         await page.getByRole("button", { name: "Formalize this", exact: true }).click();
         const quote = text.slice(text.indexOf("\\begin"), text.indexOf("\\end{lemma}") + "\\end{lemma}".length);
@@ -40,5 +48,7 @@ export async function checkSourcePassage(page, origin, project, headers) {
     assert.equal(request.base_commit, head);
     assert.ok(request.job_id);
     assert.deepEqual(request.scope.source, expected);
+    assert.equal(request.scope.path, destination);
+    assert.deepEqual([request.scope.from_line, request.scope.to_line], [1, 1]);
     console.log("Passed signed-in passage selection, rejection after a concurrent Git edit and exact formalization request readback");
 }

@@ -50,6 +50,14 @@ class Submission(unittest.TestCase):
         self.assertEqual(link, {"job_id": row["job_id"], "branch": row["branch"]})
         self.event.assert_called_once()
 
+    def test_formalization_with_a_single_saved_cursor_uses_that_line_for_the_job(self):
+        source = {"path": "sources/paper.md", "quote": "All squares are nonnegative"}
+        self.submit(workflow="formalize", scope={"kind": "selection", "path": "Main.lean",
+                    "from_line": 7, "to_line": None, "source": source})
+        prompt = self.rows[1][2]["spec"]["prompt"]
+        self.assertIn("line 7 (1-based) of Main.lean.", prompt)
+        self.assertIn(source["quote"], prompt)
+
     def test_passage_offsets_use_browser_utf16_units_on_the_selected_commit(self):
         paper = "🧮\r\n  Lemma 1.  "
         with patch.object(pg, "read", return_value=paper) as read:
