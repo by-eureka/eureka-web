@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -91,6 +92,14 @@ def local_service(root, script, port, env):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def service_request(settings, path, *, body=None, method=None):
+    api = settings["API_URL"]
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"apikey": settings["SECRET_KEY"], "Content-Type": "application/json", "Prefer": "return=representation"}
+    with urllib.request.urlopen(urllib.request.Request(api + path, data=data, headers=headers, method=method), timeout=20) as reply:
+        return json.load(reply)
 
 
 @contextmanager

@@ -24,14 +24,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || 'b6ed0671a3230bf8ce6a33ac50023ab2b8073c3f' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '4feb74210ad798fe6dfc9d94e50065f5a1382cca' }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '636f08d69e6e966ec5556e7a173b1327839b221a' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '76ff8ecda0382fadfb1c37d09b887c8da9fb2ee8' }}
           path: extension
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -81,6 +81,16 @@ jobs:
           path: ${{ runner.temp }}/recovery
           if-no-files-found: error
           retention-days: 1
+
+      - name: Install the disposable database and headless browser
+        working-directory: web/site
+        run: |
+          bash ../tests/integration/install-supabase-ci.sh
+          npm ci
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Submit a new job through the portal and verify both modules through Lean
+        working-directory: web
+        run: "$RUNNER_TEMP/contracts/bin/python tests/integration/queued_proof.py ../controller"
 
   signed-in-delivery:
     needs: run

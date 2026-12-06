@@ -13,14 +13,14 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from datetime import datetime, timezone
 from threading import Barrier
 from urllib.error import HTTPError
 from uuid import uuid4
 
-from signed_in import authenticated_portal, local_supabase, ports, SITE
+from signed_in import authenticated_portal, local_supabase, ports, service_request, SITE
 
 
 def check_account_transactions(request, job, account, counters_query):
@@ -99,11 +99,7 @@ def check_shared_allowance(request, account, env):
 
 def deliver(root, settings, fixtures):
     api = settings["API_URL"]
-    def request(path, *, body=None, method=None):
-        data = json.dumps(body).encode() if body is not None else None
-        headers = {"apikey": settings["SECRET_KEY"], "Content-Type": "application/json", "Prefer": "return=representation"}
-        with urllib.request.urlopen(urllib.request.Request(api + path, data=data, headers=headers, method=method), timeout=20) as reply:
-            return json.load(reply)
+    request = partial(service_request, settings)
 
     account = request("/auth/v1/admin/users", body={"email": "proof-reader@example.test", "email_confirm": True})
     request("/rest/v1/prover_access", body={"username": "proof_reader", "status": "approved"})

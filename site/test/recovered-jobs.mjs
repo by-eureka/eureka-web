@@ -11,17 +11,28 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     for (const job of cases) {
         await page.goto(origin + "/app/prove/" + job.id);
-        const result = page.getByRole("region", { name: "Lean files" });
-        await result.getByRole("heading", { name: job.files.length === 1 ? "Proof, checked by Lean" : "Project, checked by Lean" }).waitFor();
-        for (const file of job.files) {
-            if (job.files.length > 1) await result.getByRole("tab", { name: file.path, exact: true }).click();
-            const lines = result.getByRole("textbox", { name: "Lean source", exact: true }).locator(".cm-line");
-            await lines.first().waitFor();
-            assert.equal((await lines.allTextContents()).join("\n"), file.content);
-            await result.getByRole("button", { name: "Copy", exact: true }).click();
-            await page.waitForFunction(async text => (await navigator.clipboard.readText()) === text, file.content);
-        }
+        assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
     }
+    const { id, name, files } = await submitBrowserProject(page, origin);
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.getByText("stopping…", { exact: true }).waitFor();
+    await page.reload();
+    await page.getByRole("heading", { name, exact: true }).waitFor();
+    await page.getByText("stopping…", { exact: true }).waitFor();
+    const sent = process.env.EUREKA_TEST_SUBMISSION;
+    await writeFile(sent + ".tmp", JSON.stringify({ id, files, name }));
+    await rename(sent + ".tmp", sent);
+    // The worker in the parent test consumes this cancellation in Postgres.
+    // Keep the page open: the terminal status must arrive over the subscription.
+    await page.getByText("Stopped", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 0);
+    console.log("Passed signed-in submission, readback and live cancellation of a two-file proof");
+    console.log("Passed signed-in delivery of the single-file and two-file proofs after worker recovery");
+}
+
+// Exercise the same upload and readback in the cancellation and native proof tests.
+async function submitBrowserProject(page, origin) {
     await page.goto(origin + "/app/prove");
     await page.getByText("Start a free-standing job", { exact: true }).click();
     const name = "queued_from_browser";
@@ -52,19 +63,41 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
         await page.waitForFunction(expected => [...document.querySelectorAll(".cm-content .cm-line")].map(e => e.textContent).join("\n") === expected, file.content);
         assert.equal((await lines.allTextContents()).join("\n"), file.content);
     }
-    page.once("dialog", dialog => dialog.accept());
-    await page.getByRole("button", { name: "Stop", exact: true }).click();
-    await page.getByText("stopping…", { exact: true }).waitFor();
+    return { id, name, files };
+}
+
+async function readVerifiedFiles(page, files) {
+    const region = page.getByRole("region", { name: "Lean files" });
+    const title = files.length === 1 ? "Proof, checked by Lean" : "Project, checked by Lean";
+    await region.getByRole("heading", { name: title }).waitFor();
+    const copied = [];
+    for (const { path } of files) {
+        if (files.length > 1) await region.getByRole("tab", { name: path, exact: true }).click();
+        const lines = region.getByRole("textbox", { name: "Lean source", exact: true }).locator(".cm-line");
+        await lines.first().waitFor();
+        const content = (await lines.allTextContents()).join("\n");
+        await region.getByRole("button", { name: "Copy", exact: true }).click();
+        await page.waitForFunction(async value => (await navigator.clipboard.readText()) === value, content);
+        copied.push({ path, content });
+    }
+    return copied;
+}
+
+export async function checkQueuedProof(page, origin, directory) {
+    await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+    await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
+    const { id, name, files } = await submitBrowserProject(page, origin);
+    // The worker starts after the browser sees its queued job and the untouched sources.
+    await writeFile(directory + "/queued.tmp", JSON.stringify({ id, files, name }));
+    await rename(directory + "/queued.tmp", directory + "/queued.json");
+    console.log("Waiting for native verification of browser job " + id);
+    const verified = page.getByRole("heading", { name: "Project, checked by Lean" });
+    await verified.waitFor({ timeout: 360_000 });
+    const live = await readVerifiedFiles(page, files);
     await page.reload();
     await page.getByRole("heading", { name, exact: true }).waitFor();
-    await page.getByText("stopping…", { exact: true }).waitFor();
-    const sent = process.env.EUREKA_TEST_SUBMISSION;
-    await writeFile(sent + ".tmp", JSON.stringify({ id, files, name }));
-    await rename(sent + ".tmp", sent);
-    // The worker in the parent test consumes this cancellation in Postgres.
-    // Keep the page open: the terminal status must arrive over the subscription.
-    await page.getByText("Stopped", { exact: true }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 0);
-    console.log("Passed signed-in submission, readback and live cancellation of a two-file proof");
-    console.log("Passed signed-in delivery of the single-file and two-file proofs after worker recovery");
+    assert.equal(new URL(page.url()).pathname, "/app/prove/" + id);
+    assert.deepEqual(await readVerifiedFiles(page, files), live);
+    await writeFile(directory + "/observed.json", JSON.stringify({ id, files: live }));
 }
