@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { mount, unmount } from "svelte";
 import Review from "../src/app/components/Review.svelte";
 import { resolveRequest, suggestionOf } from "../src/app/data/repo.js";
@@ -111,4 +111,26 @@ test("rejecting the addition of a new file keeps it absent when the reviewer kee
     expect(resolveRequest).toHaveBeenCalledWith("project", "request", "accept",
         { base: "seen", files: { "Main.lean": file.after }, whole: false });
     expect(ondone.mock.lastCall[2]).toEqual([file]);
+});
+
+test("a keyboard reviewer can accept one change, reject another and save the mixed result", async () => {
+    const middle = "\n\n-- These declarations are independent.\n\n";
+    const first = "def first := 1", second = "def second := 2";
+    const before = first + middle + second;
+    const after = "def first := 10" + middle + "def second := 20";
+    suggestionOf.mockResolvedValue({ head: "seen", files: [{ path: file.path, before, after }] });
+    open();
+    const accept = page.getByRole("button", { name: "Accept", exact: true });
+    const reject = page.getByRole("button", { name: "Reject", exact: true });
+    await expect.poll(() => accept.elements().length).toBe(2);
+    accept.first().element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => accept.elements().length).toBe(1);
+    reject.element().focus();
+    await userEvent.keyboard(" ");
+    await expect.poll(() => reject.elements().length).toBe(0);
+    await page.getByRole("button", { name: "Keep what I left" }).click();
+    const kept = "def first := 10" + middle + second;
+    expect(resolveRequest).toHaveBeenCalledWith("project", "request", "accept",
+        { base: "seen", files: { [file.path]: kept }, whole: false });
 });

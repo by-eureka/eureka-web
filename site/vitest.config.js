@@ -21,7 +21,7 @@ export default defineConfig({
         },
         coverage: {
             provider: "v8",
-            include: ["src/**/*.svelte", "src/**/*.svelte.js", "src/app/editor/{setup,abbreviation-ext,completion}.js"],
+            include: ["src/**/*.svelte", "src/**/*.svelte.js", "src/app/editor/{setup,abbreviation-ext,completion,diff}.js"],
             thresholds: {
                 "src/App.svelte": { lines: 100, functions: 100 },
                 "src/app/App.svelte": { lines: 100 },

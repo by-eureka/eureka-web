@@ -7,6 +7,15 @@ import { unifiedMergeView, getChunks } from "@codemirror/merge";
 import { lean } from "./lean.js";
 import { editorTheme, leanHighlight } from "./theme.js";
 
+function reviewButton(kind, apply) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.name = kind;
+    button.textContent = kind === "accept" ? "Accept" : "Reject";
+    button.onclick = apply;
+    return button;
+}
+
 export function createDiff({ parent, before = "", after = "", decide = false, isLean = true, onChange }) {
     const view = new EditorView({
         parent,
@@ -15,7 +24,7 @@ export function createDiff({ parent, before = "", after = "", decide = false, is
             extensions: [
                 lineNumbers(), editorTheme, leanHighlight, ...(isLean ? [lean()] : []), EditorView.lineWrapping,
                 EditorState.readOnly.of(true), EditorView.editable.of(false),
-                unifiedMergeView({ original: before, mergeControls: decide, highlightChanges: true, gutter: true, collapseUnchanged: { margin: 3, minSize: 6 } }),
+                unifiedMergeView({ original: before, mergeControls: decide && reviewButton, highlightChanges: true, gutter: true, collapseUnchanged: { margin: 3, minSize: 6 } }),
                 EditorView.updateListener.of((u) => { if (u.docChanged || u.transactions.some((t) => t.effects.length)) onChange?.(); }),
             ],
         }),
