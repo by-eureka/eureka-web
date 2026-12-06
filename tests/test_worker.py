@@ -272,6 +272,33 @@ class OwnGateway(unittest.TestCase):
         self.resolves_to("93.184.216.34")
         self.assertIsNone(worker.safe_endpoint("https://gateway.example/api/v1"))
 
+    def test_launch_passes_the_prepared_project_to_the_personal_gateway_run(self):
+        self.resolves_to("93.184.216.34")
+        job = {"id": "test-job", "workflow": "autoprove", "pool": "local", "route": (worker.OWN, KEY)}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "scripts/run.sh"
+            script.parent.mkdir()
+            script.write_text('#!/bin/sh\nset -eu\ntest -f "$1/project-marker"\ntest -s "$API_KEY_FILE"\n')
+            script.chmod(0o700)
+
+            def prepare(_job, problem, _eureka):
+                problem.mkdir()
+                (problem / "project-marker").touch()
+                return {"files": [], "paper": None, "args": ["--workflow", "autoprove"]}
+
+            with (patch.object(worker, "HERE", root), patch.object(worker, "EUREKA", root),
+                  patch.object(worker.harness_jobs, "build", side_effect=prepare),
+                  patch.object(worker, "api"), patch.object(worker, "wait") as wait):
+                worker.run(job)
+
+            wait.assert_called_once()
+            launched_job, out = wait.call_args.args
+            self.assertEqual(launched_job["provider"], worker.OWN)
+            self.assertEqual(launched_job["model"], KEY["model"])
+            self.assertTrue((out.parent / "problem/project-marker").is_file())
+            self.assertFalse((out.parent / ".model-key").exists())
+
     def test_this_machine_and_private_networks_are_refused(self):
         for address in ("127.0.0.1", "10.0.0.5", "192.168.1.9", "169.254.169.254", "::1"):
             self.resolves_to(address)
