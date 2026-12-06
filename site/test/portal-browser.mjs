@@ -11,6 +11,7 @@ import { checkApiSnippets } from "./api-snippets.mjs";
 import { checkToolResults } from "./tool-results.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 import { checkProjectReview } from "./project-review.mjs";
+import { checkProjectBlueprint } from "./project-blueprint.mjs";
 import { checkPublishedGuides, checkTutorialProof } from "./published-guides.mjs";
 import { checkRunHistory } from "./run-history.mjs";
 
@@ -135,6 +136,7 @@ try {
         console.log("Passed signed-in Engine queue, cache and environment counts");
         await checkTutorialProof(page, origin, environment);
         await checkApiSnippets(page, origin, environment);
+        await checkProjectBlueprint(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }
     if (projectFiles) {

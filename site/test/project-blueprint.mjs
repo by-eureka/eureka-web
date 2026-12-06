@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { text } from "node:stream/consumers";
+
+export async function checkProjectBlueprint(page, origin, environment) {
+    const list = page.waitForRequest(r => new URL(r.url()).pathname === "/rest/v1/engine_projects");
+    await page.goto(origin + "/app/projects");
+    const request = await list;
+    const database = new URL(request.url()).origin;
+    assert.equal(new URL(database).hostname, "127.0.0.1");
+    const headers = { authorization: await request.headerValue("authorization"), apikey: await request.headerValue("apikey") };
+    const pid = crypto.randomUUID();
+    const created = await page.request.post(database + "/rest/v1/rpc/engine_create_project", {
+        headers, data: { pid, project_name: "Proof snapshots", details: "", env: environment, file_ids: [] },
+    });
+    assert.ok(created.ok());
+    const repository = origin + "/repo/" + pid;
+    const init = await page.request.post(repository + "/init", { headers, data: {} });
+    assert.equal(init.status(), 200);
+    let { head } = await init.json();
+    async function saveAndAnalyze(proof, alreadyAnalyzed) {
+        const declarations = ["theorem helper : True := True.intro"];
+        if (proof) declarations.push("theorem result : True := by\n  " + proof);
+        const source = ["namespace Snapshot", ...declarations, "end Snapshot"].join("\n\n");
+        const saved = await page.request.post(repository + "/commit", { headers, data: {
+            base: head, message: "Update the proof", changes: [{ path: "Main.lean", content: source }],
+        } });
+        assert.equal(saved.status(), 200);
+        head = (await saved.json()).head;
+        await page.goto(origin + "/app/projects/" + pid);
+        await page.getByRole("tab", { name: "Files · 1" }).waitFor();
+        const inserted = page.waitForResponse(r => r.request().method() === "POST" &&
+            new URL(r.url()).pathname === "/rest/v1/engine_project_snapshots");
+        await page.getByRole("button", { name: alreadyAnalyzed ? "Analyze again" : "Analyze now", exact: true }).first().click();
+        const reply = await inserted;
+        assert.equal(reply.status(), 201);
+        await page.getByText("Snapshot taken", { exact: true }).waitFor();
+        return reply.json();
+    }
+
+    const initial = await saveAndAnalyze(null, false);
+    assert.equal(initial.summary.theorems, 1);
+    const unfinished = await saveAndAnalyze("sorry", true);
+    assert.equal(unfinished.summary.sorries, 1);
+    assert.equal(unfinished.declarations.find(d => d.name === "Snapshot.result").status, "sorry");
+    const complete = await saveAndAnalyze("exact helper", true);
+    assert.equal(complete.summary.proved, 2);
+    assert.deepEqual(complete.declarations.find(d => d.name === "Snapshot.result").local_value_dependencies, ["Snapshot.helper"]);
+
+    await page.reload();
+    await page.getByText("2 / 2 proved", { exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Graph", exact: true }).click();
+    const node = page.getByRole("button", { name: "Snapshot.result, theorem, proved", exact: true });
+    await node.focus();
+    await node.press("Enter");
+    const panel = name => page.getByRole("complementary", { name: "Declaration " + name });
+    await panel("Snapshot.result").getByRole("button", { name: "Snapshot.helper", exact: true }).click();
+    await panel("Snapshot.helper").getByRole("button", { name: "Close panel" }).click();
+    await page.getByRole("tab", { name: "Snapshots · 3" }).click();
+    const compare = count => page.getByRole("row").filter({ has: page.getByRole("cell", { name: count, exact: true }) })
+        .getByRole("button", { name: "compare", exact: true });
+    const initialRead = url => url.pathname === "/rest/v1/engine_project_snapshots" && url.searchParams.get("id") === "eq." + initial.id;
+    const release = Promise.withResolvers();
+    await page.route(initialRead, async route => {
+        const response = await route.fetch();
+        await release.promise;
+        await route.fulfill({ response });
+    });
+    try {
+        const requested = page.waitForRequest(r => initialRead(new URL(r.url())));
+        await compare("1/1").click();
+        await requested;
+        await compare("1/2").click();
+        const change = page.getByText("Newly proved 1", { exact: true });
+        await change.waitFor();
+        const late = page.waitForResponse(r => initialRead(new URL(r.url())));
+        release.resolve();
+        const response = await late;
+        assert.equal(response.status(), 200);
+        await response.finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.ok(await change.isVisible());
+        assert.ok(await page.getByText("Added 0", { exact: true }).isVisible());
+    } finally {
+        release.resolve();
+        await page.unroute(initialRead);
+    }
+    await page.getByRole("tabpanel").getByRole("button", { name: "Snapshot.result", exact: true }).click();
+    await panel("Snapshot.result").waitFor();
+
+    async function exported(label) {
+        const ready = page.waitForEvent("download");
+        await page.getByRole("button", { name: label, exact: true }).click();
+        return text(await (await ready).createReadStream());
+    }
+    const exportedSnapshot = JSON.parse(await exported("Snapshot .json"));
+    assert.equal(exportedSnapshot.snapshot.id, complete.id);
+    assert.deepEqual(exportedSnapshot.snapshot.declarations, complete.declarations);
+    const markdown = await exported("Blueprint .md");
+    assert.ok(markdown.includes("2 proved") && markdown.includes("## Main.lean"));
+    assert.ok(markdown.includes("Depends on: `Snapshot.helper`"));
+    console.log("Passed three Git revisions through compiled Lean, saved snapshots, graph navigation, out-of-order comparisons and exports");
+}

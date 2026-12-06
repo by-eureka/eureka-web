@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { page } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import { mount, tick, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import Project from "../src/app/routes/Project.svelte";
-import { auth, catalog, prefs } from "../src/app/lib/stores.svelte.js";
+import { auth, catalog, prefs, toasts } from "../src/app/lib/stores.svelte.js";
 import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, addSelectedFiles, createProjectFile, createAttachedFile, removeProjectFile } from "../src/app/data/projects.js";
 import { listFileNames, deleteFile } from "../src/app/data/files.js";
 import { addNote, inviteMember, setMemberRole, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
@@ -35,7 +35,7 @@ function show(name = "project") {
 }
 beforeEach(() => {
     vi.resetAllMocks();
-    auth.session = { user: owner }; catalog.tools = {};
+    auth.session = { user: owner }; catalog.tools = {}; toasts.list = [];
     prefs.environment = "lean-core"; catalog.environments = [{ name: "lean-core" }]; catalog.full = catalog.environments;
     getProject.mockImplementation(async id => repo(id)); projectFiles.mockResolvedValue(files);
     latestSnapshot.mockResolvedValue(snapshot); listSnapshots.mockResolvedValue([snapshot]);
@@ -132,6 +132,167 @@ test("an analysis updates project progress and compares the new snapshot with th
     await expect.element(page.getByText(/Newly proved/)).toBeVisible();
     await button("demo").click();
     await expect.element(page.getByRole("complementary", { name: "Declaration demo" })).toBeVisible();
+});
+
+test.each(["success", "failure"])("a former project's analysis cannot replace another project's progress on %s", async outcome => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    analyzeProject.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const go = show();
+    await button("Analyze again").click();
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    expect(button("Analyze again").query()).toBeTruthy();
+    await button("Analyze again").click();
+    const [algebra, geometry] = analyzeProject.mock.calls;
+    geometry[3]({ step: "check", file: "Geometry.lean", index: 0, total: 1 });
+    algebra[3]({ step: "check", file: "Algebra.lean", index: 0, total: 1 });
+    if (outcome === "success") first.resolve({ ...snapshot, declarations: [{ ...decl, name: "oldResult" }] });
+    else first.reject(new Error("Algebra analysis failed"));
+    await new Promise(requestAnimationFrame);
+    expect(page.getByRole("status").element().textContent).toContain("Geometry.lean");
+    expect(button("oldResult").query()).toBeNull();
+    expect(toasts.list).toHaveLength(0);
+    expect(listSnapshots.mock.calls).toEqual([["Algebra"], ["Geometry"]]);
+    second.resolve({ ...snapshot, declarations: [{ ...decl, name: "newResult" }] });
+    await expect.element(button("newResult")).toBeVisible();
+    await expect.element(button("Analyze again")).toBeEnabled();
+});
+
+test("a slow history refresh from an analysis cannot populate a later visit to the same project", async () => {
+    const history = Promise.withResolvers();
+    const go = show();
+    await expect.element(button("demo")).toBeVisible();
+    listSnapshots.mockReturnValueOnce(history.promise);
+    analyzeProject.mockResolvedValue(snapshot);
+    await button("Analyze again").click();
+    await expect.poll(() => listSnapshots.mock.calls.length).toBe(2);
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    go("Algebra");
+    await expect.element(tab("Snapshots · 1")).toBeVisible();
+    history.resolve([{ id: "one" }, { id: "two" }]);
+    await new Promise(requestAnimationFrame);
+    expect(tab("Snapshots · 2").query()).toBeNull();
+    expect(toasts.list).toHaveLength(0);
+});
+
+test("snapshot comparisons keep the newest selection when an older request finishes last", async () => {
+    const newer = { ...snapshot, id: "recent", summary: { ...snapshot.summary, proved: 1, theorems: 2 } };
+    const older = { ...snapshot, id: "old", summary: { ...snapshot.summary, proved: 2, theorems: 2 } };
+    const removed = name => [{ ...decl, name }];
+    const first = Promise.withResolvers();
+    getSnapshot.mockReturnValueOnce(first.promise).mockResolvedValueOnce({ ...older, declarations: removed("Chosen") });
+    listSnapshots.mockResolvedValue([snapshot, newer, older]);
+    show();
+    await tab("Snapshots · 3").click();
+    const choose = text => page.getByRole("row").filter({ has: page.getByRole("cell", { name: text, exact: true }) })
+        .getByRole("button", { name: "compare" }).click();
+    await choose("1/2"); await choose("2/2");
+    await expect.element(page.getByText("Chosen", { exact: true })).toBeVisible();
+    first.resolve({ ...newer, declarations: removed("Superseded") });
+    await new Promise(requestAnimationFrame);
+    expect(page.getByText("Superseded", { exact: true }).query()).toBeNull();
+    expect(getSnapshot.mock.calls).toEqual([["recent"], ["old"]]);
+});
+
+test("a comparison requested before navigation stays out of the next project's snapshots", async () => {
+    const first = Promise.withResolvers();
+    getSnapshot.mockReturnValueOnce(first.promise);
+    listSnapshots.mockResolvedValueOnce([snapshot, { ...snapshot, id: "old" }]);
+    const go = show();
+    await tab("Snapshots · 2").click(); await button("compare").click();
+    go("Geometry"); await tab("Snapshots · 1").click();
+    first.resolve({ ...snapshot, declarations: [{ ...decl, name: "FormerProject" }] });
+    await new Promise(requestAnimationFrame);
+    expect(page.getByText("FormerProject", { exact: true }).query()).toBeNull();
+    await expect.element(page.getByText(/Pick an older snapshot/)).toBeVisible();
+});
+
+test("a failed comparison can be retried and errors from superseded choices stay out of the current project", async () => {
+    const stale = Promise.withResolvers();
+    const previous = { ...snapshot, id: "old" };
+    listSnapshots.mockResolvedValue([snapshot, previous]);
+    getSnapshot.mockReturnValueOnce(stale.promise).mockRejectedValueOnce(new Error("Snapshot unavailable")).mockResolvedValueOnce(previous);
+    show(); await tab("Snapshots · 2").click();
+    await button("compare").click(); await button("compare").click();
+    await expect.poll(() => toasts.list.map(t => t.message)).toEqual(["Snapshot unavailable"]);
+    await button("compare").click();
+    await expect.element(page.getByText(/Newly proved/)).toBeVisible();
+    stale.reject(new Error("Earlier request failed"));
+    await new Promise(requestAnimationFrame);
+    expect(toasts.list.map(t => t.message)).toEqual(["Snapshot unavailable"]);
+});
+
+test("snapshot downloads use the selected project's name, declarations and notes", async () => {
+    getProject.mockResolvedValue({ ...repo("Algebra"), name: "Algebra / ℕ", description: "Natural numbers" });
+    const note = { id: "note", body: "Finish the proof", kind: "todo", status: "open" };
+    listNotes.mockResolvedValue([note]);
+    const create = vi.spyOn(URL, "createObjectURL");
+    const downloads = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function () { downloads.push(this.download); });
+    show(); await button("Snapshot .json").click(); await button("Blueprint .md").click();
+    expect(downloads).toEqual(["Algebra_-snapshot.json", "Algebra_-blueprint.md"]);
+    const [json, markdown] = await Promise.all(create.mock.calls.map(([blob]) => blob.text()));
+    expect(JSON.parse(json)).toEqual({ project: { name: "Algebra / ℕ", description: "Natural numbers" }, snapshot, notes: [note] });
+    expect(markdown).toContain("Algebra / ℕ");
+    expect(markdown).toContain("theorem demo : True");
+    expect(markdown).toContain("An unfinished proof.");
+});
+
+test("empty projects skip analysis and a compiler failure leaves the current project ready for retry", async () => {
+    projectFiles.mockResolvedValueOnce([]);
+    getProject.mockImplementation(async id => ({ ...repo(id), environment: "retired" }));
+    const go = show();
+    await button("Analyze again").click();
+    expect(analyzeProject).not.toHaveBeenCalled();
+    expect(toasts.list.at(-1).message).toContain("Add files");
+    go("Geometry"); await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    analyzeProject.mockRejectedValueOnce(new Error("Compiler unavailable")).mockResolvedValueOnce(snapshot);
+    await button("Analyze again").click();
+    await expect.poll(() => toasts.list.at(-1).message).toContain("Compiler unavailable");
+    await button("Analyze again").click();
+    await expect.poll(() => toasts.list.at(-1).message).toBe("Snapshot taken");
+    expect(analyzeProject.mock.calls.map(call => call[2])).toEqual(["lean-core", "lean-core"]);
+});
+
+test("readers follow dependencies by keyboard and click, including shortened node labels", async () => {
+    const result = "Namespace.long_theorem_name";
+    latestSnapshot.mockResolvedValue({ ...snapshot, declarations: [
+        { ...decl, name: "helper", status: "proved" },
+        { ...decl, name: result, local_value_dependencies: ["helper"] },
+        { ...decl, name: "separate", status: "error" },
+    ] });
+    show("project_public");
+    await tab("Graph").click();
+    const graph = page.getByLabelText(/Dependency graph: 3 declarations, 1 dependenc/);
+    const resultNode = graph.getByRole("button", { name: result + ", theorem, sorry" });
+    await expect.element(resultNode).toBeVisible();
+    expect(resultNode.element().querySelector("text").textContent).toBe(result.slice(0, 19) + "…");
+    resultNode.element().focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(page.getByRole("complementary").query()).toBeNull();
+    await userEvent.keyboard("{Enter}");
+    const detail = name => page.getByRole("complementary", { name: "Declaration " + name });
+    await detail(result).getByRole("button", { name: "helper", exact: true }).click();
+    await expect.element(detail("helper").getByRole("button", { name: result })).toBeVisible();
+    await tab("Graph").click();
+    const unrelated = graph.getByRole("button", { name: "separate, theorem, error" });
+    expect(unrelated.element().getAttribute("opacity")).toBe("0.35");
+    expect(resultNode.element().getAttribute("opacity")).toBe("1");
+    await unrelated.click();
+    await expect.element(detail("separate")).toBeVisible();
+    await tab("Graph").click();
+    resultNode.element().focus();
+    await userEvent.keyboard(" ");
+    await expect.element(detail(result)).toBeVisible();
+});
+
+test("a project without declarations shows an empty graph", async () => {
+    latestSnapshot.mockResolvedValue(null);
+    show("project_public");
+    await expect.element(page.getByText("Not analysed yet", { exact: true })).toBeVisible();
+    await tab("Graph").click();
+    await expect.element(page.getByText("Nothing to draw yet.", { exact: true })).toBeVisible();
 });
 
 test("a file event refreshes the project files and activity of the currently subscribed project", async () => {

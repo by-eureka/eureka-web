@@ -36,6 +36,8 @@
     let filters = $state({ kind: "", status: "", file: "", q: "", claimed: "" });
     let selected = $state(null); // declaration name shown in the side panel
     let analyzing = $state(null);
+    let projectSignal;
+    let comparisonRequest = 0;
 
     // -- roles ---------------------------------------------------------------------
     const role = $derived(publicView ? null : roleOf(project, members)); // owner | editor | viewer | null
@@ -77,6 +79,8 @@
     // Everything is fetched at once and shown as each query returns (the snapshot
     // first of all); every query goes through RLS the same way for owners and members.
     async function load(id, signal) {
+        projectSignal = signal;
+        analyzing = null;
         project = undefined; snapshot = undefined; error = ""; compare = null; selected = null;
         files = []; history = []; members = []; notes = []; events = []; adding = null;
         const settle = async (promise, assign, fallback) => {
@@ -137,16 +141,25 @@
     // -- actions --------------------------------------------------------------------
     async function analyze() {
         if (analyzing || !canEdit) return;
+        if (!files.length) { toast("Add files to the project first (Projects → Edit).", { tone: "amber" }); return; }
+        const signal = projectSignal;
+        const id = project.id;
         analyzing = { step: "loading files", index: 0, total: files.length, file: "" };
         try {
-            if (!files.length) { toast("Add files to the project first (Projects → Edit).", { tone: "amber" }); return; }
             const env = project.environment && catalog.environments?.some((e) => e.name === project.environment) ? project.environment : prefs.environment;
-            snapshot = await analyzeProject(project, files, env, (p) => (analyzing = p));
-            history = await listSnapshots(project.id);
-            events = await listEvents(project.id);
+            // Finish the requested snapshot for its project even if the reader moves on.
+            const saved = await analyzeProject(project, files, env, progress => {
+                if (!signal.aborted) analyzing = progress;
+            });
+            if (signal.aborted) return;
+            snapshot = saved;
+            const [updatedHistory, updatedEvents] = await Promise.all([listSnapshots(id), listEvents(id)]);
+            if (signal.aborted) return;
+            history = updatedHistory;
+            events = updatedEvents;
             toast("Snapshot taken", { tone: "emerald" });
-        } catch (e) { toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
-        finally { analyzing = null; }
+        } catch (e) { if (!signal.aborted) toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
+        finally { if (!signal.aborted) analyzing = null; }
     }
     async function togglePublic() {
         try { project = await updateProject(project.id, { is_public: !project.is_public }); toast(project.is_public ? "Public: anyone with the link can read the dashboard, notes and activity" : "Private again"); }
@@ -155,7 +168,17 @@
     async function copyPublicLink() { toast((await copyText(location.origin + href("project_public", { id: project.id }))) ? "Public link copied" : "Could not copy"); }
     function exportJSON() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-snapshot.json`, JSON.stringify({ project: { name: project.name, description: project.description }, snapshot, notes }, null, 2), "application/json"); }
     function exportMarkdown() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-blueprint.md`, blueprintMarkdown(project, snapshot), "text/markdown"); }
-    async function loadCompare(id) { if (!id) { compare = null; return; } try { compare = await getSnapshot(id); } catch (e) { toast(e.message, { tone: "rose" }); } }
+    async function loadCompare(id) {
+        const signal = projectSignal;
+        const request = ++comparisonRequest;
+        compare = null;
+        try {
+            const older = await getSnapshot(id);
+            if (!signal.aborted && request === comparisonRequest) compare = older;
+        } catch (e) {
+            if (!signal.aborted && request === comparisonRequest) toast(e.message, { tone: "rose" });
+        }
+    }
     const diff = $derived(compare && snapshot ? diffSnapshots(compare, snapshot) : null);
 
     function reveal(name) { view = "table"; selected = name; queueMicrotask(() => document.getElementById(`decl-${name}`)?.scrollIntoView({ behavior: "smooth", block: "center" })); }

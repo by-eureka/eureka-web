@@ -22,6 +22,12 @@ Open **Projects → New project**, enter a name and select the saved files to in
 
 If a selected file was deleted, clear its checkbox and submit again. If Git setup is interrupted, choose **Retry Git setup**. After reopening the page, choose **Set up Git** on the saved project to finish its first version.
 
+## Compare proof progress
+
+Open a project and choose **Analyze now** to save its declarations and proof status. After editing and saving a proof, choose **Analyze again**. Under **Snapshots**, choose **compare** beside the earlier version to see which theorems changed. You can leave the project page while the analysis runs in the open workbench.
+
+Choose **Graph** to follow a declaration to the proofs that use it. **Blueprint .md** exports the current declarations and dependencies. **Snapshot .json** includes their saved source locations and diagnostics.
+
 ## Submit a prover job
 
 1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.
