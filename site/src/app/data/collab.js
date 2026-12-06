@@ -35,23 +35,18 @@ export async function listMembers(projectId) {
 }
 
 export async function inviteMember(projectId, email, role = "editor") {
-    const address = email.trim().toLowerCase();
-    const { data, error } = await db.from("engine_project_members").insert({ project_id: projectId, email: address, role }).select("*").single();
+    const { data, error } = await db.rpc("engine_invite_project_member", { pid: projectId, address: email.trim().toLowerCase(), member_role: role });
     if (error) throw error;
-    await logEvent(projectId, "member_added", { email: address, role });
     return data;
 }
 
 export async function setMemberRole(projectId, email, role) {
-    const { error } = await db.from("engine_project_members").update({ role }).eq("project_id", projectId).eq("email", email);
+    const { error } = await db.rpc("engine_set_project_member_role", { pid: projectId, address: email, member_role: role });
     if (error) throw error;
-    await logEvent(projectId, "member_added", { email, role, changed: true });
 }
 
-export async function removeMember(projectId, email, { left = false } = {}) {
-    // Write the event first: after leaving, the member can no longer write to the project.
-    await logEvent(projectId, "member_removed", { email, left });
-    const { error } = await db.from("engine_project_members").delete().eq("project_id", projectId).eq("email", email);
+export async function removeMember(projectId, email) {
+    const { error } = await db.rpc("engine_remove_project_member", { pid: projectId, address: email });
     if (error) throw error;
 }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { exampleBody } from "../src/app/lib/form.js";
+import { checkProjectCollaboration, newVisitorContext } from "./project-collaboration.mjs";
 import { checkProjectCreation } from "./project-creation.mjs";
 
 export async function checkSignedInProject(page, origin, environment) {
@@ -14,6 +15,7 @@ export async function checkSignedInProject(page, origin, environment) {
     assert.equal(created.status(), 200);
     const project = new URL(created.url()).pathname.split("/")[2];
     const repo = origin + "/repo/" + project;
+    await checkProjectCollaboration(page, origin, project, Boolean(environment));
     await page.goto(origin + "/app/?project=" + project);
     const fileMenu = page.getByRole("button", { name: "File", exact: true });
     const source = page.getByRole("textbox", { name: "Lean source", exact: true });
@@ -52,14 +54,10 @@ async function checkPersonalFileSharing(page, origin) {
     await personal.waitFor();
     const id = await personal.getAttribute("data-file-id");
     assert.ok(id);
-    const reader = await page.context().browser().newContext({ serviceWorkers: "block" });
+    const reader = await newVisitorContext(page, origin);
     try {
         const signIn = await reader.newPage();
-        const tenant = process.env.EUREKA_TEST_TENANT;
-        const allowed = [origin, process.env.EUREKA_TEST_SUPABASE, tenant];
-        await reader.addCookies([{ name: "eureka_test_account", value: "visitor",
-            domain: new URL(tenant).hostname, path: "/v3/oauth2/authorize" }]);
-        await reader.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+        const allowed = [origin, process.env.EUREKA_TEST_SUPABASE, process.env.EUREKA_TEST_TENANT];
         const link = origin + "/app/files/" + id;
         await signIn.goto(link);
         await signIn.getByRole("link", { name: "Sign in with TACC", exact: true }).click();

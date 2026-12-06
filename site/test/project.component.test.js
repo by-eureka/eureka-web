@@ -6,14 +6,14 @@ import Project from "../src/app/routes/Project.svelte";
 import { auth, catalog, prefs } from "../src/app/lib/stores.svelte.js";
 import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, addSelectedFiles, createProjectFile, createAttachedFile, removeProjectFile } from "../src/app/data/projects.js";
 import { listFileNames, deleteFile } from "../src/app/data/files.js";
-import { addNote, inviteMember, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
+import { addNote, inviteMember, setMemberRole, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
 
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 vi.mock(import("../src/app/data/projects.js"), async original => ({ ...await original(),
     getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn(), addSelectedFiles: vi.fn(),
     createProjectFile: vi.fn(), createAttachedFile: vi.fn(), removeProjectFile: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listEvents: vi.fn(), listMembers: vi.fn(),
-    listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), inviteMember: vi.fn() }));
+    listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), inviteMember: vi.fn(), setMemberRole: vi.fn() }));
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), listFileNames: vi.fn(), deleteFile: vi.fn() }));
 
 const owner = { id: "owner", email: "owner@example.test" };
@@ -181,4 +181,32 @@ test.each([false, true])("creating and removing files uses the project's storage
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     if (git) expect(create).toHaveBeenLastCalledWith("Algebra", "Lib/Free.lean", "import Mathlib\n\n");
     else expect(create).toHaveBeenLastCalledWith("Algebra", { name: "Lib/Free.lean", content: "import Mathlib\n\n", environment: "lean-core" });
+});
+
+test("a rejected role change restores the saved role so the owner can retry", async () => {
+    const member = { email: "reader@example.test", role: "editor" };
+    listMembers.mockResolvedValue([member]);
+    setMemberRole.mockRejectedValueOnce(new Error("Role change unavailable")).mockResolvedValueOnce(undefined);
+    show(); await tab(/^People/).click();
+    const role = page.getByRole("combobox", { name: "Role of " + member.email });
+    await role.selectOptions("viewer");
+    await expect.element(role).toHaveValue("editor");
+    expect(listEvents).toHaveBeenCalledTimes(1);
+    listMembers.mockResolvedValue([{ ...member, role: "viewer" }]);
+    listEvents.mockResolvedValue([{ id: 1, type: "member_added", actor_email: owner.email,
+        payload: { email: member.email, role: "viewer", changed: true } }]);
+    await role.selectOptions("viewer");
+    await expect.element(role).toHaveValue("viewer");
+    await tab(/^Activity/).click();
+    await expect.element(page.getByText(/changed reader@example.test's role to viewer/)).toBeVisible();
+    expect(setMemberRole.mock.calls).toEqual([["Algebra", member.email, "viewer"], ["Algebra", member.email, "viewer"]]);
+});
+
+test("a departure in the activity feed refreshes People without a membership notification", async () => {
+    listMembers.mockResolvedValueOnce([{ email: "reader@example.test", role: "viewer" }]).mockResolvedValue([]);
+    show(); await tab("People · 2").click();
+    const onChange = subscribeProject.mock.calls[0][1];
+    await onChange("engine_project_events", { new: { type: "member_removed" } });
+    await expect.element(tab("People · 1")).toBeVisible();
+    await expect.element(page.getByText("No collaborators yet.")).toBeVisible();
 });

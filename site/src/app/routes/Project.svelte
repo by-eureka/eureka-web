@@ -118,6 +118,7 @@
                 const type = payload?.new?.type;
                 if (type === "analyzed") reads.push(settle(latestSnapshot(id), v => snapshot = v ?? snapshot),
                     settle(listSnapshots(id), v => history = v));
+                if (type === "member_added" || type === "member_removed") reads.push(settle(listMembers(id), v => members = v));
                 if (["file_added", "file_removed", "file_saved"].includes(type)) reads.push(settle(projectFiles(id), v => files = v));
                 await Promise.all(reads);
             } else await settle(listMembers(id), v => members = v);
@@ -201,8 +202,23 @@
         catch (e) { toast(e.code === "23505" ? "Already a member." : e.message, { tone: "rose" }); }
         finally { inviting = false; }
     }
-    async function changeRole(m, newRole) {
-        try { await setMemberRole(project.id, m.email, newRole); members = await listMembers(project.id); } catch (e) { toast(e.message, { tone: "rose" }); }
+    async function changeRole(member, select) {
+        const id = project.id;
+        const requested = select.value;
+        select.value = member.role;
+        select.disabled = true;
+        try {
+            await setMemberRole(id, member.email, requested);
+            const [updatedMembers, updatedEvents] = await Promise.all([listMembers(id), listEvents(id)]);
+            if (project?.id === id) {
+                members = updatedMembers;
+                events = updatedEvents;
+            }
+        } catch (e) {
+            if (project?.id === id) toast(e.message, { tone: "rose" });
+        } finally {
+            select.disabled = false;
+        }
     }
     async function kick(m) {
         if (!confirm(`Remove ${m.email} from the project?`)) return;
@@ -211,7 +227,7 @@
     async function leave() {
         const mine = members.find((m) => m.user_id === me()?.id || m.email === myEmail());
         if (!mine || !confirm("Leave this project? You can be invited again.")) return;
-        try { await removeMember(project.id, mine.email, { left: true }); navigate(href("projects")); toast("You left the project."); }
+        try { await removeMember(project.id, mine.email); navigate(href("projects")); toast("You left the project."); }
         catch (e) { toast(e.message, { tone: "rose" }); }
     }
 
@@ -529,7 +545,7 @@
                                 <tr>
                                     <td class="{td} py-2"><span class="inline-flex items-center gap-2"><span class="inline-flex size-6 items-center justify-center rounded-full bg-white/10 font-mono text-[10px] text-zinc-200" aria-hidden="true">{initials(m.email)}</span>{who(m.email)}{#if !m.user_id}<span class={badge("amber")} title="Has not signed in with this email yet">pending</span>{/if}</span></td>
                                     <td class="{td} py-2">
-                                        {#if isOwner && !publicView}<select value={m.role} onchange={(e) => changeRole(m, e.currentTarget.value)} class="{selectClass} w-auto text-xs" aria-label="Role of {m.email}"><option value="editor">editor</option><option value="viewer">viewer</option></select>
+                                        {#if isOwner && !publicView}<select value={m.role} onchange={(e) => changeRole(m, e.currentTarget)} class="{selectClass} w-auto text-xs" aria-label="Role of {m.email}"><option value="editor">editor</option><option value="viewer">viewer</option></select>
                                         {:else}<span class={badge(m.role === "editor" ? "sky" : "zinc")}>{m.role}</span>{/if}
                                     </td>
                                     <td class="{td} py-2 text-xs text-zinc-500" title={when(m.created_at)}>{ago(m.created_at)}</td>

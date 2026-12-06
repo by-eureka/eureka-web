@@ -24,7 +24,8 @@ WEB = Path(__file__).resolve().parents[2]
 SITE = WEB / "site"
 SCHEMAS = ("schema", "schema-byok", "schema-live", "schema-workflows", "schema-models", "schema-engine",
            "schema-workbench", "schema-projects", "schema-collaboration", "schema-repos", "schema-tapis",
-           "schema-job-usage", "schema-project-file-edits", "schema-project-creation", "schema-project-queue-results", "schema-lockdown")
+           "schema-job-usage", "schema-project-file-edits", "schema-project-creation", "schema-project-queue-results", "schema-lockdown",
+           "schema-project-membership")
 
 
 def ports(count):
@@ -36,7 +37,7 @@ def ports(count):
 
 
 @contextmanager
-def local_supabase(root, portal_origin, *, realtime=False):
+def local_supabase(root, portal_origin, *, realtime=False, seed=None):
     project = "eureka-test-" + uuid4().hex[:12]
     api, db, shadow = ports(3)
     folder = root / "supabase"
@@ -44,9 +45,11 @@ def local_supabase(root, portal_origin, *, realtime=False):
     migrations.mkdir(parents=True)
     for i, name in enumerate(SCHEMAS, 1):
         shutil.copyfile(WEB / (name + ".sql"), migrations / f"20200101{i:06d}_{name}.sql")
+    if seed is not None:
+        shutil.copyfile(seed, folder / "seed.sql")
     (folder / "config.jsonc").write_text(json.dumps({
         "project_id": project, "api": {"port": api},
-        "db": {"port": db, "shadow_port": shadow, "major_version": 17, "seed": {"enabled": False}},
+        "db": {"port": db, "shadow_port": shadow, "major_version": 17, "seed": {"enabled": seed is not None}},
         "auth": {"site_url": portal_origin, "enable_signup": False, "hook": {"custom_access_token": {
             "enabled": True, "uri": "pg-functions://postgres/public/tacc_access_token_hook"}}},
     }))
@@ -183,5 +186,6 @@ if __name__ == "__main__":
     portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
-        with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None) as settings:
+        with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None,
+                            seed=Path(__file__).with_name("membership_rollback.sql")) as settings:
             signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment, tool_contract)
