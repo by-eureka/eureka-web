@@ -119,7 +119,7 @@
             </section>
             <section aria-label="Response" class="min-w-0">
                 <h2 class="mb-3 text-sm font-semibold text-white">Response</h2>
-                <Results phase="done" result={response} tool={run.tool} offset={lineOffset(content, response?.content)} />
+                <Results phase="done" result={response} tool={run.tool} offset={lineOffset(content, response?.content)} sourceLineCount={content ? content.split("\n").length : Infinity} />
             </section>
         </div>
     {/if}

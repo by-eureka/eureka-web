@@ -7,6 +7,7 @@ import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
 import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
+import { checkToolResults } from "./tool-results.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 import { checkProjectReview } from "./project-review.mjs";
 import { checkPublishedGuides, checkTutorialProof } from "./published-guides.mjs";
@@ -116,6 +117,7 @@ try {
     assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
     if (signedIn) {
         await verifySignedInProofs(page, origin, environment);
+        await checkToolResults(page, origin, environment, process.env.EUREKA_TEST_TOOL_RESULTS);
         const snapshot = page.waitForResponse(r => r.url() === origin + "/v1/status" && r.ok());
         await page.goto(origin + "/app/status");
         const gateway = await (await snapshot).json();

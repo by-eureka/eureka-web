@@ -4,6 +4,7 @@
     // Eureka (the jobs table). C: counts.
     import { untrack } from "svelte";
     import LeanEditor from "../editor/LeanEditor.svelte";
+    import { lineOffset } from "../lib/messages.js";
     import Results from "../components/Results.svelte";
     import Modal from "../components/Modal.svelte";
     import EmptyState from "../components/EmptyState.svelte";
@@ -175,7 +176,7 @@
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">formal_statement</p><div class="h-72"><LeanEditor value={detail.request.formal_statement ?? ""} readOnly minHeight="18rem" /></div></div>
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">content (the proof)</p><div class="h-72"><LeanEditor value={detail.request.content ?? ""} readOnly minHeight="18rem" /></div></div>
         </div>
-        <div class="mt-3"><Results phase="done" result={detail.response} tool="verify_proof" /></div>
+        <div class="mt-3"><Results phase="done" result={detail.response} tool="verify_proof" offset={lineOffset(detail.request.content, detail.response?.content)} sourceLineCount={detail.request.content?.split("\n").length ?? Infinity} /></div>
     </Modal>
 {/if}
 

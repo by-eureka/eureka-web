@@ -466,6 +466,8 @@
     let elapsed = $state(0);
     let timer;
     const running = $derived(run.state === "running");
+    const resultSource = $derived(run.source?.text ?? run.body?.content ?? "");
+    const matchesSource = $derived(run.source != null && run.source.key === activeKey && run.source.text === text);
 
     // Diagnostics from the last run that had Lean messages, in editor coordinates.
     let diag = $state({ problems: [], states: null, offset: 0, text: null });
@@ -494,11 +496,12 @@
         rightTab = "result";
         const textAtRun = text;
         const tabAtRun = activeTab;
+        const source = { key: activeKey, text: textAtRun };
         try {
             const result = await runTool(name, body, { signal: mine.signal });
             if (mine !== controller) return;
-            run = { state: "done", tool: name, result, error: null, body };
-            rememberRun({ tool: name, body, result, error: null, startedAt: started, durationMs: Date.now() - started });
+            run = { state: "done", tool: name, result, error: null, body, source };
+            rememberRun({ tool: name, body, source, result, error: null, startedAt: started, durationMs: Date.now() - started });
             applyDiagnostics(result, textAtRun, tabAtRun);
         } catch (error) {
             if (mine !== controller || error?.kind === "aborted") return;
@@ -591,7 +594,7 @@
                     continue;
                 }
                 if (mine !== controller) return;
-                rememberRun({ tool: "check", body, result, error: null, startedAt: started, durationMs: Date.now() - started });
+                rememberRun({ tool: "check", body, source: { key: f.id, text: f.content }, result, error: null, startedAt: started, durationMs: Date.now() - started });
                 const bad = fatal(result);
                 if (bad) { fileError(bad.message); failed++; continue; }
                 const d = diagnosticsOf(result, f.content);
@@ -921,7 +924,7 @@
     let historySelected = $state(null);
     function showHistory(entry) {
         historySelected = entry.id;
-        run = entry.error ? { state: "failed", tool: entry.tool, result: null, error: entry.error, body: entry.body } : { state: "done", tool: entry.tool, result: entry.result, error: null, body: entry.body };
+        run = entry.error ? { state: "failed", tool: entry.tool, result: null, error: entry.error, body: entry.body } : { state: "done", tool: entry.tool, result: entry.result, error: null, body: entry.body, source: entry.source };
         rightTab = "result";
     }
 
@@ -1249,8 +1252,8 @@
                     <ProjectHistory project={repoProject} path={activePath} head={committed.head} {canWrite}
                         onshow={(d) => (reviewing = { files: d.files, title: d.title, readonly: true })} onmoved={mainMoved} />
                 {:else if rightTab === "result"}
-                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} offset={diag.text === text ? diag.offset : lineOffset(text, run.result?.content)}
-                        onjump={jump} onreplace={(c) => { if (!readOnly) setText(c); else toast("Fork the file to edit it.", { tone: "amber" }); }} onopen={(c) => newFile(c)} />
+                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} offset={lineOffset(resultSource, run.result?.content)} sourceLineCount={resultSource.split("\n").length}
+                        onjump={matchesSource ? jump : null} onreplace={matchesSource && !readOnly ? setText : null} onopen={(c) => newFile(c)} />
                 {:else if rightTab === "history"}
                     {#if !sessionRuns.list.length}
                         <p class="p-4 text-center text-sm text-zinc-500">Runs from this tab appear here (the last 50). {#if auth.session}The full history is on the <a href={href("runs")} class="text-sky-300 underline">Runs</a> page.{:else}Sign in to keep a history across sessions.{/if}</p>

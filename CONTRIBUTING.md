@@ -42,6 +42,8 @@ python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site 
 
 ### Test signed-in proof submission
 
+Use the Engine revision pinned in the [paired browser workflow](.github/workflows/engine-browser.yml). Its shared tool fixtures cover all published tools against a compiled Lean worker and the signed-in workbench.
+
 From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Git, Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
 
 Chromium signs in through the Tapis callback and checks two workflows.

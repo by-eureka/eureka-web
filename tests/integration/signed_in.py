@@ -135,7 +135,7 @@ def authenticated_portal(root, settings, portal_port, auth_port):
                    "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}"}
 
 
-def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=None, environment=None):
+def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=None, environment=None, tool_contract=None):
     with authenticated_portal(root, settings, portal_port, auth_port) as browser_env:
         api = settings["API_URL"]
         service_key = root / "service-key"
@@ -148,7 +148,7 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
             if core_gateway:
                 gateway = services.enter_context(core_gateway(supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"],
                                                               service_key_file=service_key))
-                env.update(EUREKA_ENGINE_URL=gateway, EUREKA_ENGINE_ENVIRONMENT=environment)
+                env.update(EUREKA_ENGINE_URL=gateway, EUREKA_ENGINE_ENVIRONMENT=environment, EUREKA_TEST_TOOL_RESULTS=str(tool_contract))
                 mode = "--signed-in"
             else:
                 seed_run_history(settings)
@@ -170,13 +170,14 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    core_gateway, environment = None, None
+    core_gateway, environment, tool_contract = None, None, None
     if sys.argv[1] != "--project-files":
         sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
         from tests.integration.core_gateway import core_gateway, ENVIRONMENT
         environment = ENVIRONMENT
+        tool_contract = Path(sys.argv[1]).resolve() / "tests/contracts/tool-results.json"
     portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
         with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None) as settings:
-            signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment)
+            signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment, tool_contract)

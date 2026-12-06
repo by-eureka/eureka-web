@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { encodeShare } from "../src/app/lib/form.js";
+
+export async function checkToolResults(page, origin, environment, contractPath) {
+    const contract = JSON.parse(await readFile(contractPath, "utf8"));
+    const catalog = await (await page.request.get(origin + "/v1/tools")).json();
+    assert.deepEqual(Object.keys(contract.tools).sort(), Object.keys(catalog).sort());
+    for (const [tool, sample] of Object.entries(contract.tools)) {
+        const args = { ...sample.args, environment, timeout_seconds: 30 };
+        if (!args.documents) args.content ??= contract.source;
+        const share = encodeShare(tool, args);
+        await page.goto(origin + "/app/" + share.replace("#", "?"));
+        const posted = page.waitForResponse(r => r.url() === origin + "/api/v1/" + tool && r.request().method() === "POST");
+        await page.getByRole("button", { name: "Run " + tool, exact: true }).click();
+        const response = await posted;
+        assert.equal(response.status(), 200, tool);
+        const sent = response.request().postDataJSON();
+        const defaults = new Map(catalog[tool].inputs.map(input => [input.name, input.default]));
+        for (const [k, value] of Object.entries(args)) {
+            assert.deepEqual(Object.hasOwn(sent, k) ? sent[k] : defaults.get(k), value, tool + "." + k);
+        }
+        const result = await response.json();
+        assert.deepEqual(result.lean_messages.errors, [], tool);
+        assert.deepEqual(result.tool_messages.errors, [], tool);
+        assert.equal(result.info.environment, environment);
+        const status = page.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) });
+        await status.waitFor();
+        if (typeof result.okay === "boolean") assert.ok((await status.innerText()).includes("okay: " + result.okay), tool);
+        if (result.comparator) assert.ok((await status.innerText()).includes("Comparator: " + result.comparator.verdict));
+        if (result.negation) await page.getByRole("heading", { name: /Negation.*does not prove the negation/ }).waitFor();
+        const processed = page.getByText("content (as processed)", { exact: true }).locator("../..").locator("pre code");
+        assert.equal(await processed.textContent(), result.content, tool + " processed source");
+        if (sample.contains) assert.ok(result.content.includes(sample.contains), tool);
+        for (const field of ["timings", "normalize_stats", "simplification_stats", "repair_stats"]) {
+            if (!result[field] || !Object.keys(result[field]).length) continue;
+            const table = page.getByRole("heading", { name: field, exact: true }).locator("..").getByRole("table");
+            for (const [metric, value] of Object.entries(result[field])) {
+                const row = table.getByRole("row").filter({ has: page.getByRole("rowheader", { name: metric, exact: true }) });
+                if (field === "timings") await row.waitFor();
+                else assert.equal(await row.getByRole("cell").textContent(), String(value), tool + "." + metric);
+            }
+        }
+        if (result.documents) {
+            const doc = result.documents["Demo.answer"];
+            const item = page.getByRole("listitem").filter({ has: page.getByText("Demo.answer", { exact: true }) });
+            await item.getByText(doc.signature, { exact: true }).waitFor();
+            await item.getByRole("button", { name: "lines 5–7", exact: true }).click();
+            await item.getByText("Content and dependencies", { exact: true }).click();
+            const values = item.getByText("local_value", { exact: true }).locator("xpath=following-sibling::dd[1]");
+            assert.equal(await values.innerText(), doc.local_value_dependencies.join(", "));
+        }
+        if (result.proof_states) {
+            const states = page.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
+            assert.equal(await states.count(), result.proof_states.length);
+            for (const [i, state] of result.proof_states.entries()) {
+                await states.nth(i).getByRole("button", { name: "line " + (state.line - 1), exact: true }).waitFor();
+                assert.equal(await states.nth(i).locator("pre").textContent(), state.proof_state);
+            }
+        }
+        if (result.lemma_names) {
+            const names = page.getByRole("heading", { name: /^Lemma names/ }).locator("..").getByRole("listitem");
+            assert.deepEqual(await names.allTextContents(), result.lemma_names);
+        }
+        if (result.disproved_theorems) {
+            const verdict = page.getByRole("heading", { name: /^Disprove/ }).locator("..");
+            for (const name of result.disproved_theorems) {
+                await verdict.getByText(name, { exact: true }).waitFor();
+                await verdict.getByText(result.negated[name], { exact: true }).waitFor();
+                assert.equal(await verdict.locator("pre").textContent(), result.results[name]);
+            }
+        }
+        await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
+        const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
+        assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
+    }
+    await checkSavedDiagnostic(page, origin, environment);
+    console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function checkSavedDiagnostic(page, origin, environment) {
+    const content = "theorem broken : False := by\n  exact True.intro";
+    const share = encodeShare("check", { content, environment, timeout_seconds: 30 });
+    await page.goto(origin + "/app/" + share.replace("#", "?"));
+    const posted = page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST");
+    await page.getByRole("button", { name: "Run check", exact: true }).click();
+    const result = await (await posted).json();
+    assert.equal(result.okay, false);
+    const diagnostic = result.lean_messages.errors.find(message => /^-:3:\d+/.test(message));
+    assert.ok(diagnostic, "The worker reports the second source line after adding the import");
+    const column = diagnostic.match(/^-:3:(\d+)/)[1];
+    const location = "line 2:" + column;
+    const message = diagnostic.slice(diagnostic.indexOf("error: ") + "error: ".length).trimEnd();
+    const entry = scope => scope.getByRole("listitem").filter({ has: page.getByText(message, { exact: true }) });
+    await entry(page).getByRole("button", { name: location, exact: true }).waitFor();
+
+    // Gateway history writes asynchronously. Read it through the signed-in Runs page.
+    const deadline = Date.now() + 15000;
+    let row;
+    do {
+        const history = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/rest/v1/engine_runs") && r.request().method() === "GET" && r.ok());
+        await page.goto(origin + "/app/runs");
+        const rows = await (await history).json();
+        row = rows.find(r => r.request_id === result.info.request_id);
+    } while (!row && Date.now() < deadline);
+    assert.ok(row, "The failed proof is present in signed-in history");
+    await page.locator('a[href="/app/runs/' + row.id + '"]').click();
+    const response = page.getByRole("region", { name: "Response" });
+    await entry(response).getByText(location, { exact: true }).waitFor();
+    assert.equal(await response.getByRole("button", { name: location, exact: true }).count(), 0);
+    console.log("Passed editor and saved run readback of the same line in a failed Lean proof");
+}

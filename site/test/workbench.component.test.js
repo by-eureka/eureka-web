@@ -706,3 +706,31 @@ test("a failed Explorer read leaves the previous file open without composing a r
     expect(page.getByRole("dialog", { name: "Ask Eureka" }).query()).toBeNull();
     expect(editorText()).toBe(helper);
 });
+
+test("result actions follow the submitted file and its revision across tab switches and history", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const pending = Promise.withResolvers();
+    runTool.mockReturnValueOnce(pending.promise);
+    await checkCurrent();
+    await activateFile("Main.lean");
+    pending.resolve({ okay: true, content: "import Init\n" + helper, proof_states: [{ line: 2, proof_state: "⊢ True" }] });
+    const replace = page.getByRole("button", { name: "Replace editor text" });
+    const jump = page.getByRole("button", { name: "line 1", exact: true });
+    const open = page.getByRole("button", { name: "Open in new file" });
+    await expect.element(open).toBeVisible();
+    expect(replace.elements()).toHaveLength(0);
+    expect(jump.elements()).toHaveLength(0);
+    await activateFile("Helper.lean");
+    await expect.element(replace).toBeVisible();
+    await expect.element(jump).toBeVisible();
+    await sourceEditor().fill(helper + "\n-- revised");
+    await page.getByRole("tab", { name: /Runs · 1/ }).click();
+    await page.getByRole("tabpanel").getByRole("button", { name: /check/ }).click();
+    await expect.element(open).toBeVisible();
+    expect(replace.elements()).toHaveLength(0);
+    expect(jump.elements()).toHaveLength(0);
+    await sourceEditor().fill(helper);
+    await replace.click();
+    await vi.waitFor(() => expect(editorText()).toBe("import Init\n" + helper));
+});

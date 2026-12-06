@@ -12,9 +12,10 @@
 
     // phase: idle | running | done | failed. `result` is the tool's JSON when
     // done; `error` an EngineError when failed. `elapsed` is seconds so far.
-    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, tool = "" } = $props();
+    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, sourceLineCount = Infinity, tool = "" } = $props();
 
     const fatalError = $derived(fatal(result));
+    const errorCount = $derived((result?.lean_messages?.errors?.length ?? 0) + (result?.tool_messages?.errors?.length ?? 0));
     const info = $derived(result?.info ?? null);
     const documents = $derived(result?.documents && typeof result.documents === "object" ? Object.entries(result.documents) : []);
     const STATS = ["timings", "repair_stats", "simplification_stats", "normalize_stats"];
@@ -22,11 +23,19 @@
     const disprove = $derived(result?.results && typeof result.results === "object" ? Object.keys(result.results) : []);
     let showRaw = $state(false);
 
+    function sourceLine(line) {
+        const mapped = line - offset;
+        return Number.isInteger(line) && mapped >= 1 && mapped <= sourceLineCount ? mapped : null;
+    }
+
     function lines(doc) {
         if (doc.line_pos == null) return "";
-        const a = doc.line_pos - offset;
-        const b = doc.end_line_pos != null ? doc.end_line_pos - offset : a;
-        return b !== a ? `lines ${a}–${b}` : `line ${a}`;
+        const mapped = sourceLine(doc.line_pos);
+        const a = mapped ?? doc.line_pos;
+        const end = doc.end_line_pos ?? doc.line_pos;
+        const b = mapped == null ? end : Math.min(sourceLineCount, end - offset);
+        const prefix = mapped == null ? "processed " : "";
+        return prefix + (b !== a ? `lines ${a}–${b}` : `line ${a}`);
     }
     const DEPS = ["local_value_dependencies", "local_type_dependencies", "external_value_dependencies", "external_type_dependencies", "local_syntactic_dependencies", "external_syntactic_dependencies"];
 </script>
@@ -74,6 +83,8 @@
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm" role="status">
             {#if typeof result.okay === "boolean"}
                 <span class={badge(result.okay ? "emerald" : "rose")}><span aria-hidden="true">{result.okay ? "✓" : "✗"}</span> okay: {result.okay}</span>
+            {:else if errorCount}
+                <span class={badge("rose")}>{errorCount} {errorCount === 1 ? "error" : "errors"}</span>
             {:else}
                 <span class={badge("zinc")}>done</span>
             {/if}
@@ -104,8 +115,8 @@
             </details>
         {/if}
 
-        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} />{/if}
-        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} />{/if}
+        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} {sourceLineCount} />{/if}
+        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} {sourceLineCount} />{/if}
 
         {#if Array.isArray(result.failed_declarations) && result.failed_declarations.length}
             <section class="rounded-lg border border-white/10 bg-white/[0.02] p-3">
@@ -153,11 +164,12 @@
                 <h3 class="text-sm font-semibold text-white">Proof states <span class="text-xs font-normal text-zinc-500">{result.proof_states.length}</span></h3>
                 <ol class="mt-2 space-y-1.5">
                     {#each result.proof_states as ps}
+                        {@const line = sourceLine(ps.line)}
                         <li class="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-2">
-                            {#if onjump}
-                                <button type="button" onclick={() => onjump(ps.line - offset, 0)} class="pt-1.5 text-left font-mono text-xs text-zinc-500 hover:text-white">line {ps.line - offset}</button>
+                            {#if onjump && line != null}
+                                <button type="button" onclick={() => onjump(line, 0)} class="pt-1.5 text-left font-mono text-xs text-zinc-500 hover:text-white">line {line}</button>
                             {:else}
-                                <span class="pt-1.5 font-mono text-xs text-zinc-500">line {ps.line - offset}</span>
+                                <span class="pt-1.5 font-mono text-xs text-zinc-500">{line == null ? "processed line" : "line"} {line ?? ps.line}</span>
                             {/if}
                             <pre class="wb-scroll overflow-x-auto rounded-md bg-zinc-950/80 p-2 font-mono text-xs leading-5 text-zinc-200 ring-1 ring-white/5">{ps.proof_state}</pre>
                         </li>
@@ -171,6 +183,7 @@
                 <h3 class="text-sm font-semibold text-white">Documents <span class="text-xs font-normal text-zinc-500">{documents.length}</span></h3>
                 <ul class="mt-2 space-y-2">
                     {#each documents as [name, doc] (name)}
+                        {@const line = sourceLine(doc.line_pos)}
                         <li class="rounded-md border border-white/10 p-2.5">
                             <div class="flex flex-wrap items-center gap-2">
                                 <span class="font-mono text-sm text-zinc-100">{name}</span>
@@ -178,7 +191,7 @@
                                 {#if doc.is_sorry}<span class={badge("amber")}>sorry</span>{/if}
                                 {#if doc.declaration_messages?.errors?.length}<span class={badge("rose")}>{doc.declaration_messages.errors.length} error{doc.declaration_messages.errors.length === 1 ? "" : "s"}</span>{/if}
                                 <span class="ml-auto text-xs text-zinc-500">
-                                    {#if onjump && doc.line_pos != null}<button type="button" onclick={() => onjump(doc.line_pos - offset, 0)} class="hover:text-white">{lines(doc)}</button>{:else}{lines(doc)}{/if}{#if doc.index != null} · #{doc.index}{/if}
+                                    {#if onjump && line != null}<button type="button" onclick={() => onjump(line, 0)} class="hover:text-white">{lines(doc)}</button>{:else}{lines(doc)}{/if}{#if doc.index != null} · #{doc.index}{/if}
                                 </span>
                             </div>
                             {#if doc.signature}<pre class="wb-scroll mt-1.5 overflow-x-auto font-mono text-xs leading-5 text-zinc-300">{doc.signature}</pre>{/if}
