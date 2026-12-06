@@ -220,7 +220,7 @@
         try { jobs = await listJobs(50); jobsError = ""; } catch (e) { jobsError = e.message || String(e); jobs = jobs ?? []; }
         // A finished job also moved the key's counters.
         if (keyLoaded) loadModelKey();
-        try { spend = await getServiceSpend(); } catch { /* the bar just leaves the figure out */ }
+        try { spend = await getServiceSpend(); } catch { spend = null; }
     }
     async function stop(job) {
         if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;

@@ -32,4 +32,19 @@ end
 $$;
 revoke all on function public.finish_personal_job(uuid, uuid, jsonb, text) from public, anon, authenticated;
 grant execute on function public.finish_personal_job(uuid, uuid, jsonb, text) to service_role;
+
+-- The browser sees the signed-in account's rows through the existing jobs policies.
+-- A service-role reader may ask about a specific account or all accounts.
+create index if not exists jobs_shared_user_start on public.jobs (user_id, started_at) where provider = 'shared';
+create or replace function public.shared_model_spend(account_id uuid default null,
+        since timestamptz default null, excluding_job uuid default null)
+returns numeric language sql stable security invoker set search_path = '' as $$
+    select coalesce(sum(case when status = 'running' then (progress->>'cost_usd')::numeric else cost_usd end), 0)
+    from public.jobs
+    where provider = 'shared' and (account_id is null or user_id = account_id)
+      and (excluding_job is null or id <> excluding_job)
+      and (since is null or status = 'running' or started_at >= since)
+$$;
+revoke all on function public.shared_model_spend(uuid, timestamptz, uuid) from public, anon;
+grant execute on function public.shared_model_spend(uuid, timestamptz, uuid) to authenticated, service_role;
 commit;

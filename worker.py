@@ -312,11 +312,8 @@ def harness_env(base: Path) -> dict:
 
 # via: "direct" (BASE_URL) or "litellm" (the gateway, with a Tapis token)
 vista = {"online": None, "via": "", "detail": "not checked yet", "checked": 0.0, "published": 0.0}
-shared = {"ok": None, "detail": "not checked yet", "checked": 0.0, "spent": 0.0, "spent_checked": 0.0,
-          "by_user": {}, "by_user_checked": 0.0}
+shared = {"ok": None, "detail": "not checked yet", "checked": 0.0}
 retrieval = {"on": False, "detail": "not checked yet", "checked": 0.0}
-live_cost: dict[str, float] = {}   # running jobs on the service's key -> estimated cost so far
-live_users: dict[tuple, float] = {}  # the same, keyed (user id, job id)
 backend = {"active": None, "pods": None, "pods_detail": "not checked yet", "local": None, "local_detail": "",
            "checked": 0.0, "probing": False, "pods_failures": 0}
 local_jobs: set[str] = set()  # jobs whose sandboxes are containers on this server
@@ -535,34 +532,27 @@ def today_start() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
 
 
-def shared_spent() -> float:
+def shared_model_spend(filters: dict) -> float | None:
+    try:
+        return float(rest("rpc/shared_model_spend", "POST", "", filters))
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as error:
+        print("reading shared model usage failed:", error, flush=True)
+        return None
+
+
+def shared_spent() -> float | None:
     """Estimated spend on the service's key today (UTC): finished jobs plus running ones."""
-    if time.time() - shared["spent_checked"] >= 60:
-        try:
-            rows = api("GET", f"?provider=eq.{SHARED}&started_at=gte.{today_start().replace('+', '%2B')}"
-                              "&status=neq.running&select=cost_usd")
-            shared.update(spent=sum(float(r.get("cost_usd") or 0) for r in rows), spent_checked=time.time())
-        except Exception as error:
-            print("reading today's spend failed:", error, flush=True)
-    return shared["spent"] + sum(live_cost.values())
+    return shared_model_spend({"since": today_start()})
 
 
-def user_spent(user_id: str) -> float:
+def user_spent(user_id: str, excluding_job: str | None = None) -> float | None:
     """What an account has used of the service's key in all: finished jobs plus running ones."""
-    if time.time() - shared["by_user_checked"] >= 30:
-        try:
-            rows = api("GET", f"?provider=eq.{SHARED}&status=neq.running&cost_usd=not.is.null&select=user_id,cost_usd")
-            totals: dict[str, float] = {}
-            for r in rows:
-                totals[r["user_id"]] = totals.get(r["user_id"], 0.0) + float(r["cost_usd"] or 0)
-            shared.update(by_user=totals, by_user_checked=time.time())
-        except Exception as error:
-            print("reading accounts' spend failed:", error, flush=True)
-    return shared["by_user"].get(user_id, 0.0) + sum(cost for (uid, _), cost in live_users.items() if uid == user_id)
+    return shared_model_spend({"account_id": user_id, "excluding_job": excluding_job})
 
 
 def has_credit(user_id: str) -> bool:
-    return user_spent(user_id) < SHARED_USER_LIMIT
+    spent = user_spent(user_id)
+    return spent is not None and spent < SHARED_USER_LIMIT
 
 
 def probe_retrieval() -> tuple[bool, str]:
@@ -582,7 +572,8 @@ def probe_retrieval() -> tuple[bool, str]:
 
 
 def shared_usable() -> bool:
-    return bool(shared["ok"]) and shared_spent() < SHARED_DAILY_LIMIT
+    spent = shared_spent() if shared["ok"] else None
+    return spent is not None and spent < SHARED_DAILY_LIMIT
 
 
 def probe_shared() -> tuple[bool, str]:
@@ -606,10 +597,11 @@ def serving() -> tuple[str, str]:
     """(serving, detail) for the status bar: whose credentials a new job without a key of
     its own would use right now."""
     spent = shared_spent() if shared["ok"] else 0.0
-    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account; ${spent:.2f} used by everyone today"
+    today = "today's usage is unavailable" if spent is None else f"${spent:.2f} used by everyone today"
+    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account; {today}"
               + (f" of ${SHARED_DAILY_LIMIT:.0f}" if SHARED_DAILY_LIMIT != float("inf") else ""))
     key = f"the model Eureka provides ({SHARED_MODEL})"
-    if SERVE_WITH == "shared" and shared["ok"]:
+    if SERVE_WITH == "shared" and shared["ok"] and spent is not None:
         if spent < SHARED_DAILY_LIMIT:
             return SHARED, f"{key}; {budget}"
         if not vista["online"]:
@@ -617,10 +609,10 @@ def serving() -> tuple[str, str]:
     if vista["online"]:
         return "vista", f"{LITELLM_MODEL if vista['via'] == 'litellm' else VISTA_MODEL} on VISTA" + \
             (" through TACC's gateway" if vista["via"] == "litellm" else "")
-    if shared["ok"] and spent < SHARED_DAILY_LIMIT:
+    if shared["ok"] and spent is not None and spent < SHARED_DAILY_LIMIT:
         return SHARED, f"VISTA is not answering; {key}; {budget}"
     if shared_key():
-        reason = shared["detail"] or ("today's budget is used" if shared["ok"] else "")
+        reason = today if spent is None else shared["detail"] or ("today's budget is used" if shared["ok"] else "")
         return "", f"the model Eureka provides is not usable right now ({reason or vista['detail']}); jobs run on your own model key"
     return "", "Eureka provides no model of its own; jobs run on the model, gateway and key you choose"
 
@@ -1382,15 +1374,16 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
             print("job", job["id"], "live update failed:", error, flush=True)
 
     cancel_checked = 0.0
-    before = user_spent(job["user_id"]) if on_service else 0.0
+    other_jobs = 0.0
     try:
         while alive(pid, launched):
             read_trace(out / "trace.jsonl", trace)
             publish()
             spent = cost_usd(trace["usage"], price)
             if on_service:
-                live_cost[job["id"]] = spent
-                live_users[(job["user_id"], job["id"])] = spent
+                observed = user_spent(job["user_id"], excluding_job=job["id"])
+                if observed is not None:
+                    other_jobs = observed
             if not stopped and time.time() - cancel_checked >= 10:
                 cancel_checked = time.time()
                 try:
@@ -1403,7 +1396,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
                 pass
             elif time.time() > deadline:
                 stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
-            elif on_service and before + spent >= SHARED_USER_LIMIT:
+            elif on_service and round(other_jobs + spent, 6) >= SHARED_USER_LIMIT:
                 stopped = (f"stopped: your account has used the ${SHARED_USER_LIMIT:.2f} of model use this service "
                            f"provides{note}; add a model key of your own to continue")
             elif on_service and spent >= SHARED_JOB_LIMIT:
@@ -1460,12 +1453,6 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
         dropped = evict_build_caches()
         if dropped:
             print("compiled-module caches dropped:", ", ".join(dropped), flush=True)
-        if on_service:
-            # Count it in today's spend straight away (the cached sum is up to a minute old).
-            done = live_cost.pop(job["id"], 0.0)
-            shared["spent"] += done
-            live_users.pop((job["user_id"], job["id"]), None)
-            shared["by_user"][job["user_id"]] = shared["by_user"].get(job["user_id"], 0.0) + done
 
 
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness

@@ -56,11 +56,11 @@ export function proverState(status, now = Date.now()) {
     return { ...common, kind: "own", label: "Prover online", detail: status.serving_detail || "Eureka provides no model of its own right now." };
 }
 
-// What this account has used of the model the service provides (finished jobs; RLS limits to own jobs).
+// Finished and in-flight usage across this account's jobs, under the jobs table's read policies.
 export async function getServiceSpend() {
-    const { data, error } = await db.from("jobs").select("cost_usd").eq("provider", SERVICE_KEY).not("cost_usd", "is", null);
+    const { data, error } = await db.rpc("shared_model_spend");
     if (error) throw error;
-    return (data ?? []).reduce((n, r) => n + (Number(r.cost_usd) || 0), 0);
+    return Number(data);
 }
 
 const KEY_COLUMNS = "user_id, provider, gateway, base_url, model, key_hint, spend_limit_usd, use_when, price_input, price_cached, price_output, checked_at, check_error, spent_usd, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, jobs_run, last_used_at, last_error, created_at, updated_at";

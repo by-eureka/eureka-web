@@ -29,7 +29,10 @@
     const summary = $derived.by(() => {
         if (state.kind === "online") {
             if (ownAlways) return `Your jobs run on your own model (${mine}), as you chose.`;
-            if (state.serving === SERVICE_KEY && credit?.out) return usable ? `You have used the ${usd(credit.limit)} of model use Eureka provides per account, so your jobs now run on your own model (${mine}).` : `You have used the ${usd(credit.limit)} of model use Eureka provides per account. Choose a model of your own to keep going; new jobs wait until then.`;
+            if (state.serving === SERVICE_KEY && credit?.out) {
+                if (status.vista_online) return "Your shared allowance is used. Your jobs now run on Eureka's VISTA deployment at TACC.";
+                return usable ? `You have used the ${usd(credit.limit)} of model use Eureka provides per account, so your jobs now run on your own model (${mine}).` : `You have used the ${usd(credit.limit)} of model use Eureka provides per account. Choose a model of your own to keep going; new jobs wait until then.`;
+            }
             if (state.serving === SERVICE_KEY) return `Your jobs run on a model Eureka provides at no cost to you${credit ? `: each account has ${usd(credit.limit)} of model use, and you have used ${usd(credit.used)}` : ""}. You can choose your own model instead.`;
             return "Your jobs run on Eureka's VISTA deployment at TACC at no cost to you. You can choose your own model instead.";
         }

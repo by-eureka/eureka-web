@@ -6,6 +6,8 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     assert.deepEqual(cases.map(job => job.files.length).sort(), [1, 2]);
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
+    await page.goto(origin + "/app/prove");
+    await page.getByRole("status", { name: "Prover status" }).getByText("$10.71 of $20.00 used", { exact: true }).waitFor();
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     for (const job of cases) {
         await page.goto(origin + "/app/prove/" + job.id);

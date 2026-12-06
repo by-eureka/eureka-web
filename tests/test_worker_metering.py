@@ -132,3 +132,45 @@ class MeteredWorker(unittest.TestCase):
         worker.guarded(lambda job: worker.finish(job, "verified", "", "proof", usage=TOKENS), self.job)
         self.assertEqual([c.args[0] for c in self.transport.call_args_list], ["rpc/finish_personal_job"])
         self.sleep.assert_not_called()
+
+    def test_shared_job_stops_when_another_job_spends_the_remaining_account_credit(self):
+        self.job["provider"] = worker.SHARED
+        self.alive.side_effect = [True, True, False]
+        totals = iter([0.1, 0.5])
+        finishes = []
+        def with_shared_usage(table, method, query="", body=None, **kwargs):
+            if table == "rpc/shared_model_spend":
+                self.assertEqual(body, {"account_id": self.job["user_id"], "excluding_job": self.job["id"]})
+                return next(totals)
+            if table == "jobs" and method == "PATCH" and "finished_at" in body:
+                finishes.append(body)
+            return self.request(table, method, query, body, **kwargs)
+        self.transport.side_effect = with_shared_usage
+        with patch.object(worker, "SHARED_USER_LIMIT", 1):
+            worker.wait(self.job, self.out)
+        self.stop.assert_called_once()
+        self.sleep.assert_called_once_with(5)
+        final, = finishes
+        self.assertIn("your account has used the $1.00", final["log"])
+        self.assertEqual(final["cost_usd"], 0.5)
+
+    def test_shared_job_cap_uses_the_current_trace_independently_of_daily_admission(self):
+        self.job["provider"] = worker.SHARED
+        with (patch.object(worker, "user_spent", return_value=0.1), patch.object(worker, "SHARED_USER_LIMIT", 5),
+              patch.object(worker, "SHARED_JOB_LIMIT", 0.5), patch.object(worker, "shared_spent") as daily):
+            worker.wait(self.job, self.out)
+        self.stop.assert_called_once()
+        self.assertIn("budget of $0.50 per job", json.loads((self.out.parent / "stop.json").read_text())["reason"])
+        daily.assert_not_called()
+
+    def test_unavailable_accounting_leaves_shared_jobs_queued_and_keeps_vista_available(self):
+        self.transport.side_effect = TimeoutError("database unavailable")
+        with (patch.dict(worker.shared, ok=True), patch.dict(worker.vista, online=False),
+              patch.object(worker, "shared_key", return_value="fixture")):
+            self.assertFalse(worker.shared_usable())
+            self.assertFalse(worker.has_credit("account"))
+            route, reason = worker.serving()
+            self.assertEqual(route, "")
+            self.assertIn("today's usage is unavailable", reason)
+            worker.vista["online"] = True
+            self.assertEqual(worker.serving()[0], "vista")

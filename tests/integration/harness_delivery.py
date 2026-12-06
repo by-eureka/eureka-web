@@ -14,6 +14,7 @@ import sys
 import tempfile
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Barrier
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -74,6 +75,25 @@ def check_account_transactions(request, job, account, counters_query):
     stored, = request(f"/rest/v1/jobs?id=eq.{job_id}")
     assert stored["usage"] == usage and stored["cost_usd"] == result["cost_usd"]
     assert request(counters_query) == []
+
+
+def check_shared_allowance(request, account, env):
+    template = {"lean": "example : True := trivial", "theorems": ["demo"], "provider": "shared", "user_id": account}
+    old = "2000-01-01T00:00:00Z"
+    completed = {**template, "status": "verified", "created_at": old, "started_at": old, "finished_at": old, "cost_usd": 0.01}
+    # A default PostgREST result page holds 1,000 rows.
+    request("/rest/v1/jobs", body=[completed] * 1001)
+    today = datetime.now(timezone.utc).isoformat()
+    active, = request("/rest/v1/jobs", body={**template, "status": "running", "started_at": today, "progress": {"cost_usd": 0.70}})
+    other = request("/auth/v1/admin/users", body={"email": "other-budget@example.test", "email_confirm": True})
+    request("/rest/v1/jobs", body={**completed, "user_id": other["id"], "started_at": today, "finished_at": today, "cost_usd": 8})
+    request("/rest/v1/jobs", body={**template, "user_id": other["id"], "status": "running", "started_at": today, "progress": {"cost_usd": 2}})
+    balances = subprocess.check_output([sys.executable, "-c",
+        "import json, sys, worker; print(json.dumps([worker.user_spent(sys.argv[1]), worker.shared_spent()]))",
+        account], cwd=SITE.parent, env=env, text=True)
+    totals = json.loads(balances)
+    assert totals == [10.71, 10.70], (totals, active["id"])
+    request("/rest/v1/prover_status", body={"id": 1, "serving": "shared", "user_credit_usd": 20})
 
 
 def deliver(root, settings, fixtures):
@@ -144,6 +164,7 @@ def deliver(root, settings, fixtures):
         assert request(events_query) == events, "Replaying the trace must preserve the original events"
         cases.append({"id": job_id, "files": expected["files"]})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
+    check_shared_allowance(request, account["id"], env)
     return cases
 
 
