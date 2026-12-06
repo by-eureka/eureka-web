@@ -969,10 +969,11 @@
     }
 
     // Jump to a line, in another project file when `fileId` is given.
-    function jump(line, col = 0, fileId = null) {
+    async function jump(line, col = 0, fileId = null) {
         if (fileId && fileId !== file?.id) {
-            const f = currentProject?.files?.find((x) => x.id === fileId) ?? allFiles.find((x) => x.f.id === fileId)?.f;
-            if (f) { openSavedFile(f, { line, project: projectOf(fileId) }); return; }
+            const target = tabs.find(t => t.file?.id === fileId)?.file ?? currentProject?.files?.find(f => f.id === fileId)
+                ?? allFiles.find(row => row.f.id === fileId)?.f ?? { id: fileId };
+            if (!await openSavedFile(target, { project: projectOf(fileId) }) || file?.id !== fileId) return;
         }
         editor?.goTo(line, col);
     }

@@ -44,7 +44,7 @@ export default defineConfig({
                 "src/app/routes/Docs.svelte": { lines: 100, functions: 100 },
                 "src/app/routes/Environments.svelte": { lines: 100 },
                 "src/app/routes/Files.svelte": { lines: 100, functions: 100 },
-                "src/app/routes/Workbench.svelte": { lines: 87, functions: 80, branches: 68 },
+                "src/app/routes/Workbench.svelte": { lines: 89, functions: 80, branches: 71 },
                 "src/app/components/Explorer.svelte": { lines: 96 },
                 "src/app/components/Results.svelte": { lines: 100, functions: 100 },
                 "src/app/components/Messages.svelte": { lines: 100, functions: 100 },

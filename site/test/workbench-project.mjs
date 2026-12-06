@@ -157,7 +157,9 @@ async function checkProjectWithEngine(page, origin, environment, source, helper)
 
     const broken = "theorem helper_result : False := by trivial";
     await source.fill(broken);
-    for (const result of await checkBoth(broken)) {
+    await page.getByRole("tab", { name: "Main.lean", exact: true }).getByRole("button").first().click();
+    const rejected = await checkBoth(broken);
+    for (const result of rejected) {
         assert.equal(result.okay, false, "The broken draft must fail in both modules");
         assert.ok(result.failed_declarations.includes("helper_result"));
     }
@@ -166,6 +168,14 @@ async function checkProjectWithEngine(page, origin, environment, source, helper)
     for (const file of ["Helper.lean", "Main.lean"]) {
         await problems.getByText(file, { exact: true }).waitFor();
     }
+    // The helper draft is a single ASCII line, so the returned column is also the editor offset.
+    const helperError = rejected[1].lean_messages.errors[0];
+    const position = /:(\d+):(\d+)(?:-\d+:\d+)?: error:/.exec(helperError);
+    assert.ok(position && Number(position[2]) > 0, helperError);
+    const heading = problems.getByRole("listitem").filter({ has: page.getByText("Helper.lean", { exact: true }) });
+    await heading.locator("xpath=following-sibling::li[1]").getByRole("button").click();
+    await page.locator('[role="tab"][aria-selected="true"]').filter({ hasText: "Helper.lean" }).waitFor();
+    await page.getByText("Ln 1, Col " + (Number(position[2]) + 1), { exact: true }).waitFor();
     assert.equal(await source.innerText(), broken);
     console.log("Passed signed-in Git project checks for a valid and a broken unsaved dependency");
 

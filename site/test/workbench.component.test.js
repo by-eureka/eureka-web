@@ -165,6 +165,55 @@ async function openSecondFile() {
     await expect.element(page.getByRole("tab", { name: "Main.lean" })).toHaveAttribute("aria-selected", "true");
 }
 
+test("a project diagnostic opens the checked draft at its reported line and column", async () => {
+    const draft = helper + "\nexample : True := helper";
+    await sourceEditor().fill(draft);
+    await openSecondFile();
+    runTool.mockImplementation(async (_tool, body) => body.content === draft
+        ? { okay: false, content: draft, lean_messages: { errors: ["-:2:10: error: check this expression"] } }
+        : { okay: true });
+    await checkAll();
+    const problems = page.getByRole("region", { name: "Problems" });
+    await problems.getByRole("button", { name: /check this expression/ }).click();
+    await expect.element(page.getByRole("tab", { name: "Helper.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(draft);
+    await expect.element(page.getByText("Ln 2, Col 11", { exact: true })).toBeVisible();
+});
+
+test("a diagnostic for a newly listed project file reads that file and leaves later navigation in control", async () => {
+    const extra = asFile(project.id, "New.lean", "example : True := trivial", { owner: "tester", head: "new" });
+    projectFiles.mockResolvedValueOnce([...files, extra]);
+    runTool.mockImplementation(async (_tool, body) => body.content === extra.content
+        ? { okay: false, content: extra.content, lean_messages: { errors: ["-:1:8: error: new file diagnostic"] } }
+        : { okay: true });
+    await openSecondFile();
+    await checkAll();
+    const read = Promise.withResolvers();
+    getFile.mockReturnValueOnce(read.promise);
+    await page.getByRole("region", { name: "Problems" }).getByRole("button", { name: /new file diagnostic/ }).click();
+    await vi.waitFor(() => expect(getFile).toHaveBeenCalledWith(extra.id));
+    await activateFile("Helper.lean");
+    read.resolve(extra);
+    await expect.element(page.getByRole("tab", { name: "New.lean", exact: true })).toBeVisible();
+    await expect.element(page.getByRole("tab", { name: "Helper.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(helper);
+    await expect.element(page.getByText("Ln 1, Col 1", { exact: true })).toBeVisible();
+});
+
+test.each(["guest", "account"])("opening a shared line link as a %s selects its position in the loaded source", async mode => {
+    await unmount(workbench); workbench = null;
+    const publicFile = { id: "line-link", user_id: "author", is_public: true, name: "Public.lean", content: helper + "\n\nexample : True := helper" };
+    history.replaceState(null, "", "/app/files/line-link#L3");
+    auth.session = mode === "guest" ? null : { user: { id: "tester" } };
+    getFile.mockResolvedValue(publicFile);
+    fileProjects.mockResolvedValue([]); myMemberships.mockResolvedValue(new Map());
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "file", params: { id: publicFile.id } } } });
+    await expect.element(page.getByText("Ln 3, Col 1", { exact: true })).toBeVisible();
+    expect(editorText()).toBe(publicFile.content);
+    await expect.element(sourceEditor()).toHaveAttribute("contenteditable", "false");
+    expect(location.hash).toBe("#L3");
+});
+
 test("the API tab copies each language using the same unsaved project sources as a run", async () => {
     await openSecondFile();
     await activateFile("Helper.lean");
