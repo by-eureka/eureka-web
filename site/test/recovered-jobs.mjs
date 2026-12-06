@@ -47,10 +47,22 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     await page.getByText("3: firstProof, Nat, lastProof", { exact: true }).waitFor();
     console.log("Passed complete trace readback across the database row cap");
     const { id, name, files } = await submitBrowserProject(page, origin);
+    const jobResponse = method => r => {
+        const url = new URL(r.url());
+        return r.request().method() === method && url.pathname === "/rest/v1/jobs" && url.searchParams.get("id") === "eq." + id;
+    };
     page.once("dialog", dialog => dialog.accept());
+    const receipt = page.waitForResponse(jobResponse("PATCH"));
     await page.getByRole("button", { name: "Stop", exact: true }).click();
+    const update = await receipt;
+    assert.equal(update.status(), 200);
+    const [{ cancel_requested_at }] = await update.json();
+    assert.equal(Date.parse(cancel_requested_at), Date.parse(update.request().postDataJSON().cancel_requested_at));
     await page.getByText("stopping…", { exact: true }).waitFor();
+    const reloaded = page.waitForResponse(jobResponse("GET"));
     await page.reload();
+    const [persisted] = await (await reloaded).json();
+    assert.equal(persisted.cancel_requested_at, cancel_requested_at);
     await page.getByRole("heading", { name, exact: true }).waitFor();
     await page.getByText("stopping…", { exact: true }).waitFor();
     const sent = process.env.EUREKA_TEST_SUBMISSION;

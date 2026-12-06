@@ -21,7 +21,7 @@ function people(page) {
     return page.getByRole("tab", { name: /^People/ }).click();
 }
 
-async function invite(owner) {
+export async function inviteVisitor(owner) {
     await owner.getByLabel("Email address").fill(email.toUpperCase());
     await owner.getByRole("button", { name: "Invite", exact: true }).click();
     await owner.getByLabel("Role of " + email).waitFor();
@@ -36,7 +36,7 @@ export async function checkProjectCollaboration(owner, origin, project, realtime
     const url = origin + "/app/projects/" + project;
     await owner.goto(url);
     await people(owner);
-    await invite(owner);
+    await inviteVisitor(owner);
     await owner.getByText("pending", { exact: true }).waitFor();
 
     // Lose the membership write. A fresh page must show the original member and invitation.
@@ -104,7 +104,7 @@ export async function checkProjectCollaboration(owner, origin, project, realtime
         await people(owner);
         await owner.getByRole("tab", { name: "People · 1", exact: true }).waitFor();
 
-        await invite(owner);
+        await inviteVisitor(owner);
         const [removed] = await Promise.all([owner.waitForResponse(r => r.url().endsWith("/rest/v1/rpc/engine_remove_project_member")), remove(owner)]);
         assert.ok(removed.ok());
         await repeatRequest(owner, removed);

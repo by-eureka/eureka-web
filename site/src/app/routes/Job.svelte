@@ -23,15 +23,24 @@
     let now = $state(Date.now());
     let observation = 0;
     let stopping = $state(false);
+    let refreshJob;
+
+    // A stop request is durable even if a snapshot or live event predates its receipt.
+    function mergeJob(previous, row) {
+        return { ...previous, ...row, cancel_requested_at: row.cancel_requested_at ?? previous?.cancel_requested_at };
+    }
 
     async function stop() {
         if (stopping || !confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? A candidate already submitted can still be verified.")) return;
         const current = observation;
         stopping = true;
         try {
-            await cancelJob(job.id);
-            if (current === observation && stoppable(job)) {
-                job = { ...job, cancel_requested_at: new Date().toISOString() };
+            const requested = await cancelJob(job.id);
+            if (current !== observation) return;
+            if (!requested) {
+                await refreshJob();
+            } else if (stoppable(job)) {
+                job = { ...job, cancel_requested_at: requested };
                 toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 });
             }
         } catch (e) {
@@ -70,11 +79,10 @@
                 if (!snapshot) { error = "This job does not exist or is not yours."; return; }
                 // A published result is final. While a read is in flight, keep live
                 // changes newer than its snapshot and merge overlapping history by seq.
-                const latest = { ...snapshot, ...updates };
+                const latest = mergeJob(snapshot, updates);
                 if (snapshot.progress?.updated_at > updates?.progress?.updated_at) latest.progress = snapshot.progress;
-                if (snapshot.cancel_requested_at) latest.cancel_requested_at = snapshot.cancel_requested_at;
                 if (!(job?.finished_at && stoppable(latest))) {
-                    job = snapshot.finished_at && stoppable(updates) ? snapshot : latest;
+                    job = mergeJob(job, snapshot.finished_at && stoppable(updates) ? snapshot : latest);
                 }
                 const bySeq = new Map(events.map(e => [e.seq, e]));
                 for (const e of history) bySeq.set(e.seq, e);
@@ -86,14 +94,15 @@
                 if (reading === request) updates = null;
             }
         }
+        refreshJob = refresh;
         refresh();
         const unwatch = watchJob(jobId, {
             onReady: refresh,
             onJob(row) {
                 if (current !== observation) return;
                 if (stoppable(row) && (job?.finished_at || updates?.finished_at)) return;
-                if (updates) Object.assign(updates, row);
-                if (job) job = { ...job, ...row };
+                if (updates) updates = mergeJob(updates, row);
+                if (job) job = mergeJob(job, row);
             },
             onEvent(row) {
                 if (current === observation && !events.some(e => e.seq === row.seq))
@@ -269,7 +278,7 @@
                 </p>
             </div>
             <span class="flex items-center gap-2">
-                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else}<button type="button" disabled={stopping} onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
+                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else if job.user_id === account}<button type="button" disabled={stopping} onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
                 <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
             </span>
         </div>

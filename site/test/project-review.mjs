@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { inviteVisitor, newVisitorContext } from "./project-collaboration.mjs";
 import { checkSourcePassage } from "./source-passage.mjs";
 
 export async function checkProjectReview(page, origin, fixture, environment) {
@@ -114,10 +115,12 @@ async function checkThreadReply(page, repo, headers, root, stopped) {
     const { id, job_id } = await response.json();
     const endpoint = repo + "/requests/" + id;
     await thread.getByText(prompt, { exact: true }).waitFor();
-    const stop = page.waitForResponse(r => r.url() === endpoint + "/cancel" && r.request().method() === "POST");
-    await thread.getByRole("button", { name: "Stop", exact: true }).click();
-    assert.equal((await stop).status(), 200);
-    await thread.getByText("Stopped", { exact: true }).waitFor({ timeout: 20000 });
+    await checkSharedJobStop(page, repo, job_id, async () => {
+        const stop = page.waitForResponse(r => r.url() === endpoint + "/cancel" && r.request().method() === "POST");
+        await thread.getByRole("button", { name: "Stop", exact: true }).click();
+        assert.equal((await stop).status(), 200);
+        await thread.getByText("Stopped", { exact: true }).waitFor({ timeout: 20000 });
+    });
     await reply.waitFor();
     const saved = await page.request.get(endpoint, { headers });
     assert.equal(saved.status(), 200);
@@ -135,4 +138,51 @@ async function checkThreadReply(page, repo, headers, root, stopped) {
         console.log("Passed Realtime delivery of the cancelled project request");
     }
     console.log("Passed signed-in Git follow-up, worker cancellation and live thread readback");
+}
+
+// An owner can leave the confirmation dialog open while the worker finishes from another tab.
+async function checkSharedJobStop(page, repo, jobId, stopFromThread) {
+    const { origin, pathname } = new URL(repo);
+    const projectUrl = origin + "/app/projects/" + pathname.split("/").at(-1);
+    const jobUrl = origin + "/app/prove/" + jobId;
+    const owner = await page.context().newPage();
+    const visitorContext = await newVisitorContext(page, origin);
+    try {
+        await owner.goto(projectUrl);
+        await owner.getByRole("tab", { name: /^People/ }).click();
+        await inviteVisitor(owner);
+        const visitor = await visitorContext.newPage();
+        await visitor.goto(projectUrl);
+        await visitor.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+        await visitor.getByRole("tab", { name: /^People/ }).click();
+        await visitor.getByText(/You are an editor here/).waitFor();
+        await visitor.goto(jobUrl);
+        await visitor.getByText(/Waiting for a prover slot/).waitFor();
+        assert.equal(await visitor.getByRole("button", { name: "Stop", exact: true }).count(), 0);
+
+        await owner.goto(jobUrl);
+        const confirmation = owner.waitForEvent("dialog");
+        const click = owner.getByRole("button", { name: "Stop", exact: true }).click();
+        const dialog = await confirmation;
+        let patch;
+        try {
+            assert.equal(dialog.message(), "Remove this job from the queue?");
+            await stopFromThread();
+            patch = owner.waitForResponse(r => r.request().method() === "PATCH" &&
+                new URL(r.url()).pathname === "/rest/v1/jobs" && new URL(r.url()).searchParams.get("id") === "eq." + jobId);
+        } finally {
+            await dialog.accept();
+            await click;
+        }
+        const result = await patch;
+        assert.equal(result.status(), 200);
+        assert.deepEqual(await result.json(), [], "Postgres must acknowledge zero updates to the finished job");
+        await owner.getByText("Stopped", { exact: true }).waitFor();
+        await visitor.reload();
+        await visitor.getByText("Stopped", { exact: true }).waitFor();
+        console.log("Passed shared proof readback and a stop confirmed after the worker had already finished");
+    } finally {
+        await visitorContext.close();
+        await owner.close();
+    }
 }

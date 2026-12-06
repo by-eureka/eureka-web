@@ -125,12 +125,27 @@ test("one pending submission cannot duplicate a job or erase the next draft", as
 
 test("cancellation targets the selected run, and declining confirmation leaves it queued", async () => {
     listJobs.mockResolvedValue([{ id: "queued", created_at: new Date().toISOString(), status: "queued", workflow: "autoprove", lean: source, theorems: ["first"] }]);
+    cancelJob.mockResolvedValue("2026-01-01T00:01:00Z");
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
     await show(); await button("Stop").click();
     expect(cancelJob).not.toHaveBeenCalled();
     await button("Stop").click();
     expect(confirm).toHaveBeenCalledWith("Remove this job from the queue?");
     expect(cancelJob).toHaveBeenCalledWith("queued");
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("Stop requested."));
+});
+
+test("the job list reloads a result that finished while its owner was confirming Stop", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const job = { id: "race", theorems: ["first"], workflow: "autoprove", created_at: new Date().toISOString(), lean: source };
+    listJobs.mockResolvedValue([{ ...job, status: "running" }]);
+    cancelJob.mockResolvedValue(null);
+    await show();
+    await expect.element(button("Stop")).toBeVisible();
+    listJobs.mockResolvedValue([{ ...job, status: "verified", proof: source.replace("sorry", "trivial") }]);
+    await button("Stop").click();
+    await expect.element(page.getByText("Proved", { exact: true })).toBeVisible();
+    expect(toasts.list).toHaveLength(0);
 });
 
 test("opening model settings before the account read finishes preserves the saved gateway and budget", async () => {

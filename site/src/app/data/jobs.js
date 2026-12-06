@@ -43,7 +43,7 @@ export function jobTitle(job) {
 const BASE_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, retrieval, cancel_requested_at, workflow, report, result_files, harness, "
     + "spec_files:spec->files, spec_prompt:spec->>prompt, spec_refute:spec->>refute, paper_arxiv:spec->paper->>arxiv, paper_name:spec->paper->>name";
 const LIST_COLUMNS = BASE_COLUMNS + ", progress_agents:progress->agents, progress_tools:progress->tools, progress_turns:progress->turns";
-const JOB_COLUMNS = BASE_COLUMNS + ", progress";
+const JOB_COLUMNS = BASE_COLUMNS + ", user_id, progress";
 
 // A row as selected above, back in the table's shape (spec, progress).
 function shape(row) {
@@ -153,8 +153,11 @@ export function phaseLabel(a) {
 
 // Ask the worker to stop a queued or running job (the only change a user may make to a job).
 export async function cancelJob(id) {
-    const { error } = await db.from("jobs").update({ cancel_requested_at: new Date().toISOString() }).eq("id", id);
+    const { data, error } = await db.from("jobs").update({ cancel_requested_at: new Date().toISOString() })
+        .eq("id", id).in("status", ["queued", "running"]).is("cancel_requested_at", null)
+        .select("cancel_requested_at").maybeSingle();
     if (error) throw error;
+    return data?.cancel_requested_at ?? null;
 }
 
 export const JOB_STATUS = {

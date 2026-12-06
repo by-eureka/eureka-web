@@ -57,7 +57,7 @@ export default defineConfig({
                 "src/app/components/ModelKey.svelte": { lines: 100 },
                 "src/app/routes/Status.svelte": { lines: 100, functions: 100 },
                 "src/app/components/ProverStatus.svelte": { lines: 100 },
-                "src/app/routes/Job.svelte": { lines: 86, functions: 73, branches: 58 },
+                "src/app/routes/Job.svelte": { lines: 87, functions: 73, branches: 59 },
                 "src/app/routes/Runs.svelte": { lines: 100 },
                 "src/app/routes/RunDetail.svelte": { lines: 100 },
                 "src/app/routes/Proofs.svelte": { lines: 100 },

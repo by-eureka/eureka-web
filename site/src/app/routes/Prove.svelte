@@ -267,9 +267,11 @@
         try { spend = await getServiceSpend(); } catch { spend = null; }
     }
     async function stop(job) {
-        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
-        try { await cancelJob(job.id); toast(job.status === "queued" ? "Removed from the queue." : "Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); loadJobs(); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? A candidate already submitted can still be verified.")) return;
+        try {
+            if (await cancelJob(job.id)) toast("Stop requested.", { timeout: 4000 });
+            await loadJobs();
+        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
     }
     function elapsed(job) { const e = jobElapsed(job); return e == null ? "" : ms(e); }
     function toggle(id) { const s = new Set(open); s.has(id) ? s.delete(id) : s.add(id); open = s; }

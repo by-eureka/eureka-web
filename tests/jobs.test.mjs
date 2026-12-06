@@ -49,14 +49,21 @@ test("personal history scopes rows to the signed-in account and avoids reading p
 
 test("job details preserve progress, handle missing rows and cancel only the requested job", async t => {
     const progress = { agents: [], files, updated_at: "today" };
-    const requests = transport(t, ({ method, query }) => method === "PATCH" ? new Response(null, { status: 204 })
+    const requests = transport(t, ({ method, query, body }) => method === "PATCH" ? Response.json(
+        query.get("id") === "eq.present" ? [{ cancel_requested_at: body.cancel_requested_at }] : [])
         : Response.json(query.get("id") === "eq.present" ? [{ id: "present", progress }] : []));
     assert.deepEqual(await getJob("present"), { id: "present", spec: null, progress });
     assert.equal(await getJob("missing"), null);
     assert.match(requests[0].query.get("select"), /,progress$/);
-    await cancelJob("present");
+    assert.ok(requests[0].query.get("select").split(",").includes("user_id"));
+    const recorded = await cancelJob("present");
     const cancel = requests.at(-1);
     assert.equal(cancel.query.get("id"), "eq.present");
+    assert.equal(cancel.query.get("select"), "cancel_requested_at");
+    assert.equal(cancel.query.get("cancel_requested_at"), "is.null");
+    assert.equal(cancel.query.get("status"), "in.(queued,running)");
+    assert.equal(recorded, cancel.body.cancel_requested_at);
+    assert.equal(await cancelJob("finished"), null);
     assert.deepEqual(Object.keys(cancel.body), ["cancel_requested_at"]);
     assert.equal(new Date(cancel.body.cancel_requested_at).toISOString(), cancel.body.cancel_requested_at);
 });

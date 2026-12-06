@@ -15,7 +15,7 @@ vi.mock(import("../src/app/lib/router.js"), async original => ({ ...await origin
 
 const source = "theorem first : True := by sorry";
 const fixed = "theorem first : True := by trivial";
-const row = (id, fields = {}) => ({ id, theorems: [id], lean: source, workflow: "autoprove", status: "running",
+const row = (id, fields = {}) => ({ id, user_id: "reader", theorems: [id], lean: source, workflow: "autoprove", status: "running",
     created_at: "2026-01-01T00:00:00Z", ...fields });
 const event = (seq, kind, data = {}, attempt = "lead", turn = 1) => ({
     seq, ts: "2026-01-01T00:00:00Z", attempt, event: kind, turn, data,
@@ -296,4 +296,68 @@ test("a completed realtime delivery wins even if a running event follows before 
     live.onJob(row("first", { status: "running", finished_at: null, proof: null }));
     history.resolve([]);
     await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+});
+
+test("a teammate can follow the owner's stop request on a shared proof", async () => {
+    getJob.mockResolvedValue(row("first", { user_id: "author" }));
+    show();
+    await expect.element(title("first")).toBeVisible();
+    expect(page.getByRole("button", { name: "Stop", exact: true }).elements()).toHaveLength(0);
+    channel.get("first").onJob({ cancel_requested_at: "2026-01-01T00:01:00Z" });
+    await expect.element(page.getByText("stopping…", { exact: true })).toBeVisible();
+    channel.get("first").onJob({ status: "cancelled", finished_at: "2026-01-01T00:01:02Z" });
+    await expect.element(page.getByText("Stopped", { exact: true })).toBeVisible();
+    expect(cancelJob).not.toHaveBeenCalled();
+});
+
+test("a stop recorded during a reconnect survives the old snapshot and queued events", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    cancelJob.mockResolvedValue("2026-01-01T00:01:00Z");
+    const queued = row("first", { status: "queued", cancel_requested_at: null });
+    getJob.mockResolvedValue(queued);
+    show(); await expect.element(title("first")).toBeVisible();
+    const history = Promise.withResolvers();
+    listJobEvents.mockReturnValueOnce(history.promise);
+    const live = channel.get("first");
+    const reading = live.onReady();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    const receipt = page.getByText("stopping…", { exact: true });
+    await expect.element(receipt).toBeVisible();
+    history.resolve([]);
+    await reading; await tick();
+    expect(receipt.elements()).toHaveLength(1);
+    live.onJob(queued); await tick();
+    expect(receipt.elements()).toHaveLength(1);
+    live.onJob(row("first", { status: "verified", finished_at: "2026-01-01T00:01:01Z", proof: fixed }));
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+    expect(receipt.elements()).toHaveLength(0);
+});
+
+test("when the worker finishes before Stop reaches it, the reader sees the verified proof", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    cancelJob.mockResolvedValue(null);
+    getJob.mockResolvedValueOnce(row("first")).mockResolvedValue(row("first", {
+        status: "verified", finished_at: "2026-01-01T00:01:00Z", proof: fixed,
+    }));
+    show();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+    expect(toasts.list).toHaveLength(0);
+});
+
+test("a failed stop leaves the running proof available for retry", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
+    cancelJob.mockRejectedValueOnce(new Error("Stop request unavailable")).mockResolvedValueOnce("2026-01-01T00:01:00Z");
+    show();
+    const button = page.getByRole("button", { name: "Stop", exact: true });
+    await button.click();
+    expect(cancelJob).not.toHaveBeenCalled();
+    await button.click();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("Stop request unavailable"));
+    await expect.element(button).toBeEnabled();
+    await expect.element(page.getByText("Working on it", { exact: true })).toBeVisible();
+    await button.click();
+    await expect.element(page.getByText("stopping…", { exact: true })).toBeVisible();
+    expect(cancelJob).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenCalledTimes(3);
 });

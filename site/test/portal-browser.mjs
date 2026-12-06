@@ -58,7 +58,8 @@ let browser;
 try {
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined });
-    const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block" });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: "block" });
+    const page = await context.newPage();
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const allowed = new Set([origin]);
@@ -68,7 +69,7 @@ try {
             allowed.add(url);
         }
     }
-    await page.route("**/*", route =>
+    await context.route("**/*", route =>
         allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     if (paired) {
         await checkToolExamples(origin);
