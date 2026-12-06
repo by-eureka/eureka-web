@@ -2,9 +2,11 @@
 
     python3 -m unittest tests.test_project_git -v
 """
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Barrier, Event, Thread
 import subprocess
 import sys
 import tempfile
@@ -240,6 +242,22 @@ class ProjectFileChanges(Base):
         self.assertEqual(pg.read(PID, "winner.txt"), "first")
         self.assertIsNone(pg.read(PID, "other.txt"))
 
+    def test_two_writers_claiming_a_new_proof_branch_keep_the_winner(self):
+        base = self.start()
+        branch = "eureka/new-proof"
+        git = pg.git
+        def race(repo_path, *args, **kwargs):
+            if args[0] == "update-ref":
+                with patch.object(pg, "git", git):
+                    pg.commit(PID, [{"path": "Winner.lean", "content": "theorem winner : True := trivial"}],
+                              "Completed proof", pg.ROBOT, branch=branch, parent=base)
+            return git(repo_path, *args, **kwargs)
+        with patch.object(pg, "git", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.commit(PID, [], "Start the thread", pg.ROBOT, branch=branch, parent=base)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "Winner.lean", branch), "theorem winner : True := trivial")
+        self.assertEqual(pg.rev(PID), base)
+
     def test_listed_paths_and_file_contents_are_from_one_revision(self):
         first = self.start()
         files = pg.files
@@ -269,7 +287,6 @@ class RepositoryRecovery(Base):
     def setUp(self):
         super().setUp()
         self.enterContext(patch.object(pg, "HERE", Path(self.dir.name)))
-        self.enterContext(patch.object(pg, "changed_repos", set()))
         self.enterContext(patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
         self.tables["engine_projects"] = [{"id": PID, "user_id": ALICE["id"], "is_public": False}]
 
@@ -308,15 +325,31 @@ class RepositoryRecovery(Base):
         events = [row for row in self.tables["engine_project_events"] if row["type"] == "restored"]
         self.assertEqual([row["payload"] for row in events], [{"commit": head, "to": original}])
 
-    def test_uploaded_bundle_recreates_the_project_and_an_unmerged_request_branch(self):
+    def test_incremental_backup_restores_the_proof_written_by_a_separate_worker(self):
         original = self.start()
         main, _ = pg.commit(PID, [{"path": "notes.md", "content": "current"}], "More notes", pg.author_of(ALICE))
         branch = "eureka/proof"
-        candidate, _ = pg.commit(PID, [{"path": "Demo/Main.lean", "content": B.replace("sorry", "trivial")}],
-                                 "Suggested proof", pg.ROBOT, branch=branch, parent=original)
+        proof = B.replace("sorry", "trivial")
+        job = {"workflow": "autoprove", "request_id": RID, "spec": {"project": PID, "branch": branch, "commit": original}}
         with patch.object(pg, "BACKUP_BUCKET", "fixture-backups"), patch.object(pg, "storage") as upload:
             self.assertEqual(pg.backup_round(), (1, 0))
             self.assertEqual(pg.backup_round(), (0, 0))
+            # worker.py imports its own copy of project_git. Only the repositories are shared.
+            worker = """import json, sys
+import project_git as pg
+job, files = json.load(sys.stdin)
+pg.rest = lambda *args, **kwargs: []
+pg.auto_accept = lambda *args: False
+pg.job_done(job, "verified", files, "Verified the original statement.")
+"""
+            subprocess.run([sys.executable, "-c", worker], cwd=Path(pg.__file__).parent,
+                           env={**os.environ, "REPOS": str(pg.REPOS)}, check=True, timeout=20,
+                           input=json.dumps([job, [{"path": "Demo/Main.lean", "content": proof}]]), text=True)
+            candidate = pg.rev(PID, branch)
+            self.assertIsNotNone(candidate)
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+            self.assertEqual(upload.call_count, 2)
         method, path, payload, headers = upload.call_args.args
         self.assertEqual((method, path, headers["x-upsert"]), ("POST", f"object/fixture-backups/{PID}.bundle", "true"))
         bundle = Path(self.dir.name) / "snapshot.bundle"
@@ -327,6 +360,113 @@ class RepositoryRecovery(Base):
             self.assertEqual(pg.git(restored, "rev-parse", ref).decode().strip(), expected)
             self.assertEqual(pg.git(restored, "rev-parse", ref + "^").decode().strip(), original)
             self.assertEqual(pg.git(restored, "ls-tree", "-r", ref), pg.git(pg.repo(PID), "ls-tree", "-r", ref))
+        self.assertEqual(pg.git(restored, "show", branch + ":Demo/Main.lean").decode(), proof)
+
+    def test_refs_created_during_upload_including_two_names_for_one_commit_are_backed_up_next_round(self):
+        initial = self.start()
+        bundle_heads = []
+        def upload(method, path, data, headers):
+            bundle = Path(self.dir.name) / "uploaded.bundle"
+            bundle.write_bytes(data)
+            bundle_heads.append(pg.git(pg.repo(PID), "bundle", "list-heads", str(bundle)).decode())
+            if len(bundle_heads) == 1:
+                pg.git(pg.repo(PID), "update-ref", "refs/heads/eureka/review", initial)
+                pg.git(pg.repo(PID), "update-ref", "refs/tags/proof", initial)
+        with patch.object(pg, "storage", side_effect=upload):
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+        for ref in ("refs/heads/eureka/review", "refs/tags/proof"):
+            self.assertNotIn(ref, bundle_heads[0])
+            self.assertIn(initial + " " + ref, bundle_heads[1])
+
+    def test_overlapping_uploads_finish_in_order_while_the_editor_can_still_commit(self):
+        import fcntl
+        original = self.start()
+        uploading, release, waiting = Event(), Event(), Event()
+        delivered = []
+        real_flock = fcntl.flock
+
+        def upload(method, path, data, headers):
+            if not uploading.is_set():
+                uploading.set()
+                self.assertTrue(release.wait(10), "First upload was never released")
+            bundle = Path(self.dir.name) / "completed.bundle"
+            bundle.write_bytes(data)
+            delivered.append(pg.git(pg.repo(PID), "bundle", "list-heads", str(bundle), "refs/heads/main"))
+
+        def observe_lock(file, mode):
+            if uploading.is_set():
+                waiting.set()
+            return real_flock(file, mode)
+
+        with patch.object(pg, "storage", side_effect=upload), patch.object(fcntl, "flock", side_effect=observe_lock), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(pg.backup_round)
+            try:
+                self.assertTrue(uploading.wait(10), "First backup did not reach storage")
+                latest = pg.save(PID, ALICE, {"changes": [{"path": "note.md", "content": "edit during upload"}]})["head"]
+                second = pool.submit(pg.backup_round)
+                self.assertTrue(waiting.wait(10), "Second backup did not reach the active upload")
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=10), (1, 0))
+            self.assertEqual(second.result(timeout=10), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+        self.assertEqual(delivered, [(sha + " refs/heads/main\n").encode() for sha in (original, latest)])
+
+    def test_backup_and_fetch_commands_round_trip_the_bundle_and_report_upload_failure(self):
+        head = self.start()
+        objects = {}
+        class Storage(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                value = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.server.unavailable:
+                    self.send_error(503)
+                    return
+                objects[self.path] = value
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path not in objects:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(objects[self.path])
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            server.unavailable = True
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            try:
+                key = Path(self.dir.name) / "key"
+                key.write_text("local-test-storage")
+                bundle = Path(self.dir.name) / "from-storage.bundle"
+                env = {**os.environ, "SUPABASE_URL": f"http://127.0.0.1:{server.server_port}",
+                       "SUPABASE_SERVICE_KEY_FILE": str(key), "REPOS": str(pg.REPOS), "BACKUP_BUCKET": "test-backups"}
+                def run(*args):
+                    return subprocess.run([sys.executable, pg.__file__, *args], capture_output=True, text=True, env=env, timeout=15)
+                unavailable = run("backup")
+                self.assertEqual(unavailable.returncode, 1, unavailable.stderr)
+                self.assertIn("copied 0, failed 1", unavailable.stdout)
+                server.unavailable = False
+                copied = run("backup")
+                self.assertEqual(copied.returncode, 0, copied.stderr)
+                self.assertIn("copied 1, failed 0", copied.stdout)
+                fetched = run("fetch-backup", PID, bundle)
+                self.assertEqual(fetched.returncode, 0, fetched.stderr)
+                self.assertEqual(bundle.read_bytes(), objects[f"/storage/v1/object/test-backups/{PID}.bundle"])
+            finally:
+                server.shutdown()
+                thread.join()
+        restored = Path(self.dir.name) / "from-storage.git"
+        subprocess.run(["git", "clone", "--bare", "-q", bundle, restored], check=True)
+        self.assertEqual(pg.git(restored, "rev-parse", "main").decode().strip(), head)
 
 
 class Requests(Base):

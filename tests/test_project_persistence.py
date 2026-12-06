@@ -18,26 +18,51 @@ class BackupPolicy(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(pg, "REPOS", self.root))
-        self.enterContext(patch.object(pg, "changed_repos", set()))
 
-    def test_full_round_recovers_unmarked_repos_and_retries_only_failed_uploads(self):
+    def test_round_continues_after_one_failed_upload_and_honors_manual_refresh(self):
         for name in ["one.git", "two.git", "empty.git", "scratch"]:
             (self.root / name).mkdir()
-        results = {"one": 14, "empty": 0, "two": OSError("offline")}
-        def upload(pid):
-            outcome = results[pid]
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
-        with patch.object(pg, "backup", side_effect=upload) as backup:
+        with patch.object(pg, "backup", side_effect=[0, OSError("offline"), 14, 0, 17, 0]) as backup:
             self.assertEqual(pg.backup_round(everything=True), (1, 1))
-            self.assertEqual(pg.changed_repos, {"two"})
-            self.assertEqual(backup.call_args_list, [call("empty"), call("one"), call("two")])
-            results["two"] = 17
-            backup.reset_mock()
             self.assertEqual(pg.backup_round(), (1, 0))
-            self.assertEqual(pg.backup_round(), (0, 0))
-            backup.assert_called_once_with("two")
+            self.assertEqual(backup.call_args_list, [call(name, force=force)
+                for force in (True, False) for name in ("empty", "one", "two")])
+
+    def test_receipt_tracks_uploaded_refs_across_failed_acknowledgement_and_bucket_changes(self):
+        folder = pg.repo(PID)
+        folder.mkdir()
+        (folder / "HEAD").touch()
+        main = REV.encode() + b" refs/heads/main\n"
+        proof = b"b" * 40 + b" refs/heads/eureka/proof\n"
+        live = main
+        head = b""
+        def git(_, command, *args, **kwargs):
+            if command == "for-each-ref":
+                return live
+            if command == "rev-parse":
+                return head
+            if args[0] == "create":
+                Path(args[1]).write_bytes(b"fixture bundle")
+                return b""
+            self.assertEqual(args[0], "list-heads")
+            return live + (head + b" HEAD\n" if head else b"")
+        with patch.object(pg, "git", side_effect=git), patch.object(pg, "storage") as upload:
+            self.assertEqual(pg.backup(PID, force=False), len(b"fixture bundle"))
+            self.assertEqual(pg.backup(PID, force=False), 0)
+            live = main + proof
+            upload.side_effect = OSError("acknowledgement lost")
+            with self.assertRaises(OSError):
+                pg.backup(PID, force=False)
+            live = main
+            upload.side_effect = None
+            self.assertGreater(pg.backup(PID, force=False), 0)
+            self.assertEqual(pg.backup(PID, force=False), 0)
+            with patch.object(pg, "BACKUP_BUCKET", "new-bucket"):
+                self.assertGreater(pg.backup(PID, force=False), 0)
+            head = REV.encode()
+            self.assertGreater(pg.backup(PID, force=False), 0)
+            self.assertEqual(pg.backup(PID, force=False), 0)
+            self.assertEqual(upload.call_count, 5)
 
     def test_disabled_or_empty_project_skips_storage(self):
         with patch.object(pg, "storage") as storage, patch.object(pg, "git", return_value=b"") as git:
@@ -49,7 +74,7 @@ class BackupPolicy(unittest.TestCase):
                 folder.mkdir()
                 (folder / "HEAD").touch()
                 self.assertEqual(pg.backup(PID), 0)
-            git.assert_called_once_with(folder, "for-each-ref", "--count=1")
+            git.assert_called_once_with(folder, "for-each-ref", "--format=%(objectname) %(refname)")
             storage.assert_not_called()
 
     def test_backup_loop_attempts_recovery_then_processes_changes_at_the_configured_interval(self):
@@ -89,6 +114,13 @@ class ProjectViews(unittest.TestCase):
             git.reset_mock()
             self.assertEqual(pg.files(PID, REV, only=lambda p: False), (REV, []))
             git.assert_not_called()
+
+    def test_worker_reads_only_usable_lean_modules_and_finishes_a_complete_blob_batch(self):
+        items = [("Main.lean", "module"), ("Proofs/Test.lean", "private"), ("notes.md", "notes"), ("a file.lean", "words")]
+        entries = [{"path": name, "size": 1, "blob": blob} for name, blob in items]
+        with patch.object(pg, "tree", return_value=(REV, entries)), patch.object(pg, "git", return_value=b"module blob 1\nx\n") as git:
+            self.assertEqual(pg.lean_files(PID, REV), [{"path": "Main.lean", "content": "x"}])
+            self.assertEqual(git.call_args.kwargs["data"], b"module\n")
 
     def test_worker_reads_modules_and_source_at_the_queued_revision(self):
         modules = [{"path": "Main.lean", "content": "import Helper"}, {"path": "Helper.lean", "content": "def x := 2"}]
@@ -293,6 +325,12 @@ class ProjectReadContract(unittest.TestCase):
                 self.assertEqual(missing.exception.status, 404)
                 diff.assert_not_called()
 
+    def test_comparing_two_explicit_versions_uses_their_commits_without_selecting_a_parent(self):
+        older = "b" * 40
+        with patch.object(pg, "rev", side_effect=[REV, older, REV]), patch.object(pg, "diff", return_value=[]) as diff:
+            self.assertEqual(self.get("diff", **{"from": older, "to": REV}), {"from": older, "to": REV, "files": []})
+            diff.assert_called_once_with(PID, older, REV)
+
     def test_commit_review_compares_the_first_parent_and_handles_the_first_commit(self):
         with patch.object(pg, "git", side_effect=[b"previous\n", b""]), patch.object(pg, "diff", return_value=[]) as diff:
             self.assertEqual(self.get("diff", to=REV, parent="1"), {"from": "previous", "to": REV, "files": []})
@@ -327,7 +365,7 @@ class GitObjects(unittest.TestCase):
 
     def test_history_keeps_file_changes_subject_and_body_and_limits_path_queries(self):
         record = "\x1e" + "\x1f".join([REV, "Author", "reader@example.test", "2026-12-01", "Review",
-                                         "Request with two lines\n\nSecond", "\nM\tMain.lean\nR100\tOld.lean\tNew.lean\n"])
+                                         "Request with two lines\n\nSecond", "\nM\tMain.lean\n\nR100\tOld.lean\tNew.lean\n"])
         with patch.object(pg, "rev", side_effect=[None, REV, REV]), patch.object(pg, "git", return_value=record.encode()) as git:
             self.assertEqual(pg.log(PID), [])
             entry, = pg.log(PID, "review", path="Main.lean", limit=1001)

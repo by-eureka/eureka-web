@@ -47,6 +47,8 @@ Settings (environment):
   SUPABASE_URL, SUPABASE_SERVICE_KEY_FILE   as worker.py
 """
 
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -254,22 +256,23 @@ def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str],
                 blob = git(path, "hash-object", "-w", "--stdin", data=content.encode()).decode().strip()
                 git(path, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
         new_tree = git(path, "write-tree", env=env).decode().strip()
-    if base and git(path, "rev-parse", base + "^{tree}").decode().strip() == new_tree and not extra_parent:
-        if not tip:   # the branch starts where its parent is
-            git(path, "update-ref", f"refs/heads/{branch}", base, "")
-        return base, False
-    stamp = {"GIT_AUTHOR_NAME": author[0] or "Someone", "GIT_AUTHOR_EMAIL": author[1] or "unknown@by-eureka.org",
-             "GIT_COMMITTER_NAME": ROBOT[0], "GIT_COMMITTER_EMAIL": ROBOT[1]}
-    parents = [x for p in (base, extra_parent) if p for x in ("-p", p)]
-    sha = git(path, "commit-tree", new_tree, *parents, "-m", message.strip()[:5000] or "Update", env=stamp).decode().strip()
+    unchanged = bool(base and git(path, "rev-parse", base + "^{tree}").decode().strip() == new_tree and not extra_parent)
+    if unchanged:
+        if tip:
+            return tip, False
+        sha = base  # A new thread may point directly to its starting commit.
+    else:
+        stamp = {"GIT_AUTHOR_NAME": author[0] or "Someone", "GIT_AUTHOR_EMAIL": author[1] or "unknown@by-eureka.org",
+                 "GIT_COMMITTER_NAME": ROBOT[0], "GIT_COMMITTER_EMAIL": ROBOT[1]}
+        parents = [x for p in (base, extra_parent) if p for x in ("-p", p)]
+        sha = git(path, "commit-tree", new_tree, *parents, "-m", message.strip()[:5000] or "Update", env=stamp).decode().strip()
     try:
         git(path, "update-ref", f"refs/heads/{branch}", sha, tip or "")
     except RuntimeError:
         if rev(pid, branch) != tip:
             raise Refused("the project changed while saving; try the save again", 409)
         raise
-    changed_repos.add(pid)
-    return sha, True
+    return sha, not unchanged
 
 
 def log(pid: str, ref: str = MAIN, path: str | None = None, limit: int = 100) -> list[dict]:
@@ -759,10 +762,9 @@ def auto_accept(pid: str, rid: str, job: dict, spec: dict, sha: str, changed_pat
         if {f["path"] for f in diff(pid, row["base_commit"], head)} & set(changed_paths):
             return False
         changes = [{"path": p, "content": read(pid, p, sha)} for p in changed_paths]
-        new, changed = commit(pid, changes, f"Accept Eureka's {row['workflow']} automatically [checked by Lean]\n\nRequest {rid}",
+        new, _ = commit(pid, changes, f"Accept Eureka's {row['workflow']} automatically [checked by Lean]\n\nRequest {rid}",
                               ROBOT, extra_parent=sha, expected_head=head or "")
-    if changed:
-        moved(pid, new)
+    moved(pid, new)  # The verified result is a merge parent, even when the tree is identical.
     rest(f"project_requests?id=eq.{rid}", "PATCH", {"status": "accepted", "accepted_commit": new,
                                                     "resolved_at": datetime.now(timezone.utc).isoformat()}, prefer="return=minimal")
     event(pid, {"id": row["user_id"], "email": row["author_email"]}, "accepted",
@@ -845,9 +847,6 @@ def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
 
 # -- Backups ---------------------------------------------------------------------------------
 
-changed_repos: set[str] = set()   # repositories with commits not yet copied to Storage
-
-
 def storage(method: str, path: str, data: bytes | None = None, headers: dict | None = None) -> bytes:
     key = SERVICE_KEY_FILE.read_text().strip()
     request = urllib.request.Request(f"{SUPABASE}/storage/v1/{path}", data=data, method=method,
@@ -856,31 +855,57 @@ def storage(method: str, path: str, data: bytes | None = None, headers: dict | N
         return response.read()
 
 
-def backup(pid: str) -> int:
-    """Copy one repository (every branch, the whole history) to Storage; the bytes sent."""
-    if not BACKUP_BUCKET or not exists(pid) or not git(repo(pid), "for-each-ref", "--count=1").strip():
+def backup_signature(refs: bytes) -> bytes:
+    # Bind the receipt to the object store as well as the exact ref names and object IDs.
+    lines = sorted(refs.splitlines())
+    return hashlib.sha256(b"\0".join([SUPABASE.encode(), BACKUP_BUCKET.encode(), *lines])).hexdigest().encode()
+
+
+def backup(pid: str, *, force: bool = True) -> int:
+    """Upload a bundle of all refs. An incremental round skips an already uploaded snapshot."""
+    import fcntl  # The repository server and worker share a Unix filesystem.
+
+    if not BACKUP_BUCKET or not exists(pid):
         return 0
-    with tempfile.TemporaryDirectory() as scratch:
-        bundle = Path(scratch) / "repo.bundle"
-        git(repo(pid), "bundle", "create", str(bundle), "--all")
-        data = bundle.read_bytes()
-    storage("POST", f"object/{BACKUP_BUCKET}/{pid}.bundle", data, {"Content-Type": "application/octet-stream", "x-upsert": "true"})
-    return len(data)
+    path = repo(pid)
+    # Serialize uploaders across processes. Editors and proof workers can still commit during an upload.
+    with (path / "eureka-backup.receipt").open("a+b") as receipt:
+        fcntl.flock(receipt, fcntl.LOCK_EX)
+        refs = git(path, "for-each-ref", "--format=%(objectname) %(refname)")
+        if not refs:
+            return 0
+        head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+        if head:
+            refs += head + b" HEAD\n"
+        receipt.seek(0)
+        if not force and receipt.read() == backup_signature(refs):
+            return 0
+        with tempfile.TemporaryDirectory() as scratch:
+            bundle = Path(scratch) / "repo.bundle"
+            git(path, "bundle", "create", str(bundle), "--all")
+            # A writer may have moved a ref between the initial read and bundle creation.
+            bundled_refs = git(path, "bundle", "list-heads", str(bundle))
+            data = bundle.read_bytes()
+        # If Storage accepts the bytes and then disconnects, its previous receipt is no longer reliable.
+        receipt.seek(0)
+        receipt.truncate()
+        os.fsync(receipt.fileno())
+        storage("POST", f"object/{BACKUP_BUCKET}/{pid}.bundle", data,
+                {"Content-Type": "application/octet-stream", "x-upsert": "true"})
+        receipt.write(backup_signature(bundled_refs))
+        return len(data)
 
 
 def backup_round(everything: bool = False) -> tuple[int, int]:
-    """Copy the repositories that changed (or all of them); (copied, failed)."""
-    todo = sorted(p.name[:-4] for p in REPOS.glob("*.git")) if everything else sorted(changed_repos)
+    """Copy changed repositories, including branches written by the separate proof worker."""
     done = failed = 0
-    for pid in todo:
-        changed_repos.discard(pid)
+    for path in sorted(REPOS.glob("*.git")):
+        pid = path.name[:-4]
         try:
-            with lock(pid):
-                if backup(pid):
-                    done += 1
+            if backup(pid, force=everything):
+                done += 1
         except Exception as error:
             failed += 1
-            changed_repos.add(pid)   # again next round
             print("backup failed:", pid, type(error).__name__, str(error)[:200], flush=True)
     return done, failed
 
@@ -1031,16 +1056,29 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
     raise Refused("not found", 404)
 
 
-def main() -> None:
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Serve Eureka project repositories or recover a project backup.")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("backup", help="Copy all project repositories to storage")
+    fetch = commands.add_parser("fetch-backup", help="Download a project's Git bundle")
+    fetch.add_argument("project_id")
+    fetch.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    if args.command == "fetch-backup" and not ID.fullmatch(args.project_id):
+        parser.error("expected a project UUID")
+    if args.command and not BACKUP_BUCKET:
+        parser.error("set BACKUP_BUCKET to the project backup bucket")
+
     SERVICE_KEY_FILE.read_text()
     REPOS.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sys.argv[1:2] == ["backup"]:
-        print("copied %d, failed %d" % backup_round(everything=True))
-        return
-    if sys.argv[1:2] == ["fetch-backup"] and len(sys.argv) == 4:
-        Path(sys.argv[3]).write_bytes(storage("GET", f"object/{BACKUP_BUCKET}/{sys.argv[2]}.bundle"))
-        print("saved", sys.argv[3])
-        return
+    if args.command == "backup":
+        copied, failed = backup_round(everything=True)
+        print(f"copied {copied}, failed {failed}")
+        return 1 if failed else 0
+    if args.command == "fetch-backup":
+        args.destination.write_bytes(storage("GET", f"object/{BACKUP_BUCKET}/{args.project_id}.bundle"))
+        print("saved", args.destination)
+        return 0
     if BACKUP_BUCKET:
         threading.Thread(target=backup_loop, daemon=True).start()
     try:
@@ -1048,7 +1086,9 @@ def main() -> None:
     except ImportError:
         pass
     print(f"project git on 127.0.0.1:{PORT}; repositories in {REPOS}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+        server.serve_forever()
+    return 0
 
 
 if __name__ == "__main__":

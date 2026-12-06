@@ -129,6 +129,36 @@ class Submission(unittest.TestCase):
         self.assertEqual(self.rows, [])
 
 
+class ProjectReview(unittest.TestCase):
+    def test_lookup_scopes_the_request_to_its_project_and_preserves_binary_changes(self):
+        row = {"id": RID, "base_commit": BASE, "result_commit": CANDIDATE}
+        binary = {"path": "paper.pdf", "binary": True, "before": None, "after": None}
+        edits = [binary, {"path": "Main.lean", "before": "original", "after": "candidate"}]
+        with patch.object(pg, "rest", side_effect=[[], [row]]) as database, patch.object(pg, "rev", return_value=HEAD), \
+             patch.object(pg, "diff", return_value=edits), patch.object(pg, "read", return_value="newer") as read:
+            for request_id in ("invalid", RID):
+                with self.assertRaises(pg.Refused) as error:
+                    pg.request_row(PID, request_id)
+                self.assertEqual(error.exception.status, 404)
+            result = pg.suggestion(PID, RID)
+            self.assertEqual(database.call_count, 2)
+            self.assertIn(f"id=eq.{RID}&project_id=eq.{PID}", database.call_args.args[0])
+            self.assertEqual(result, {"request": row, "head": HEAD, "files": [binary,
+                {"path": "Main.lean", "base": "original", "before": "newer", "after": "candidate", "moved": True}]})
+            read.assert_called_once_with(PID, "Main.lean", HEAD)
+
+    def test_file_and_selection_prompts_preserve_the_location_for_an_existing_proof(self):
+        prompt = "Check the induction."
+        selection = pg.compose_prompt("prove", {"kind": "selection", "path": "Main.lean", "from_line": 4}, prompt)
+        self.assertIn("line 4 (1-based) of Main.lean", selection)
+        self.assertNotIn("Put what you draft", selection)
+        self.assertIn(prompt, selection)
+        file_prompt = pg.compose_prompt("prove", {"kind": "file", "path": "Main.lean"}, prompt)
+        self.assertIn("the file Main.lean", file_prompt)
+        self.assertIn(prompt, file_prompt)
+        self.assertIsNone(pg.preflight(PID, BASE, [{"path": "Main.lean", "content": "import Mathlib"}], "Main.lean"))
+
+
 class Delivery(unittest.TestCase):
     def setUp(self):
         self.job = {"id": "job", "workflow": "autoprove", "request_id": RID,
@@ -222,6 +252,14 @@ class Decisions(unittest.TestCase):
         self.assertEqual(self.commit.call_args.args[1], [{"path": "B.lean", "delete": True}])
         self.assertEqual(self.commit.call_args.kwargs, {"extra_parent": CANDIDATE, "expected_head": HEAD})
         self.assertTrue(self.event.call_args.args[-1]["verified"])
+
+    def test_accepting_an_already_saved_partial_edit_records_the_decision_without_moving_main(self):
+        self.commit.return_value = (HEAD, False)
+        result = pg.resolve(PID, USER, RID, "accept", {"base": HEAD, "files": {"Main.lean": "already saved"}})
+        self.assertEqual(result, {"status": "accepted", "head": HEAD})
+        self.moved.assert_not_called()
+        self.assertEqual(self.store.call_args.args[2]["accepted_commit"], HEAD)
+        self.assertFalse(self.event.call_args.args[-1]["verified"])
 
     def test_binary_or_missing_results_cannot_be_recorded_as_a_whole_verified_review(self):
         self.diff.return_value = [{"path": "Main.lean", "after": "proof"},

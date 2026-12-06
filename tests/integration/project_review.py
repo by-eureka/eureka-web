@@ -49,7 +49,8 @@ def main():
                   files=[{"path": path, "content": after}])
     saved = projects.request_row(pid, request["id"])
     assert saved["status"] == "suggested" and saved["verified"] is False
-    print(json.dumps({"project": pid, "request": request["id"], "base": base, "path": path, "before": before, "after": after}))
+    print(json.dumps({"project": pid, "request": request["id"], "base": base, "result_commit": saved["result_commit"],
+                      "path": path, "before": before, "after": after}))
 
 
 if __name__ == "__main__":

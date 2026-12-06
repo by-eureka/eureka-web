@@ -58,9 +58,9 @@ The TACC sign-in links an identity to a Supabase account. The database token hoo
 
 ## Recover a project
 
-Each project's files and history live in a bare Git repository under `repos/`. Supabase holds project membership, requests and source links. When the backup bucket is configured, the project service periodically copies changed repositories as Git bundles to private storage. A bundle covers the Git refs and objects. Database recovery is separate.
+Each project's files and history live in a bare Git repository under `repos/`. Supabase holds project membership, requests and source links. When the backup bucket is configured, the project service periodically copies changed Git refs and objects to private storage. This includes unmerged proof branches written by the worker. Database recovery is separate.
 
-Use `python3 project_git.py backup` to refresh the backups. To inspect a saved project, choose a new local directory and substitute its project ID:
+Use `python3 project_git.py backup` to refresh all backups. The command reports how many uploads failed and exits with status 1 if any failed. To inspect a saved project, choose a new directory and substitute its project ID.
 
 ```sh
 python3 project_git.py fetch-backup PROJECT_ID project.bundle

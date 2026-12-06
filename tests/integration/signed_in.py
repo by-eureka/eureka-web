@@ -37,7 +37,7 @@ def ports(count):
 
 
 @contextmanager
-def local_supabase(root, portal_origin, *, realtime=False, seed=None):
+def local_supabase(root, portal_origin, *, realtime=False, storage=False, seed=None):
     project = "eureka-test-" + uuid4().hex[:12]
     api, db, shadow = ports(3)
     folder = root / "supabase"
@@ -60,7 +60,9 @@ def local_supabase(root, portal_origin, *, realtime=False, seed=None):
                     project], check=True, stdout=subprocess.DEVNULL)
     try:
         # The CLI's successful startup report includes credentials. Read only the local status JSON.
-        excluded = "storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor"
+        excluded = "imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor"
+        if not storage:
+            excluded += ",storage-api"
         subprocess.run([*cli, "start", "--network-id", project, "-x", excluded if realtime else "realtime," + excluded],
                        check=True, stdout=subprocess.DEVNULL)
         settings = json.loads(subprocess.check_output([*cli, "status", "-o", "json"], text=True))
@@ -139,17 +141,45 @@ def authenticated_portal(root, settings, portal_port, auth_port):
 
 
 @contextmanager
-def project_service(root, settings, browser_env, port):
+def project_service(root, settings, browser_env, port, *, backup_bucket=""):
     repo_env = {**browser_env, "SUPABASE_URL": settings["API_URL"], "SUPABASE_SERVICE_KEY_FILE": str(root / "service-key"),
-                "REPOS": str(root / "repos"), "REPO_PORT": str(port), "BACKUP_BUCKET": "",
+                "REPOS": str(root / "repos"), "REPO_PORT": str(port), "BACKUP_BUCKET": backup_bucket, "BACKUP_EVERY": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     with local_service(root, "project_git.py", port, repo_env):
         yield {**browser_env, "EUREKA_TEST_REPO": f"http://127.0.0.1:{port}"}, repo_env
 
 
+def check_project_backup(root, review, repo_env):
+    pid = review["project"]
+    original = root / "repos" / f"{pid}.git"
+    bundle = root / "downloaded.bundle"
+    command = [sys.executable, str(WEB / "project_git.py"), "fetch-backup", pid, str(bundle)]
+    expected = subprocess.check_output(["git", "--git-dir", original, "for-each-ref",
+                                        "--format=%(objectname) %(refname)"]).splitlines()
+    assert any(b" refs/heads/eureka/" in ref for ref in expected), "The worker must have published a proof branch"
+    deadline = time.monotonic() + 40
+    while time.monotonic() < deadline:
+        fetch = subprocess.run(command, env=repo_env, capture_output=True, timeout=10)
+        if fetch.returncode == 0:
+            uploaded = subprocess.check_output(["git", "bundle", "list-heads", bundle]).splitlines()
+            if sorted(ref for ref in uploaded if not ref.endswith(b" HEAD")) == sorted(expected):
+                break
+        time.sleep(0.4)
+    else:
+        raise RuntimeError("The scheduled project backup did not deliver all refs to the local Storage bucket")
+    recovered = root / "recovered.git"
+    subprocess.run(["git", "clone", "--quiet", "--mirror", bundle, recovered], check=True)
+    source = subprocess.check_output(["git", "--git-dir", recovered, "show",
+                                      review["result_commit"] + ":" + review["path"]]).decode()
+    assert source == review["after"], "The restored worker commit must contain the reviewed proof"
+    print("Recovered main, the proof branch and the reviewed Lean source from private Supabase Storage", flush=True)
+
+
 def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=None, environment=None, tool_contract=None):
     with authenticated_portal(root, settings, portal_port, auth_port) as browser_env:
-        with project_service(root, settings, browser_env, repo_port) as (env, repo_env), ExitStack() as services:
+        bucket = "test-project-backups"
+        service_request(settings, "/storage/v1/bucket", body={"id": bucket, "name": bucket, "public": False})
+        with project_service(root, settings, browser_env, repo_port, backup_bucket=bucket) as (env, repo_env), ExitStack() as services:
             api = settings["API_URL"]
             mode = "--project-files"
             if core_gateway:
@@ -172,6 +202,7 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
                 finally:
                     if worker.poll() is None:
                         worker.terminate()
+            check_project_backup(root, ids, repo_env)
 
 
 if __name__ == "__main__":
@@ -186,6 +217,6 @@ if __name__ == "__main__":
     portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
-        with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None,
+        with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None, storage=True,
                             seed=Path(__file__).with_name("membership_rollback.sql")) as settings:
             signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment, tool_contract)
