@@ -97,4 +97,14 @@ export async function verifySignedInProofs(page, origin, environment) {
     const truncated = records.find(row => row.truncated);
     await page.locator(`a[href="/app/runs/${truncated.id}"]`).click();
     await page.getByText("The stored request or response was cut down to fit", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Re-run", exact: true }).isDisabled(), true);
+    await page.goto(origin + "/app/proofs");
+    const verified = page.getByRole("region", { name: "Verified by you" });
+    await verified.getByText("×3", { exact: true }).waitFor();
+    await verified.getByRole("button", { name: "Open →" }).click();
+    const detail = page.getByRole("dialog");
+    const full = detail.getByRole("link", { name: "Run details" });
+    assert.equal(await full.getAttribute("href"), "/app/runs/" + truncated.id);
+    assert.equal(await detail.getByRole("button", { name: "Verify again in workbench" }).isDisabled(), true);
+    console.log("Passed Engine proof ledger grouping and readback of an incomplete saved request");
 }

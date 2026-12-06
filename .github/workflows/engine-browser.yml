@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: 6972ec2453cb64e0cd8fe17c0747d84110df5e5d
+          ref: dd0734a5a58055b8d5d8be8b488b5fb148e4ef52
           path: engine
           ssh-key: ${{ secrets.ENGINE_READONLY_DEPLOY_KEY }}
           persist-credentials: false

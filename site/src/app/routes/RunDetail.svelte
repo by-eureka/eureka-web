@@ -8,7 +8,7 @@
     import EmptyState from "../components/EmptyState.svelte";
     import EnvName from "../components/EnvName.svelte";
     import { auth, handoff, toast } from "../lib/stores.svelte.js";
-    import { getRun, deleteRuns } from "../data/runs.js";
+    import { completeRunRequest, getRun, deleteRuns } from "../data/runs.js";
     import { db } from "../../lib/supabase.js";
     import { href, navigate } from "../lib/router.js";
     import { ms, when, outcome } from "../lib/format.js";
@@ -90,7 +90,7 @@
             <span class={badge(run.source === "web" ? "zinc" : "sky")}>{run.source === "web" ? "web" : key ? (key.label || `${key.key_prefix}…`) : run.source}</span>
             <div class="ml-auto flex items-center gap-2">
                 <button type="button" onclick={() => openInWorkbench()} class={btn}>Open in workbench</button>
-                <button type="button" onclick={() => openInWorkbench(true)} class={primary}>Re-run</button>
+                <button type="button" onclick={() => openInWorkbench(true)} class={primary} disabled={!completeRunRequest(run)}>Re-run</button>
                 <button type="button" onclick={remove} class={danger}>Delete</button>
             </div>
         </div>
@@ -102,6 +102,7 @@
             {/each}
         </dl>
         {#if run.truncated}<p class="mt-3 rounded-md border border-amber-300/30 bg-amber-300/[0.06] p-2.5 text-sm text-amber-300">The stored request or response was cut down to fit; long fields end with a note of how much was dropped.</p>{/if}
+        {#if !completeRunRequest(run)}<p class="mt-2 text-sm text-zinc-400">Open the request in the workbench and restore the missing input before running it again.</p>{/if}
 
         <div class="mt-4 grid gap-4 lg:grid-cols-2">
             <section aria-label="Request" class="min-w-0 space-y-3">

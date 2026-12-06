@@ -10,7 +10,12 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     await page.getByRole("status", { name: "Prover status" }).getByText("$10.71 of $20.00 used", { exact: true }).waitFor();
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     for (const job of cases) {
-        await page.goto(origin + "/app/prove/" + job.id);
+        if (job.files.length > 1) {
+            await page.goto(origin + "/app/proofs");
+            const row = page.getByRole("row").filter({ has: page.locator('a[href="/app/prove/' + job.id + '"]') });
+            await row.getByRole("button", { name: "Proof", exact: true }).click();
+            await page.getByRole("dialog").getByRole("link", { name: "Open all 2 verified files" }).click();
+        } else await page.goto(origin + "/app/prove/" + job.id);
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
     }
     await page.goto(origin + "/app/prove/" + history);

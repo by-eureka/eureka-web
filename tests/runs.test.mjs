@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { db, loadPortalModule, transport } from "./portal-data.mjs";
 
-const { listRuns, getRun, allRuns, clearRuns, deleteRuns, runFacets, verifiedProofs, proofCounts, keyUsage, subscribeRuns, matchingRun }
+const { listRuns, getRun, allRuns, clearRuns, deleteRuns, runFacets, verifiedProofs, proofCounts, keyUsage, subscribeRuns, matchingRun, completeRunRequest }
     = await loadPortalModule("app/data/runs.js");
 const stamp = "2026-01-01T12:30:00+00:00";
 
@@ -61,6 +61,7 @@ test("facets, verified proof counts and per-key totals reflect the stored run ou
     assert.deepEqual(await verifiedProofs(9), [sample[2]]);
     const proof = requests.at(-1).query;
     assert.deepEqual([proof.get("limit"), proof.get("tool"), proof.get("okay")], ["9", "eq.verify_proof", "eq.true"]);
+    assert.ok(proof.get("select").split(",").includes("truncated"));
     assert.deepEqual(await proofCounts(), { all: 10, okay: 4, week: 1, okayWeek: 0 });
     assert.ok(requests.filter(r => r.method === "HEAD").every(r => r.query.get("tool") === "eq.verify_proof"));
     const usage = await keyUsage();
@@ -90,8 +91,19 @@ test("history reads, deletes and empty responses preserve the account and run bo
     assert.equal(requests.at(-1).query.get("id"), "eq.a");
     respond = () => Response.json({ message: "unavailable" }, { status: 400 });
     for (const operation of [() => listRuns(), () => getRun("a"), () => allRuns(), () => clearRuns("reader"),
-        () => deleteRuns(["a"]), () => verifiedProofs(), () => keyUsage(), () => matchingRun("a", {})])
+        () => deleteRuns(["a"]), () => verifiedProofs(), () => keyUsage(), () => matchingRun("a", {}), () => proofCounts()])
         await assert.rejects(operation, e => e.message === "unavailable");
+});
+
+test("only complete Engine requests can be re-run, including when just the response was shortened", () => {
+    for (const request of [undefined, null, "cut", []]) assert.equal(completeRunRequest({ request }), false);
+    assert.equal(completeRunRequest(null), false);
+    const request = { formal_statement: "theorem p : True := sorry", content: "theorem p : True := trivial", options: null };
+    assert.equal(completeRunRequest({ request, truncated: true }), true);
+    for (const partial of [{ _truncated: true, _bytes: 300000 }, { documents: { _truncated: true, _bytes: 600000 } },
+        { content: "prefix… [2300 more characters]" }, { content: "legacy… [-874 more characters]" }])
+        assert.equal(completeRunRequest({ request: partial, truncated: true }), false);
+    assert.equal(completeRunRequest({ request: { content: "… [10 more characters]" }, truncated: false }), true);
 });
 
 test("live history observes only inserts for the subscribed account and releases the channel", t => {

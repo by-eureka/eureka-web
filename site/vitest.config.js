@@ -29,6 +29,7 @@ export default defineConfig({
                 "src/app/routes/Job.svelte": { lines: 78 },
                 "src/app/routes/Runs.svelte": { lines: 100 },
                 "src/app/routes/RunDetail.svelte": { lines: 100 },
+                "src/app/routes/Proofs.svelte": { lines: 100 },
                 "src/app/routes/Project.svelte": { lines: 76 },
                 "src/app/routes/Prove.svelte": { lines: 70 },
             },

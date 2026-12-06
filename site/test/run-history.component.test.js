@@ -176,6 +176,16 @@ test("verification details show the saved statement and options, and confirm a d
     expect(navigate).toHaveBeenCalledWith("/app/runs");
 });
 
+test("an incomplete Engine request can be opened for editing before the next verification", async () => {
+    getRun.mockResolvedValue(row("cut", { truncated: true, request: { content: "example… [28 more characters]" } }));
+    showDetail("cut");
+    await expect.element(page.getByRole("button", { name: "Re-run", exact: true })).toBeDisabled();
+    await expect.element(page.getByText(/restore the missing input/)).toBeVisible();
+    await page.getByRole("button", { name: "Open in workbench" }).click();
+    expect(handoff.request.body.content).toBe("example… [28 more characters]");
+    expect(handoff.request.autorun).toBeUndefined();
+});
+
 test("a signed-out session opens no queries and a failed first history read can recover via search", async () => {
     auth.session = undefined;
     showList(); await tick();
