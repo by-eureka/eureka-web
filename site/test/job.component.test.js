@@ -177,3 +177,16 @@ test("the timeline expands tool output and keeps the final Lean diagnostics atta
     await timeline().getByRole("button", { name: "details", exact: true }).click();
     await expect.element(timeline().getByText("The verifier rejected the candidate.", { exact: true })).toBeVisible();
 });
+
+test("a streaming helper displays its current proof turn while another agent starts its pod", async () => {
+    const lead = { attempt: "lead", label: "Lead", status: "running", phase: "starting sandbox", pod: "proof-pod", pod_ready_s: 0, turns: 3 };
+    const helper = { attempt: "helper", label: "Helper", status: "running", phase: "thinking", turns: 2,
+        stream_turn: 2, stream_bytes: 1300, thinking: "Check both terms", streaming: "reasoning" };
+    getJob.mockResolvedValue(row("first", { progress: { agents: [lead, helper] } }));
+    show();
+    await expect.element(page.getByText(/its TACC pod is up/)).toBeVisible();
+    await expect.element(page.getByText("Thinking · turn 2", { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/Check both terms/)).toBeVisible();
+    channel.get("first").onJob(row("first", { progress: { agents: [lead, { ...helper, turns: 3, thinking: undefined }] } }));
+    await expect.element(page.getByText(/Check both terms/)).not.toBeInTheDocument();
+});

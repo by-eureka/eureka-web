@@ -65,10 +65,12 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     turns = 0
     overflowed = False
     summaries = 0
+    progress_note = "Check the goal after the context handoff."
     handoff = "The arithmetic check passed. Continue the proof in the two-file project."
 
     def respond(body):
         nonlocal turns, overflowed, summaries
+        server.stream_prefix = []
         server.response_extra = {}
         if body["tool_choice"] == "none":
             assert compact and overflowed and summaries == 0
@@ -94,6 +96,10 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
                  for p, content in expected.items() if content != built["sources"][p]]
         if workflow == "autoprove":
             edits.append(call("submit", {}))
+        if compact:
+            server.stream_prefix = [{"type": "response.reasoning_summary_text.delta", "delta": progress_note}]
+            edits.insert(0, {"type": "reasoning", "id": "proof-summary", "summary": [
+                {"type": "summary_text", "text": progress_note}]})
         return edits
 
     server.respond = respond
@@ -142,8 +148,20 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         "input_tokens": 22, "cached_input_tokens": 0, "output_tokens": 14, "reasoning_tokens": 0}
     assert live["run_end"] == record["usage"] == live["usage"] == live["agents"][record["id"]]["usage"] == usage
     assert live["turns"] == record["turns"] == turns
+    preview = None
+    if compact:
+        replay = worker.new_trace_state(built["sources"])
+        for event in map(json.loads, trace.read_text().splitlines()):
+            worker.note_event(replay, event)
+            if event["event"] == "model_start" and event["turn"] == 2 and event["request_number"] > 2:
+                preview, = worker.progress_record(replay, None)["agents"]
+                break
+        assert preview and preview["stream_turn"] == 2 and preview["streaming"] == "reasoning", preview
+        assert preview["thinking"] == progress_note, preview
+        completed, = [r for r in live["pending"] if r["event"] == "model" and r["turn"] == 2]
+        assert completed["data"]["reasoning"] == progress_note, completed
     subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"],
-                    verdict], input=json.dumps({"paths": built["files"], "result": observed, "usage": usage, "turns": turns}),
+                    verdict], input=json.dumps({"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview}),
                    text=True, check=True)
     if len(expected) > 1 and verdict == "verified":
         # A file lost in transit must never become a partial verified project on Web.

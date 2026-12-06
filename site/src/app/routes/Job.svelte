@@ -170,7 +170,7 @@
     $effect(() => { void shownFile?.path; versionKey = null; });
     const checked = $derived(job?.status === "verified" && !!finalFiles);
     const text = $derived(shownVersion?.content ?? shownFile?.content ?? "");
-    const liveAgent = $derived(agents.find((a) => a.status === "running"));
+    const liveAgent = $derived(agents.find((a) => a.status === "running" && a.thinking));
 
     // What worked and what did not, from the Lean tools.
     const findings = $derived.by(() => {
@@ -331,7 +331,7 @@
                         <li class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
                             <span class="font-mono text-zinc-200">{a.label}</span>{#if a.role}<span class="text-xs text-zinc-500">{a.role}</span>{/if}
                             <span class="text-xs text-zinc-500">turn {a.turns}</span>
-                            {#if a.pod}<span class="font-mono text-[11px] text-zinc-500" title={a.pod_ready_s ? `Its own TACC pod, ready after ${Math.round(a.pod_ready_s)} s` : "Its own TACC pod"}>pod {a.pod}</span>{/if}
+                            {#if a.pod}<span class="font-mono text-[11px] text-zinc-500" title={a.pod_ready_s != null ? `Its own TACC pod, ready after ${Math.round(a.pod_ready_s)} s` : "Its own TACC pod"}>pod {a.pod}</span>{/if}
                             {#if a.status === "running"}
                                 <span class="inline-flex items-center gap-1.5 text-sky-200"><span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{phaseLabel(a)}{#if liveSince(a.since)} <span class="text-zinc-500">for {liveSince(a.since)}</span>{/if}</span>
                                 {#if a.stream_bytes}<span class="text-xs text-zinc-500" title="Size of the model's stream for this turn">{bytes(a.stream_bytes)} streamed this turn</span>{/if}

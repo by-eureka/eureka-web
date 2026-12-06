@@ -26,7 +26,7 @@ export default defineConfig({
                 "src/app/routes/Workbench.svelte": { lines: 64 },
                 "src/app/components/Explorer.svelte": { lines: 96 },
                 "src/app/components/ProverStatus.svelte": { lines: 100 },
-                "src/app/routes/Job.svelte": { lines: 74 },
+                "src/app/routes/Job.svelte": { lines: 78 },
                 "src/app/routes/Project.svelte": { lines: 76 },
                 "src/app/routes/Prove.svelte": { lines: 70 },
             },

@@ -138,7 +138,7 @@ export function phaseLabel(a) {
         case "tool": return `running ${a.tool ?? "a tool"}`;
         case "deciding": return "deciding the next step";
         case "attaching sandbox": return "attaching a sandbox to the Lean pool";
-        case "starting sandbox": return a.pod ? (a.pod_ready_s ? "its TACC pod is up; loading Lean and Mathlib in it (a few minutes on a fresh pod)" : `starting its TACC pod${a.pod_status ? ` (${a.pod_status})` : ""}`) : "starting its sandbox";
+        case "starting sandbox": return a.pod ? (a.pod_ready_s != null ? "its TACC pod is up; loading Lean and Mathlib in it (a few minutes on a fresh pod)" : `starting its TACC pod${a.pod_status ? ` (${a.pod_status})` : ""}`) : "starting its sandbox";
         case "handed back": return "handed its work back to the lead";
         case "reported": return "wrote its report";
         case "compacting": return "summarising a full context to continue";

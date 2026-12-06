@@ -902,20 +902,41 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
     return None
 
 
-def turn_reasoning(agent: dict, turn) -> str | None:
-    """The model's reasoning for a completed turn, from the saved response-NNNN.json."""
+def request_number(event: dict) -> int | None:
+    """Compaction can issue more model requests than there are proof turns."""
+    number = event.get("request_number")
+    if isinstance(number, int) and number > 0:
+        return number
+    artifact = event.get("response") or event.get("request")
+    if isinstance(artifact, str):
+        match = re.fullmatch(r"(?:request|response)-(\d{1,12})\.json", Path(artifact).name)
+        if match:
+            return int(match[1])
+    turn = event.get("turn")
+    return turn if isinstance(turn, int) and turn > 0 else None
+
+
+def turn_reasoning(agent: dict, number: int | None) -> str | None:
+    """Provider-visible reasoning and summaries in the completed request's response."""
+    if not agent or not agent.get("artifacts") or not number:
+        return None
     try:
-        if not agent or not agent.get("artifacts") or not turn:
-            return None
-        path = Path(agent["artifacts"]) / f"response-{int(turn):04d}.json"
-        if not path.is_file():
-            return None
-        items = json.load(path.open()).get("items") or []
-        texts = [c.get("text", "") for it in items if it.get("type") == "reasoning" for c in (it.get("content") or []) if isinstance(c, dict)]
-        text = "\n".join(t for t in texts if t)
-        return text or None
+        with (Path(agent["artifacts"]) / f"response-{number:04}.json").open() as response:
+            data = json.load(response)
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return None
+    texts = []
+    for item in data["items"]:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            continue
+        for field in ("content", "summary"):
+            parts = item.get(field)
+            if isinstance(parts, list):
+                texts.extend(part["text"] for part in parts if isinstance(part, dict)
+                             and isinstance(part.get("text"), str) and part["text"])
+    return "\n".join(texts) or None
 
 
 def note_event(state: dict, event: dict) -> None:
@@ -932,7 +953,7 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(label=event.get("label") or attempt, role=event.get("role") or "", artifacts=event.get("artifacts"),
                      phase="starting sandbox", since=ts)
     elif kind == "model_start" and agent:
-        agent.update(phase="thinking", since=ts, tool=None, turns=max(agent["turns"], int(event.get("turn") or 0)))
+        agent.update(phase="thinking", since=ts, tool=None, request_number=request_number(event), turns=max(agent["turns"], int(event.get("turn") or 0)))
     elif kind in ("model", "compaction_model") and agent:
         for k in USAGE_KEYS:
             agent["usage"][k] += int((event.get("usage") or {}).get(k, 0))
@@ -944,7 +965,7 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(phase="tool", tool=name, since=ts)
         state["tools"][name] = state["tools"].get(name, 0) + 1
     elif kind == "tool" and agent:
-        agent.update(phase="thinking", tool=None, since=ts)
+        agent.update(phase="thinking", tool=None, since=ts, request_number=None)
         if event.get("name") in EDITS and not event.get("error"):
             changed = state["tracker"].edit(attempt, event["name"], event.get("arguments") or "")
             event["_changed"] = changed
@@ -1002,7 +1023,7 @@ def read_trace(path: Path, state: dict) -> dict:
                 elif kind == "tool_start" and name in EDITS:
                     row["data"]["summary"] = tool_summary(name, event.get("arguments") or "", "")
                 elif kind == "model":
-                    reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), event.get("turn"))
+                    reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), request_number(event))
                     if reasoning:
                         row["data"]["reasoning"] = reasoning[:20000] + (f"\n… [{len(reasoning)} chars in all]" if len(reasoning) > 20000 else "")
                 state["pending"].append(row)
@@ -1031,68 +1052,82 @@ def usage_record(state: dict, price: dict | None) -> dict:
     return record
 
 
+def activity_tail(path: Path) -> tuple[int, list[bytes]]:
+    """Read the last 64 KiB and discard any line cut by the size limit."""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        offset = max(0, size - 65536)
+        stream.seek(max(0, offset - 1))
+        data = stream.read(size - stream.tell())
+    if offset:
+        data = data.partition(b"\n")[2]
+    return size, data.splitlines()
+
+
 def stream_activity(agent: dict) -> dict:
-    """What the model has streamed so far in the current turn: the newest stream-NNNN.jsonl in
-    the attempt's artifacts (bytes, and whether the last delta was reasoning or output text)."""
-    out = {}
+    number = agent.get("request_number")
+    if not agent.get("artifacts") or not number:
+        return {}
     try:
-        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
-        if not arts or not arts.is_dir():
-            return out
-        streams = sorted(arts.glob("stream-*.jsonl"))
-        if not streams:
-            return out
-        latest = streams[-1]
-        size = latest.stat().st_size
-        out = {"stream_bytes": size, "stream_turn": int(latest.stem.split("-")[-1])}
-        with latest.open("rb") as f:
-            f.seek(max(size - 65536, 0))
-            tail = f.read().decode("utf-8", "replace")
-        lines = tail.splitlines()[1:] if size > 65536 else tail.splitlines()
-        text, last_type = [], ""
-        for line in lines:
-            try:
-                data = json.loads(json.loads(line).get("data") or "{}")
-            except (ValueError, AttributeError):
-                continue
-            kind = data.get("type", "")
-            if kind.endswith(".delta"):
-                last_type = kind
-            if kind == "response.reasoning_text.delta":
-                text.append(data.get("delta", ""))
-            elif kind == "response.output_text.delta":
-                text.append(data.get("delta", ""))
-        if "reasoning_text" in last_type:
-            out["streaming"] = "reasoning"
-        elif "output_text" in last_type:
-            out["streaming"] = "answer"
-        elif "function_call_arguments" in last_type:
-            out["streaming"] = "tool call"
-        joined = "".join(text)
-        if joined:
-            out["thinking"] = joined[-1500:]
+        size, lines = activity_tail(Path(agent["artifacts"]) / f"stream-{number:04}.jsonl")
     except OSError:
-        pass
+        return {}
+    out = {"stream_bytes": size, "stream_turn": agent["turns"]}
+    text = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            data = row.get("data") if isinstance(row, dict) else None
+            if isinstance(data, str):
+                data = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        kind, delta = data.get("type"), data.get("delta")
+        if kind in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.output_text.delta"):
+            if isinstance(delta, str):
+                text.append(delta)
+                out["streaming"] = "answer" if kind == "response.output_text.delta" else "reasoning"
+        elif kind == "response.function_call_arguments.delta":
+            out["streaming"] = "tool call"
+    if text:
+        out["thinking"] = "".join(text)[-1500:]
     return out
 
 
 def sandbox_activity(agent: dict) -> dict:
-    """An agent's TACC pod, from the state the harness keeps beside its artifacts: the pod's
-    id, and while it starts, what Tapis says it is doing."""
-    out = {}
+    """Show the latest pod startup step until the harness records the ready time."""
+    if not agent.get("artifacts"):
+        return {}
+    state = Path(agent["artifacts"]) / "tapis"
     try:
-        state = Path(agent["artifacts"]) / "tapis" if agent.get("artifacts") else None
-        if not state or not state.is_dir():
-            return out
-        out["pod"] = json.loads((state / "pod.json").read_text()).get("id")
-        if (state / "runtime.json").is_file():
-            out["pod_ready_s"] = json.loads((state / "runtime.json").read_text()).get("ready_seconds")
-        elif (state / "startup.jsonl").is_file():
-            last = (state / "startup.jsonl").read_text().strip().splitlines()[-1]
-            step = json.loads(last)
-            out["pod_status"] = " · ".join(str(x) for x in (step.get("status"), step.get("phase"), step.get("message")) if x)[:200]
-    except (OSError, ValueError, IndexError):
+        pod = json.loads((state / "pod.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(pod, dict) or not pod.get("id"):
+        return {}
+    out = {"pod": pod["id"]}
+    try:
+        runtime = json.loads((state / "runtime.json").read_bytes())
+        if isinstance(runtime, dict) and runtime.get("ready_seconds") is not None:
+            return {**out, "pod_ready_s": runtime["ready_seconds"]}
+    except (OSError, ValueError):
         pass
+    try:
+        _, lines = activity_tail(state / "startup.jsonl")
+    except OSError:
+        return out
+    for line in reversed(lines):
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(step, dict):
+            detail = " · ".join(str(step[k]) for k in ("status", "phase", "message") if step.get(k))
+            if detail:
+                out["pod_status"] = detail[:200]
+                break
     return out
 
 

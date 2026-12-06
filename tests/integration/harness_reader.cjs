@@ -5,10 +5,10 @@ const path = require('node:path');
 
 async function main() {
   const [extension, run, id, verdict] = process.argv.slice(2);
-  const { TraceReader } = require(path.join(extension, 'dist/src/trace'));
+  const { TraceReader, streamPreview, reasoningText } = require(path.join(extension, 'dist/src/trace'));
   const { readArtifact } = require(path.join(extension, 'dist/src/paths'));
   const { candidateReceipt, checkCandidateReceipt } = require(path.join(extension, 'dist/src/candidate'));
-  const { paths, result: web, usage, turns } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const { paths, result: web, usage, turns, preview } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const trace = path.join(run, 'trace.jsonl');
   const size = fs.statSync(trace).size;
   const reader = new TraceReader(trace);
@@ -25,6 +25,14 @@ async function main() {
   assert.deepEqual(reader.usage, usage);
   assert.deepEqual(agent.usage, usage);
   assert.equal(agent.turns, turns);
+  if (preview) {
+    const stem = path.basename(agent.request, '.json').replace(/^request-/, '');
+    const stream = await streamPreview(path.join(path.dirname(agent.request), 'stream-' + stem + '.jsonl'));
+    const response = JSON.parse(fs.readFileSync(path.join(path.dirname(agent.request), 'response-' + stem + '.json'), 'utf8'));
+    assert.equal(stream.bytes, preview.stream_bytes);
+    assert.equal(stream.text, preview.thinking);
+    assert.equal(reasoningText(response), preview.thinking);
+  }
   const sources = await Promise.all(paths.map(async file => {
     const artifact = paths.length === 1 ? agent.candidate : path.join(agent.candidate, file);
     return { file, text: await readArtifact(run, artifact) };
