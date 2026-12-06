@@ -7,6 +7,7 @@ import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs, submitBrowserProject } from "./recovered-jobs.mjs";
 import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
+import { checkApiSnippets } from "./api-snippets.mjs";
 import { checkToolResults } from "./tool-results.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 import { checkProjectReview } from "./project-review.mjs";
@@ -132,6 +133,7 @@ try {
         }
         console.log("Passed signed-in Engine queue, cache and environment counts");
         await checkTutorialProof(page, origin, environment);
+        await checkApiSnippets(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }
     if (projectFiles) {

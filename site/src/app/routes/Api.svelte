@@ -2,23 +2,24 @@
     // API: keys (the existing panel), per-key usage from engine_runs, and
     // cURL/Python/CLI snippets for the current workbench draft with a chosen key
     // placeholder.
+    import { untrack } from "svelte";
     import ApiKeys from "../components/ApiKeys.svelte";
     import Snippets from "../components/Snippets.svelte";
     import EmptyState from "../components/EmptyState.svelte";
     import { auth, catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
     import { keyUsage } from "../data/runs.js";
     import { loadDraft } from "../data/files.js";
-    import { db } from "../../lib/supabase.js";
     import { href } from "../lib/router.js";
     import { ago, when } from "../lib/format.js";
     import { card, select as selectClass, th, td, badge, link } from "../lib/styles.js";
 
     let usage = $state(null);
+    let usageError = $state("");
     let keys = $state([]);
     let chosen = $state("");
     let tool = $state("check");
-    let started = false;
 
+    const userId = $derived(auth.session?.user.id);
     const draft = loadDraft();
     const body = $derived.by(() => {
         const content = draft?.text?.trim() ? draft.text : "import Mathlib\n\ntheorem t : 1 + 1 = 2 := by decide\n";
@@ -27,14 +28,21 @@
         if (tool === "rename") return { content, declarations: { old_name: "new_name" }, environment: prefs.environment };
         return { content, environment: prefs.environment };
     });
-    const placeholder = $derived(chosen ? `${keys.find((k) => k.id === chosen)?.key_prefix ?? "ek_"}…(your full key)` : null);
+    const selectedKey = $derived(keys.find(k => k.id === chosen && !k.revoked));
+    const placeholder = $derived(selectedKey ? `${selectedKey.key_prefix}…(your full key)` : null);
 
-    async function load() {
-        const { data } = await db.from("engine_api_keys").select("id, key_prefix, label, revoked, last_used_at").order("created_at", { ascending: false });
-        keys = data ?? [];
-        try { usage = await keyUsage(); } catch { usage = new Map(); }
-    }
-    $effect(() => { if (auth.session && !started) { started = true; load(); loadCatalog(); } });
+    $effect(() => {
+        keys = [];
+        chosen = "";
+        usage = null;
+        usageError = "";
+        if (!userId) return;
+        let current = true;
+        keyUsage().then(result => { if (current) usage = result; })
+            .catch(() => { if (current) usageError = "Could not load key usage. Reload to try again."; });
+        untrack(loadCatalog);
+        return () => { current = false; };
+    });
 </script>
 
 <div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
@@ -44,7 +52,9 @@
     <div class="mt-6 grid gap-6 lg:grid-cols-2">
         <section class="{card} p-4">
             {#if auth.session}
-                <ApiKeys session={auth.session} />
+                {#key userId}
+                    <ApiKeys onkeys={rows => { keys = rows; }} />
+                {/key}
             {:else if auth.session === null}
                 <EmptyState compact title="API keys belong to an account" body="Every call needs a key, and a key belongs to a TACC account." signIn />
             {:else}
@@ -57,6 +67,8 @@
             <p class="mt-1 text-sm text-zinc-500">From your run history (the last 5000 key-authenticated requests).</p>
             {#if !auth.session}
                 <p class="mt-3 text-sm text-zinc-500">Sign in to see usage.</p>
+            {:else if usageError}
+                <p class="mt-3 text-sm text-rose-300" role="alert">{usageError}</p>
             {:else if usage === null}
                 <div class="mt-3 space-y-2">{#each [1, 2] as _}<div class="wb-skeleton h-8"></div>{/each}</div>
             {:else if !keys.length}

@@ -2,11 +2,12 @@
     // API keys for the engine: listed, created and revoked through supabase-js
     // under row-level security (schema-engine.sql). The key is made here in the
     // browser; only its sha256 is stored, so it can be shown exactly once.
+    import { onMount } from "svelte";
     import { db } from "../../lib/supabase.js";
     import CodeBlock from "./CodeBlock.svelte";
     import { focus, input as inputClass, primary, small } from "../lib/styles.js";
 
-    let { session } = $props();
+    let { onkeys } = $props();
 
     let keys = $state(null); // null while loading
     let loadError = $state("");
@@ -15,13 +16,20 @@
     let createError = $state("");
     let fresh = $state(null); // {key, prefix} just created, shown once
 
+    let latestLoad = 0;
+
     async function load() {
+        const request = ++latestLoad;
         const { data, error } = await db
             .from("engine_api_keys")
             .select("id, key_prefix, label, created_at, last_used_at, revoked")
             .order("created_at", { ascending: false });
+        if (request !== latestLoad) return;
         loadError = error ? error.message : "";
-        if (!error) keys = data;
+        if (!error) {
+            keys = data;
+            onkeys(data);
+        }
     }
 
     function hex(bytes) {
@@ -62,8 +70,10 @@
         return iso ? new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) : "never";
     }
 
-    // Reload when the session changes (it is always present while this is shown).
-    $effect(() => { if (session) load(); });
+    onMount(() => {
+        load();
+        return () => { latestLoad++; };
+    });
 </script>
 
 <div class="space-y-6">

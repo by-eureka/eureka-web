@@ -9,6 +9,7 @@ import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab
 import { repoFiles, asFile, listRequests, watchProject } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
+import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
@@ -162,6 +163,33 @@ async function openSecondFile() {
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     await expect.element(page.getByRole("tab", { name: "Main.lean" })).toHaveAttribute("aria-selected", "true");
 }
+
+test("the API tab copies each language using the same unsaved project sources as a run", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const draft = helper + "\n-- editor's unsaved helper";
+    await sourceEditor().fill(draft);
+    await activateFile("Main.lean");
+    runTool.mockResolvedValue({ okay: true });
+    await checkAll();
+    await vi.waitFor(() => expect(runTool).toHaveBeenCalledTimes(2));
+    const [, body] = runTool.mock.calls[1];
+    expect(body.content).toContain(draft);
+    await page.getByRole("tab", { name: "API", exact: true }).click();
+    const panel = page.getByRole("tabpanel").filter({ has: page.getByRole("group", { name: "Snippet language" }) });
+    const clipboard = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    try {
+        for (const [language, render] of [["cURL", curlSnippet], ["Python", pythonSnippet], ["CLI", cliSnippet]]) {
+            const tab = panel.getByRole("button", { name: language, exact: true });
+            await tab.click();
+            await expect.element(tab).toHaveAttribute("aria-pressed", "true");
+            await panel.getByRole("button", { name: /^Cop(y|ied)$/ }).click();
+            expect(clipboard).toHaveBeenLastCalledWith(render(location.origin, "check", body));
+        }
+    } finally {
+        clipboard.mockRestore();
+    }
+});
 
 test("a delayed save keeps the next tab's edits attached to that tab", async () => {
     await openSecondFile();

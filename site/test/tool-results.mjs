@@ -98,9 +98,12 @@ async function checkSavedDiagnostic(page, origin, environment) {
     const deadline = Date.now() + 15000;
     let row;
     do {
-        const history = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/rest/v1/engine_runs") && r.request().method() === "GET" && r.ok());
-        await page.goto(origin + "/app/runs");
-        const rows = await (await history).json();
+        const history = page.waitForResponse(response => {
+            const url = new URL(response.url());
+            return url.pathname.endsWith("/rest/v1/engine_runs") && url.searchParams.get("select")?.split(",").includes("request_id")
+                && response.request().method() === "GET" && response.ok();
+        }).then(response => response.json());
+        const [rows] = await Promise.all([history, page.goto(origin + "/app/runs")]);
         row = rows.find(r => r.request_id === result.info.request_id);
     } while (!row && Date.now() < deadline);
     assert.ok(row, "The failed proof is present in signed-in history");
