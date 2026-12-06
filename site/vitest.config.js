@@ -23,7 +23,8 @@ export default defineConfig({
             provider: "v8",
             include: ["src/**/*.svelte", "src/**/*.svelte.js"],
             thresholds: {
-                "src/app/routes/Workbench.svelte": { lines: 64 },
+                "src/app/routes/Files.svelte": { lines: 100, functions: 100 },
+                "src/app/routes/Workbench.svelte": { lines: 67 },
                 "src/app/components/Explorer.svelte": { lines: 96 },
                 "src/app/components/SourcePane.svelte": { lines: 100 },
                 "src/app/components/Review.svelte": { lines: 100 },

@@ -4,7 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { createFile, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
+import { createFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { listMembers } from "../src/app/data/collab.js";
 import { repoFiles, asFile } from "../src/app/data/repo.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
@@ -12,7 +12,7 @@ import { getJSON, runTool } from "../src/lib/engine.js";
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), createFile: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
@@ -437,4 +437,94 @@ test("a project opens while the Engine is offline and retry leaves the open draf
     runTool.mockResolvedValue({ okay: true });
     await check.click();
     await vi.waitFor(() => expect(sessionRuns.list[0]?.body.content).toBe(draft));
+});
+
+test("the saved-file picker ignores an older reply after it is closed and searched again", async () => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    listFileNames.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    await fileAction("Open…");
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    await fileAction("Open…");
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("searchbox", { name: "Search files" }).fill("new proof");
+    first.resolve([{ id: "old", name: "Stale.lean" }]);
+    await first.promise; await tick();
+    await expect.element(dialog.getByText(/No saved files yet/)).not.toBeInTheDocument();
+    second.resolve([{ id: "new", name: "New proof.lean" }, { id: "other", name: "Other.lean" }]);
+    await expect.element(dialog.getByRole("button", { name: /New proof/ })).toBeVisible();
+    await expect.element(dialog.getByText("Other.lean")).not.toBeInTheDocument();
+    await dialog.getByRole("button", { name: "Close" }).click();
+    const dismissed = Promise.withResolvers();
+    listFileNames.mockReturnValueOnce(dismissed.promise);
+    await fileAction("Open…");
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    dismissed.reject(new Error("old picker error"));
+    await dismissed.promise.catch(() => {}); await tick();
+    expect(toasts.list.some(t => t.message === "old picker error")).toBe(false);
+});
+
+test("a sharing reply stays with its personal file while the next tab is edited", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const personal = { id: "account-copy", name: "Copy.lean", content: helper, user_id: "tester", is_public: false };
+    createFile.mockResolvedValueOnce(personal);
+    await namedFileAction(/Save a copy/, "Copy.lean", "Save");
+    await expect.element(page.getByRole("tab", { name: "Copy.lean" })).toHaveAttribute("aria-selected", "true");
+    const pending = Promise.withResolvers();
+    saveFile.mockReturnValueOnce(pending.promise);
+    await fileAction("Make public");
+    expect(saveFile).toHaveBeenCalledTimes(1);
+    expect(saveFile.mock.calls[0][0]).toBe(personal.id);
+    await activateFile("Main.lean");
+    const draft = main + "\n-- keep the new edit private";
+    await sourceEditor().fill(draft);
+    pending.resolve({ ...personal, is_public: true });
+    await pending.promise; await tick();
+    expect(editorText()).toBe(draft);
+    expect(toasts.list.some(t => t.message === "Signed-in TACC users can read Copy.lean.")).toBe(true);
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: /Make public|Make private/ })).toBeDisabled();
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await activateFile("Copy.lean");
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
+    expect(editorText()).toBe(helper);
+});
+
+test("an older content-save response preserves the personal file's confirmed sharing setting", async () => {
+    const personal = { id: "owned", name: "Personal.lean", content: helper, user_id: "tester", is_public: false };
+    createFile.mockResolvedValueOnce(personal);
+    await namedFileAction(/Save a copy/, personal.name, "Save");
+    const edited = helper + "\n-- later text";
+    await sourceEditor().fill(edited);
+    const contentSave = Promise.withResolvers(), sharingSave = Promise.withResolvers();
+    saveFile.mockReturnValueOnce(contentSave.promise).mockReturnValueOnce(sharingSave.promise);
+    await saveCurrent();
+    await fileAction("Make public");
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "Make public" })).toBeDisabled();
+    sharingSave.resolve({ ...personal, is_public: true });
+    await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
+    contentSave.resolve({ ...personal, content: edited });
+    await contentSave.promise; await tick();
+    await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
+    expect(editorText()).toBe(edited);
+    expect(saveFile).toHaveBeenCalledTimes(2);
+});
+
+test("renaming a file keeps a sharing change confirmed during the rename", async () => {
+    const personal = { id: "copy", name: "Copy.lean", content: helper, user_id: "tester", is_public: false };
+    createFile.mockResolvedValueOnce(personal);
+    await namedFileAction(/Save a copy/, personal.name, "Save");
+    const sharing = Promise.withResolvers(), rename = Promise.withResolvers();
+    saveFile.mockReturnValueOnce(sharing.promise).mockReturnValueOnce(rename.promise);
+    await fileAction("Make public");
+    await namedFileAction(/^Rename…$/, "Final.lean", "Rename");
+    sharing.resolve({ ...personal, is_public: true });
+    await vi.waitFor(() => expect(toasts.list.some(t => t.message === "Signed-in TACC users can read Copy.lean.")).toBe(true));
+    rename.resolve({ ...personal, name: "Final.lean" });
+    await expect.element(page.getByRole("tab", { name: "Final.lean" })).toBeVisible();
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
+    expect(editorText()).toBe(helper);
 });

@@ -67,7 +67,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '9d18dd2716fec3ca0e55f33375fa5a635fed5400' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'e55e4b533486608df879740a1ab406dca5caaa4a' }}
           path: extension
           persist-credentials: false
       - name: Prepare the disposable Linux runner

@@ -7,6 +7,7 @@
     // gateway records them for signed-in users, and this browser tab keeps its
     // own last 50 results (stores.sessionRuns).
     import { onDestroy, onMount, untrack } from "svelte";
+    import { SvelteSet } from "svelte/reactivity";
     import LeanEditor from "../editor/LeanEditor.svelte";
     import GoalPanel from "../components/GoalPanel.svelte";
     import Problems from "../components/Problems.svelte";
@@ -718,9 +719,10 @@
 
         const open = tabs.find(t => t.file?.id === original.id);
         if (open) {
-            open.file = saved;
+            // The content response can predate a sharing change confirmed in this tab.
+            open.file = open.file.is_public !== original.is_public ? { ...saved, is_public: open.file.is_public } : saved;
             open.preview = false;
-            if (open.key === activeKey) file = saved;
+            if (open.key === activeKey) file = open.file;
             rememberDraft(open);
         } else if (loadDrafts()[original.id]?.text === submitted) {
             forgetDraft(original.id);
@@ -781,6 +783,7 @@
                 saveDrafts(drafts);
             }
         }
+        if (tab && tab.file.is_public !== previous.is_public) updated.is_public = tab.file.is_public;
         attachSavedFile(tab, updated, projectId);
         if (updated.repo?.pid && updated.repo.pid === repoProject?.id) loadRepo(updated.repo.pid);
         explorer?.refresh();
@@ -837,12 +840,19 @@
             toast(`Could not save: ${error.message}`, { tone: "rose" });
         } finally { saving = false; }
     }
+    const sharing = new SvelteSet();
     async function togglePublic() {
-        if (!file || !owned) return;
+        if (!file || !owned || file.repo || sharing.has(file.id)) return;
+        const original = file;
+        sharing.add(original.id);
         try {
-            file = await saveFile(file.id, { is_public: !file.is_public, base: file.repo?.head ?? undefined }, file.content);
-            toast(file.is_public ? "Anyone with the link can read this file." : "The file is private again.", { tone: "emerald" });
+            const updated = await saveFile(original.id, { is_public: !original.is_public }, original.content);
+            const tab = tabs.find(t => t.file?.id === original.id);
+            if (tab) tab.file = { ...tab.file, is_public: updated.is_public };
+            if (file?.id === original.id) file = { ...file, is_public: updated.is_public };
+            toast(updated.is_public ? `Signed-in TACC users can read ${original.name}.` : `${original.name} is private again.`, { tone: "emerald" });
         } catch (error) { toast(error.message, { tone: "rose" }); }
+        finally { sharing.delete(original.id); }
     }
     async function fork() {
         if (!auth.session) { toast("Sign in to keep a copy.", { tone: "amber" }); return; }
@@ -866,8 +876,10 @@
     async function showOpen() {
         if (!auth.session) { toast("Sign in to open saved files.", { tone: "amber" }); return; }
         opening = { files: [], q: "", loading: true };
-        try { opening.files = await listFileNames(); } catch (error) { toast(error.message, { tone: "rose" }); }
-        opening.loading = false;
+        const dialog = opening;
+        try { dialog.files = await listFileNames(); }
+        catch (error) { if (opening === dialog) toast(error.message, { tone: "rose" }); }
+        finally { dialog.loading = false; }
     }
     // Versions drawer
     let versions = $state(null); // null | {list, selected, loading}
@@ -1035,7 +1047,7 @@
                 <button type="button" role="menuitem" class={menuItem} onclick={() => (saveAs = { name: `${fileName.replace(/\.lean$/, "")} copy.lean`, mode: "copy" })} disabled={!auth.session}>Save a copy…</button>
                 <button type="button" role="menuitem" class={menuItem} onclick={() => (saveAs = { name: fileName, mode: "rename" })} disabled={!file || !owned}>Rename…</button>
                 <div class="my-1 border-t border-white/10"></div>
-                <button type="button" role="menuitem" class={menuItem} onclick={togglePublic} disabled={!file || !owned}>{file?.is_public ? "Make private" : "Make public"}</button>
+                <button type="button" role="menuitem" class={menuItem} onclick={togglePublic} disabled={!file || !owned || !!file.repo || sharing.has(file.id)} title={file?.repo ? "Project access applies to this file" : undefined}>{file?.is_public ? "Make private" : "Make public"}</button>
                 <button type="button" role="menuitem" class={menuItem} onclick={copyFileLink} disabled={!file}>Copy file link</button>
                 <button type="button" role="menuitem" class={menuItem} onclick={showVersions} disabled={!file || !owned}>Version history…</button>
                 <button type="button" role="menuitem" class={menuItem} onclick={downloadLean}>Download .lean</button>

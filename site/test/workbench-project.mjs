@@ -17,6 +17,9 @@ export async function checkSignedInProject(page, origin, environment) {
     const fileMenu = page.getByRole("button", { name: "File", exact: true });
     const source = page.getByRole("textbox", { name: "Lean source", exact: true });
     await page.getByRole("tab", { name: "Main.lean", exact: true }).waitFor();
+    await checkPersonalFileSharing(page, origin);
+    await page.goto(origin + "/app/?project=" + project);
+    await page.getByRole("tab", { name: "Main.lean", exact: true }).waitFor();
     const main = "import Helper\n\ntheorem project_result : True := helper_result";
     await source.fill(main);
     const save = page.waitForResponse(r => r.url() === repo + "/commit" && r.request().method() === "POST");
@@ -32,6 +35,70 @@ export async function checkSignedInProject(page, origin, environment) {
     const helper = "theorem helper_result : True := by trivial";
     if (environment) await checkProjectWithEngine(page, origin, environment, source, helper);
     await checkDelayedGitSave(page, repo, helper, main);
+}
+
+async function checkPersonalFileSharing(page, origin) {
+    const menu = page.getByRole("button", { name: "File", exact: true });
+    const source = "example : True := trivial\n-- signed-in sharing check";
+    await page.getByRole("textbox", { name: "Lean source" }).fill(source);
+    await menu.click();
+    assert.ok(await page.getByRole("menuitem", { name: "Make public" }).isDisabled());
+    await page.getByRole("menuitem", { name: /Save a copy/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Save a copy" });
+    await dialog.getByLabel("Name", { exact: true }).fill("Sharing check.lean");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    const personal = page.getByRole("tab", { name: "Sharing check.lean", exact: true });
+    await personal.waitFor();
+    const id = await personal.getAttribute("data-file-id");
+    assert.ok(id);
+    const reader = await page.context().browser().newContext({ serviceWorkers: "block" });
+    try {
+        const visitor = await reader.newPage();
+        const tenant = process.env.EUREKA_TEST_TENANT;
+        const allowed = [origin, process.env.EUREKA_TEST_SUPABASE, tenant];
+        await reader.addCookies([{ name: "eureka_test_account", value: "visitor",
+            domain: new URL(tenant).hostname, path: "/v3/oauth2/authorize" }]);
+        await reader.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+        const link = origin + "/app/files/" + id;
+        await visitor.goto(link);
+        await visitor.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+        await visitor.getByRole("button", { name: "proof-visitor@example.test", exact: true }).waitFor();
+        async function readSharedFile(visible) {
+            const read = visitor.waitForResponse(response => {
+                const url = new URL(response.url());
+                return url.pathname === "/rest/v1/engine_files" && url.searchParams.get("id") === "eq." + id;
+            });
+            await visitor.goto(link);
+            const reply = await read;
+            assert.equal(reply.status(), 200);
+            const body = await reply.json();
+            const rows = Array.isArray(body) ? body : body ? [body] : [];
+            assert.deepEqual(rows.map(row => row.content), visible ? [source] : []);
+            if (visible) {
+                await visitor.waitForFunction(expected => document.querySelector(".cm-content")?.textContent.includes(expected), "signed-in sharing check");
+                assert.equal(await visitor.getByRole("textbox", { name: "Lean source" }).innerText(), source);
+            }
+        }
+        await readSharedFile(false);
+        for (const visible of [true, false]) {
+            const updated = page.waitForResponse(response => response.request().method() === "PATCH" &&
+                new URL(response.url()).searchParams.get("id") === "eq." + id);
+            await menu.click();
+            await page.getByRole("menuitem", { name: visible ? "Make public" : "Make private" }).click();
+            assert.ok((await updated).ok());
+            await readSharedFile(visible);
+            if (visible) {
+                const anonymous = await page.context().browser().newContext({ serviceWorkers: "block" });
+                try {
+                    await anonymous.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+                    const signedOut = await anonymous.newPage();
+                    await signedOut.goto(link);
+                    await signedOut.getByRole("heading", { name: "Sign in to use Eureka", exact: true }).waitFor();
+                } finally { await anonymous.close(); }
+            }
+        }
+        console.log("Passed private, public and revoked personal-file reads with two TACC accounts and a signed-out session");
+    } finally { await reader.close(); }
 }
 
 async function checkProjectWithEngine(page, origin, environment, source, helper) {
