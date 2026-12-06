@@ -3,6 +3,34 @@ import { exampleBody } from "../src/app/lib/form.js";
 import { checkProjectCollaboration, newVisitorContext } from "./project-collaboration.mjs";
 import { checkProjectCreation } from "./project-creation.mjs";
 
+export async function checkStarterProject(page, origin) {
+    await page.goto(origin + "/app/");
+    const welcome = page.getByRole("region", { name: "Start your first project" });
+    // Capture the real Git reply before the workbench navigates and Chromium releases its body.
+    let head, project;
+    await page.route(/\/repo\/[\da-f-]+\/commit$/, async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        ({ head } = await response.json());
+        project = new URL(response.url()).pathname.split("/")[2];
+        await route.fulfill({ response });
+    }, { times: 1 });
+    await welcome.getByRole("button", { name: /Try a small example/ }).click();
+    await page.waitForURL(url => Boolean(project) && url.searchParams.get("project") === project && url.searchParams.get("eureka") === "1");
+    assert.match(head, /^[a-f0-9]{40}$/);
+    const snapshot = await reloadProjectFiles(page, "/repo/" + project);
+    assert.equal(snapshot.head, head);
+    const files = Object.fromEntries(snapshot.files.map(f => [f.path, f.content]));
+    assert.deepEqual(Object.keys(files).sort(), ["Demo/Basic.lean", "Demo/Main.lean", "sources/notes.tex"]);
+    assert.match(files["Demo/Basic.lean"], /theorem double_add/);
+    assert.match(files["Demo/Main.lean"], /import Demo.Basic/);
+    assert.match(files["sources/notes.tex"], /Doubling/);
+    await page.goto(origin + "/app/files/" + encodeURIComponent("repo:" + project + ":Demo/Main.lean") + "?project=" + project);
+    const editor = page.getByRole("textbox", { name: "Lean source" });
+    await editor.locator(".cm-line").filter({ hasText: "theorem double_even" }).waitFor();
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n").trimEnd(), files["Demo/Main.lean"].trimEnd());
+}
+
 export async function checkSignedInProject(page, origin, environment) {
     await page.goto(origin + "/app/projects");
     await page.getByRole("button", { name: "New project", exact: true }).first().click();

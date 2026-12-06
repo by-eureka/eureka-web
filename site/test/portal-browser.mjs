@@ -9,7 +9,7 @@ import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation, checkPublicEntry } from "./navigation.mjs";
 import { checkApiSnippets } from "./api-snippets.mjs";
 import { checkToolResults } from "./tool-results.mjs";
-import { checkSignedInProject } from "./workbench-project.mjs";
+import { checkSignedInProject, checkStarterProject } from "./workbench-project.mjs";
 import { checkProjectReview } from "./project-review.mjs";
 import { checkProjectBlueprint } from "./project-blueprint.mjs";
 import { checkPublishedGuides, checkTutorialProof } from "./published-guides.mjs";
@@ -146,6 +146,8 @@ try {
         await page.getByRole("button", { name: "File", exact: true }).waitFor();
         await checkEditorInput(page);
         await checkRunHistory(page, origin);
+        const newcomer = await context.newPage();
+        try { await checkStarterProject(newcomer, origin); } finally { await newcomer.close(); }
         await checkSignedInProject(page, origin);
     }
     if (projectReview) {
