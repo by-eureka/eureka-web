@@ -60,7 +60,7 @@ In a proof timeline, expand a Lean check to read its commands and diagnostics. A
 
 ## Review project changes
 
-Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. You can switch tabs while a save finishes. Further edits stay in their own tab as an unsaved draft. If someone edited the same file after you opened it, reload and reconcile the changes before saving.
+Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. You can switch tabs while a save finishes. Further edits stay in their own tab as an unsaved draft. If someone edits the same file after you open it, saving or deleting it from the Explorer reports a conflict. Copy any draft you want to keep, then review the latest file before retrying.
 
 To share one proof separately, choose **File → Save a copy…**. The personal copy starts private. **Make public** lets other signed-in TACC users read the saved copy. **Make private** revokes that public access. Files in a Git project follow the project’s sharing settings.
 
