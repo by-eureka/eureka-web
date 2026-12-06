@@ -76,6 +76,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
         const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
         assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
+        if (tool === "merge") await checkMergedSource(page, origin, result, sample.consumer);
         if (tool === "repair_proofs") {
             assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
             await verifyRepairedSource(page, origin, args, result);
@@ -83,6 +84,28 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     }
     await checkSavedDiagnostic(page, origin, environment);
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function checkMergedSource(page, origin, merged, consumer) {
+    const block = page.getByText("content (as processed)", { exact: true }).locator("../..");
+    await block.getByRole("button", { name: "Open in new file", exact: true }).click();
+    const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
+    const opened = (await editor.locator(".cm-line").allTextContents()).join("\n");
+    assert.equal(opened, merged.content);
+    await editor.fill(opened + consumer);
+    const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
+        page.getByRole("button", { name: "Check", exact: true }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const request = response.request().postDataJSON();
+    assert.equal(request.content, merged.content + consumer);
+    assert.equal(request.environment, merged.info.environment);
+    const checked = await response.json();
+    assert.equal(checked.okay, true);
+    assert.deepEqual(checked.lean_messages.errors, []);
+    await page.getByRole("status").filter({ hasText: checked.info.request_id.slice(0, 8) }).waitFor();
+    console.log("Checked both sets of qualified names in a new workbench tab after merging the source files");
 }
 
 async function verifyRepairedSource(page, origin, args, repaired) {
