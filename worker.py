@@ -89,7 +89,9 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
 
 import http.client
 import ipaddress
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -367,26 +369,35 @@ def probe_vista() -> tuple[bool, str, str]:
     return (True, "litellm", "") if online else (False, "", detail + f"; gateway: {gateway}")
 
 
-answers: dict[str, tuple[float, bool, str]] = {}
+# Keep one five-minute answer per kind of probe. A new endpoint, model or key is checked immediately.
+answers: dict[str, tuple[tuple, float, tuple[bool, str]]] = {}
+
+
+def cached_probe(kind, url, model, key, probe):
+    identity = (url.rstrip("/"), model, hashlib.sha256(key.encode()).digest())
+    cached = answers.get(kind)
+    if cached and cached[0] == identity and time.time() - cached[1] < 300:
+        return cached[2]
+    result = probe()
+    answers[kind] = (identity, time.time(), result)
+    return result
 
 
 def probe_completion(base_url: str, key: str, model: str) -> tuple[bool, str]:
     """Does the model itself answer (one token)? Asked at most every five minutes."""
-    cached = answers.get(model)
-    if cached and time.time() - cached[0] < 300:
-        return cached[1], cached[2]
-    try:
-        request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", headers={
-            "Authorization": "Bearer " + key, "Content-Type": "application/json"}, data=json.dumps({
-                "model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}).encode())
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
-    except urllib.error.HTTPError as error:
-        result = (False, f"the model is listed but does not answer (HTTP {error.code})")
-    except Exception as error:
-        result = (False, f"the model does not answer ({type(error).__name__})")
-    answers[model] = (time.time(), *result)
-    return result
+    def check():
+        try:
+            request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", headers={
+                "Authorization": "Bearer " + key, "Content-Type": "application/json"}, data=json.dumps({
+                    "model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}).encode())
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
+        except urllib.error.HTTPError as error:
+            result = (False, f"the model is listed but does not answer (HTTP {error.code})")
+        except Exception as error:
+            result = (False, f"the model does not answer ({type(error).__name__})")
+        return result
+    return cached_probe("completion", base_url, model, key, check)
 
 
 def safe_endpoint(url: str) -> str | None:
@@ -415,8 +426,14 @@ def probe_responses(base_url: str, key: str, model: str) -> tuple[bool, str]:
             data=json.dumps({"model": model, "input": "Reply with the word ok.", "max_output_tokens": 64}).encode())
         with urllib.request.urlopen(request, timeout=60) as response:
             body = json.loads(response.read() or b"{}")
-        if isinstance(body, dict) and body.get("error"):
-            return False, str((body["error"] or {}).get("message") or body["error"])[:300]
+        if not isinstance(body, dict):
+            return False, "the gateway returned an invalid Responses object"
+        error = body.get("error")
+        if error:
+            message = error.get("message") if isinstance(error, dict) else None
+            return False, str(message or error)[:300]
+        if body.get("status") in ("failed", "cancelled") or not isinstance(body.get("output"), list):
+            return False, "the gateway did not return a model response"
         return True, ""
     except urllib.error.HTTPError as error:
         try:
@@ -446,11 +463,16 @@ def listed_price(base_url: str, model: str) -> dict | None:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "eureka-prover"}), timeout=30) as response:
                 table = {}
                 for entry in json.loads(response.read()).get("data", []):
-                    cost = entry.get("pricing") or {}
+                    if not isinstance(entry, dict) or not isinstance(entry.get("pricing"), dict):
+                        continue
+                    cost = entry["pricing"]
                     try:
-                        table[entry["id"]] = {"input": float(cost["prompt"]) * 1e6, "output": float(cost["completion"]) * 1e6,
-                                              "cached": float(cost.get("input_cache_read") or cost["prompt"]) * 1e6}
-                    except (KeyError, TypeError, ValueError):
+                        cache_rate = cost.get("input_cache_read")
+                        rates = {"input": float(cost["prompt"]) * 1e6, "output": float(cost["completion"]) * 1e6,
+                                 "cached": float(cost["prompt"] if cache_rate is None else cache_rate) * 1e6}
+                        if all(math.isfinite(rate) and rate >= 0 for rate in rates.values()):
+                            table[entry["id"]] = rates
+                    except (KeyError, TypeError, ValueError, OverflowError):
                         continue
             cached = (time.time(), table)
             price_lists[url] = cached
@@ -505,7 +527,7 @@ def check_new_keys() -> None:
     """Try each new or changed model setting once (one short request to its gateway) and write
     down whether it answered, so the person sees it on the site within a moment."""
     try:
-        rows = rest("model_keys", "GET", "?checked_at=is.null&select=user_id,api_key,base_url,model&limit=5")
+        rows = rest("model_keys", "GET", "?checked_at=is.null&select=user_id,api_key,base_url,model,updated_at&limit=5")
     except Exception as error:
         print("reading unchecked model keys failed:", error, flush=True)
         return
@@ -515,7 +537,8 @@ def check_new_keys() -> None:
             ok, detail = probe_responses(row["base_url"], row["api_key"], row["model"])
             problem = None if ok else detail
         try:
-            rest("model_keys", "PATCH", f"?user_id=eq.{row['user_id']}&checked_at=is.null",
+            version = urllib.parse.quote(row["updated_at"], safe="")
+            rest("model_keys", "PATCH", f"?user_id=eq.{row['user_id']}&checked_at=is.null&updated_at=eq.{version}",
                  {"checked_at": now(), "check_error": problem}, prefer="return=minimal")
         except Exception as error:
             print("recording a key check failed:", error, flush=True)
@@ -585,12 +608,10 @@ def probe_shared() -> tuple[bool, str]:
         return False, "SHARED_MODEL is not set"
     if not shared_price():
         return False, "no price is known for the shared model (set SHARED_PRICE_INPUT and SHARED_PRICE_OUTPUT), so its limits cannot be kept"
-    cached = answers.get("shared")
-    if cached and time.time() - cached[0] < 300:
-        return cached[1], cached[2]
-    ok, detail = probe_responses(SHARED_BASE_URL, key, SHARED_MODEL)
-    answers["shared"] = (time.time(), ok, "" if ok else f"the shared model does not answer: {detail}")
-    return answers["shared"][1], answers["shared"][2]
+    def check():
+        ok, detail = probe_responses(SHARED_BASE_URL, key, SHARED_MODEL)
+        return ok, "" if ok else f"the shared model does not answer: {detail}"
+    return cached_probe("shared", SHARED_BASE_URL, SHARED_MODEL, key, check)
 
 
 def serving() -> tuple[str, str]:
@@ -702,7 +723,7 @@ def probe_local() -> tuple[bool, str]:
 
 
 def backend_probe_thread() -> None:
-    before = backend["active"]
+    before = (backend["active"], backend_detail(), retrieval["on"], retrieval["detail"])
     try:
         pods_ok, pods_detail = steady_pods(*probe_pods())
         local_ok, local_detail = probe_local()
@@ -714,11 +735,10 @@ def backend_probe_thread() -> None:
             detail += " (for agents in pods the tools run on this server)"
         if on != retrieval["on"] or retrieval["checked"] == 0:
             print("search tools:", "on" if on else f"off ({detail})", flush=True)
-            before = None   # publish
         retrieval.update(on=on, detail=detail, checked=time.time())
     finally:
         backend.update(checked=time.time(), probing=False)
-    if backend["active"] != before:
+    if (backend["active"], backend_detail(), retrieval["on"], retrieval["detail"]) != before:
         print("sandboxes:", backend_detail(), flush=True)
         publish_status()
 
@@ -747,14 +767,14 @@ def refresh_status() -> None:
     changed = False
     if time.time() - vista["checked"] >= STATUS_EVERY:
         online, via, detail = probe_vista()
-        if online != vista["online"] or via != vista["via"]:
+        if (online, via, detail) != (vista["online"], vista["via"], vista["detail"]):
             changed = True
             if BASE_URL:
                 print("vista", f"online ({via})" if online else f"offline: {detail}", flush=True)
         vista.update(online=online, via=via, detail=detail, checked=time.time())
     if time.time() - shared["checked"] >= STATUS_EVERY:
         ok, detail = probe_shared()
-        if ok != shared["ok"]:
+        if (ok, detail) != (shared["ok"], shared["detail"]):
             changed = True
             print("the model the service provides:", "answers" if ok else detail, flush=True)
         shared.update(ok=ok, detail=detail, checked=time.time())
@@ -766,22 +786,28 @@ def refresh_status() -> None:
         threading.Thread(target=backend_probe_thread, daemon=True).start()
 
 
+status_write = threading.Lock()
+
+
 def publish_status() -> None:
-    try:
-        serve, detail = serving()
-        on_vista = serve == "vista"
-        rest("prover_status", "POST", "", {
-            "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
-            "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
-            "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
-            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else SHARED_BASE_URL if serve == SHARED else "") or ""),
-            "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else SHARED_MODEL if serve == SHARED else "",
-            "vista_via": vista["via"], "fallback_model": "", "worker_alive_at": now(),
-            "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
-        }, prefer="resolution=merge-duplicates,return=minimal")
-        vista["published"] = time.time()
-    except Exception as error:
-        print("publishing prover status failed:", error, flush=True)
+    # The model poll and the sandbox probe can publish at the same time.
+    with status_write:
+        try:
+            serve, detail = serving()
+            on_vista = serve == "vista"
+            rest("prover_status", "POST", "", {
+                "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
+                "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
+                "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
+                "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else SHARED_BASE_URL if serve == SHARED else "") or ""),
+                "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else SHARED_MODEL if serve == SHARED else "",
+                "vista_via": vista["via"], "fallback_model": "", "worker_alive_at": now(),
+                "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
+            }, prefer="resolution=merge-duplicates,return=minimal")
+            vista["published"] = time.time()
+        except Exception as error:
+            vista["published"] = 0
+            print("publishing prover status failed:", error, flush=True)
 
 
 # -- Users' own keys and routing -----------------------------------------------------------

@@ -1,6 +1,7 @@
 """Exercise proof dispatch against a disposable Supabase database, without starting a proof."""
 from contextlib import ExitStack
 from multiprocessing import get_context
+import json
 import os
 import socket
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 from signed_in import WEB, local_supabase, ports, service_request
@@ -45,6 +47,8 @@ class WorkerQueue(unittest.TestCase):
             "SHARED_KEY_FILE": str(root / "no-shared-key"), "EUREKA_ROOT": str(root / "no-harness"),
         }, clear=True))
         import worker
+        cls.api_url = settings["API_URL"]
+        cls.browser_key = settings["PUBLISHABLE_KEY"]
         cls.worker = worker
         cls.root = root
         cls.accounts = {}
@@ -62,6 +66,67 @@ class WorkerQueue(unittest.TestCase):
         self.enterContext(patch.dict(self.worker.backend, active="local"))
         self.enterContext(patch.object(self.worker, "local_jobs", set()))
         self.addCleanup(self.worker.rest, "jobs", "DELETE", "?id=not.is.null")
+
+    def test_heartbeat_reaches_a_portal_reader_when_the_last_pool_goes_offline(self):
+        w = self.worker
+        self.enterContext(patch.dict(w.vista, online=True, via="direct", detail="ready"))
+        self.enterContext(patch.dict(w.shared, ok=False))
+        self.enterContext(patch.dict(w.retrieval, on=True, detail="available", checked=1))
+        self.enterContext(patch.dict(w.backend, active="local", pods=False, local=True, checked=1,
+                                    pods_detail="disabled", local_detail="one sandbox"))
+        self.enterContext(patch.object(w, "BASE_URL", "https://model.example.test/v1"))
+        self.enterContext(patch.object(w, "VISTA_MODEL", "proof-model"))
+        uid, token_hash = w.tapis_auth.sign_in_link("ready@example.test")
+        self.assertEqual(uid, self.accounts["ready"])
+        verification = Request(self.api_url + "/auth/v1/verify",
+                               data=json.dumps({"type": "magiclink", "token_hash": token_hash}).encode(),
+                               headers={"apikey": self.browser_key, "Content-Type": "application/json"})
+        with urlopen(verification, timeout=10) as response:
+            token = json.load(response)["access_token"]
+
+        def status():
+            request = Request(self.api_url + "/rest/v1/prover_status?select=*&id=eq.1",
+                              headers={"apikey": self.browser_key, "Authorization": f"Bearer {token}"})
+            with urlopen(request, timeout=10) as response:
+                row, = json.load(response)
+            return row
+        w.publish_status()
+        first = status()
+        self.assertEqual((first["serving"], first["endpoint"], first["pool"], first["model"]),
+                         ("vista", "model.example.test", "local", "proof-model"))
+        self.assertTrue(first["pool_online"] and first["retrieval"] and first["worker_alive_at"])
+        with patch.object(w, "probe_pods", return_value=(False, "disabled")), \
+             patch.object(w, "probe_local", return_value=(False, "image missing")), \
+             patch.object(w, "probe_retrieval", return_value=(False, "service down")):
+            w.backend_probe_thread()
+        last = status()
+        self.assertFalse(last["pool_online"] or last["retrieval"])
+        self.assertEqual(last["pool"], "")
+        self.assertIn("image missing", last["pool_detail"])
+        self.assertEqual(last["retrieval_detail"], "service down")
+        self.assertGreater(last["worker_alive_at"], first["worker_alive_at"])
+
+    def test_editing_the_model_during_a_probe_leaves_the_new_setting_unchecked(self):
+        w = self.worker
+        user = self.accounts["ready"]
+        query = "?user_id=eq." + user
+        w.rest("model_keys", "POST", body={"user_id": user, "model": "old", "api_key": "local-integration-fixture-only", "spend_limit_usd": 1,
+                                        "base_url": "https://gateway.example.test"})
+        self.addCleanup(w.rest, "model_keys", "DELETE", query)
+        def change_model(_url, _key, model):
+            self.assertEqual(model, "old")
+            w.rest("model_keys", "PATCH", query, {"model": "new"})
+            return False, "old model unavailable"
+        with patch.object(w, "safe_endpoint", return_value=None), patch.object(w, "probe_responses", side_effect=change_model):
+            w.check_new_keys()
+        updated, = w.rest("model_keys", "GET", query + "&select=model,checked_at,check_error")
+        self.assertEqual(updated, {"model": "new", "checked_at": None, "check_error": None})
+        with patch.object(w, "safe_endpoint", return_value=None), patch.object(w, "probe_responses", return_value=(True, "")) as probe:
+            w.check_new_keys()
+        probe.assert_called_once_with("https://gateway.example.test", "local-integration-fixture-only", "new")
+        checked, = w.rest("model_keys", "GET", query + "&select=checked_at,check_error")
+        self.assertTrue(checked["checked_at"])
+        self.assertIsNone(checked["check_error"])
 
     def queue(self, name, number):
         return {"id": str(UUID(int=number)), "user_id": self.accounts[name], "created_at": "2026-01-02T13:00:00Z",

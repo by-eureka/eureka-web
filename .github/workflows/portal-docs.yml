@@ -24,9 +24,9 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/coverage-env"
           py="$RUNNER_TEMP/coverage-env/bin/python"
           "$py" -m pip install coverage==7.13.4
-          "$py" -m coverage run -m unittest test_project_persistence test_harness_jobs test_worker_recovery test_worker_metering test_worker test_worker_activity test_worker_dispatch test_worker_launch
+          "$py" -m coverage run -m unittest test_project_persistence test_harness_jobs test_worker_recovery test_worker_metering test_worker test_worker_activity test_worker_status test_worker_dispatch test_worker_launch
           "$py" -m coverage report
-          "$py" -m coverage report --include=worker.py --fail-under=75
+          "$py" -m coverage report --include=worker.py --fail-under=92
           "$py" -m coverage report --include=harness_jobs.py --fail-under=100
           "$py" -m coverage report --include=project_git.py --fail-under=34
           "$py" -m coverage json -o python-unit.json

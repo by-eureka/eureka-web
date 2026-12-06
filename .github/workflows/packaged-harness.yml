@@ -60,14 +60,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || 'f8b230fdf0c1d24a582c8b0acee21cbd4426f2f3' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '355ba1dd7c333af33a0c914ef5fe9efe9b93d9f8' }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '7eac88b0fe5f6fb20693fcfa759d8988c81f8fa0' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'afa7feacebc7dc60c76d11ccdd5d3004966cc0b7' }}
           path: extension
           persist-credentials: false
       - name: Prepare the disposable Linux runner
