@@ -53,17 +53,20 @@ async function checkPersonalFileSharing(page, origin) {
     assert.ok(id);
     const reader = await page.context().browser().newContext({ serviceWorkers: "block" });
     try {
-        const visitor = await reader.newPage();
+        const signIn = await reader.newPage();
         const tenant = process.env.EUREKA_TEST_TENANT;
         const allowed = [origin, process.env.EUREKA_TEST_SUPABASE, tenant];
         await reader.addCookies([{ name: "eureka_test_account", value: "visitor",
             domain: new URL(tenant).hostname, path: "/v3/oauth2/authorize" }]);
         await reader.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
         const link = origin + "/app/files/" + id;
-        await visitor.goto(link);
-        await visitor.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
-        await visitor.getByRole("button", { name: "proof-visitor@example.test", exact: true }).waitFor();
+        await signIn.goto(link);
+        await signIn.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+        await signIn.getByRole("button", { name: "proof-visitor@example.test", exact: true }).waitFor();
+        await signIn.close();
         async function readSharedFile(visible) {
+            // Listen on a fresh tab so a request from the preceding navigation cannot satisfy this read.
+            const visitor = await reader.newPage();
             const read = visitor.waitForResponse(response => {
                 const url = new URL(response.url());
                 return url.pathname === "/rest/v1/engine_files" && url.searchParams.get("id") === "eq." + id;
@@ -78,6 +81,7 @@ async function checkPersonalFileSharing(page, origin) {
                 await visitor.waitForFunction(expected => document.querySelector(".cm-content")?.textContent.includes(expected), "signed-in sharing check");
                 await checkReaderEditor(visitor, source);
             }
+            await visitor.close();
         }
         await readSharedFile(false);
         for (const visible of [true, false]) {
