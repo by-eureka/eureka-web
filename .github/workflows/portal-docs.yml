@@ -43,6 +43,7 @@ jobs:
           npm ci
           npm run test:unit
           npx --no-install c8 check-coverage --include=src/app/lib/flatten.js --include=src/app/lib/form.js --include=src/lib/engine.js --per-file --100
+          npx --no-install c8 check-coverage --include=src/app/lib/blueprint.js --lines=100 --functions=100 --statements=100 --branches=95
           npm run build
           npx --no-install playwright install --with-deps chromium
           npm run test:components

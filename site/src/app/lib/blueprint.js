@@ -11,14 +11,24 @@ export function docstringBefore(source, line) {
     let i = Math.min(line - 2, lines.length - 1);
     while (i >= 0 && (lines[i].trim() === "" || /^\s*@\[/.test(lines[i]) || /^\s*(private|protected|noncomputable|partial|unsafe)\s*$/.test(lines[i]))) i--;
     if (i < 0 || !/-\/\s*$/.test(lines[i])) return "";
-    const end = i;
-    let start = i;
-    while (start >= 0 && !/\/--/.test(lines[start])) start--;
-    if (start < 0) return "";
-    const text = lines.slice(start, end + 1).join("\n");
-    const m = /\/--\s?([\s\S]*?)\s*-\/\s*$/.exec(text);
-    if (!m) return "";
-    const body = m[1].split("\n");
+    // Match the final closer to its opener. Ordinary and nested comments can
+    // follow an older docstring, which belongs to a different declaration.
+    let depth = 0;
+    for (let start = i; start >= 0; start--) {
+        for (const mark of [...lines[start].matchAll(/\/-|-\//g)].reverse()) {
+            if (mark[0] === "-/") depth++;
+            else if (--depth === 0) {
+                if (!lines[start].startsWith("/--", mark.index)) return "";
+                const block = lines.slice(start, i + 1).join("\n").slice(mark.index + 3);
+                return cleanDocstring(block);
+            }
+        }
+    }
+    return "";
+}
+
+function cleanDocstring(text) {
+    const body = text.replace(/^\s?/, "").replace(/\s*-\/\s*$/, "").split("\n");
     // The first line follows `/-- ` directly; the others share the indentation to trim.
     const rest = body.slice(1).filter((l) => l.trim());
     const indent = rest.length ? Math.min(...rest.map((l) => /^\s*/.exec(l)[0].length)) : 0;
@@ -150,7 +160,7 @@ export function layoutGraph(declarations, { nodeWidth = 160, nodeHeight = 28, ga
     const visiting = new Set();
     const depth = (name) => {
         if (layer.has(name)) return layer.get(name);
-        if (visiting.has(name)) return 0; // cycle guard
+        if (visiting.has(name)) return -1; // A back edge does not add another layer.
         visiting.add(name);
         const d = Math.max(-1, ...deps.get(name).map(depth)) + 1;
         visiting.delete(name);
@@ -184,7 +194,7 @@ export function layoutGraph(declarations, { nodeWidth = 160, nodeHeight = 28, ga
     const nodes = declarations.map((d) => ({ name: d.name, status: d.status, kind: d.kind, ...pos.get(d.name) }));
     const edges = [];
     for (const [to, from] of deps) for (const f of from) edges.push({ from: f, to });
-    return { nodes, edges, width: Math.max(width, nodeWidth), height: layers.length * (nodeHeight + gapY) - gapY + nodeHeight, nodeWidth, nodeHeight };
+    return { nodes, edges, width: Math.max(width, nodeWidth), height: Math.max(0, layers.length * (nodeHeight + gapY) - gapY), nodeWidth, nodeHeight };
 }
 
 // What changed between two snapshots: declarations newly proved, newly broken, added, removed.
