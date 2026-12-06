@@ -139,6 +139,19 @@ class WorkerActivity(unittest.TestCase):
         lead, = progress["agents"]
         self.assertEqual((lead["status"], lead["turns"]), ("verified", 4))
 
+    def test_sync_without_a_diagnostic_count_never_records_a_clean_file(self):
+        for output in ({}, {"error": "file unavailable"}, {"diagnostics": {"counts": {"warning": 2}}},
+                       {"diagnostics": {"counts": {"error": False}}}, {"diagnostics": {"counts": {"error": -1}}}):
+            with self.subTest(output=output):
+                self.event("tool", name="lean_sync", arguments='{"path":"Main.lean"}', output=json.dumps(output))
+                data = self.state["pending"][-1]["data"]
+                self.assertNotIn("summary", data)
+                self.assertEqual(json.loads(data["output"]), output)
+        self.event("tool", name="lean_sync", arguments='{"path":"Main.lean"}',
+                   output='{"diagnostics":{"counts":{"error":0,"warning":1,"total":1}}}')
+        summary = self.state["pending"][-1]["data"]["summary"]
+        self.assertEqual((summary["path"], summary["errors"], summary["warnings"]), ("Main.lean", 0, 1))
+
     def test_tool_summary_retains_patch_counts_and_unknown_tools_remain_readable(self):
         patch_text = "*** Begin Patch\n*** Update File: A.lean\n@@\n-old\n+new A\n+new B\n*** End Patch"
         for kind in ("tool_start", "tool"):

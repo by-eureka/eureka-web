@@ -209,7 +209,13 @@ def deliver(root, settings, fixtures, probe_trace=None):
         assert saved["status"] == "verified" and saved["finished_at"]
         assert saved["proof"] == expected["files"][0]["content"] and saved["result_files"] == expected["files"]
         assert request(events_query) == events, "Replaying the trace must preserve the original events"
-        cases.append({"id": job_id, "files": expected["files"]})
+        # Read the expected editor text from the native trace, independently of the worker and portal.
+        paths = {f["path"] for f in expected["files"]}
+        raw_events = map(json.loads, (source / "launch/run/trace.jsonl").read_text().splitlines())
+        first_write = next(e for e in raw_events if e["event"] == "tool" and e.get("name") == "write_file"
+                           and not e.get("error") and json.loads(e["arguments"]).get("path") in paths)
+        edit = json.loads(first_write["arguments"])
+        cases.append({"id": job_id, "files": expected["files"], "edit": {"path": edit["path"], "content": edit["content"]}})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
     batch = replay_lean_batch(root, request, account["id"], env, probe_trace or fixtures / "multi-file/launch/run/trace.jsonl")

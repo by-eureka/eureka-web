@@ -54,6 +54,8 @@ theorem add_zero_demo (n : Nat) : n + 0 = n := by sorry
 
 **Verified** means the independent verifier accepted the submitted candidate against the supplied statements. **Reported** means there is a report, draft or inconclusive result to inspect. **Failed** and **Cancelled** jobs can still have a saved candidate. Check its status before reusing it. [Your proofs](https://by-eureka.org/app/proofs)
 
+Under **Lean files**, select a version to see the source at that edit. When Lean checked the file before its next edit in the same attempt, the version shows the error count. Choose **Show the file as it stands** to return to the delivered result.
+
 In a proof timeline, expand a Lean check to read its commands and diagnostics. A dot marks a response without a Lean verdict. A shortened preview keeps the verdict that Beam returned.
 
 ## Review project changes

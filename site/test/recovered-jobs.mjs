@@ -27,7 +27,21 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             await page.getByRole("dialog").getByRole("link", { name: "Open all 2 verified files" }).click();
         } else await page.goto(origin + "/app/prove/" + job.id);
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
+        const region = page.getByRole("region", { name: "Lean files" });
+        if (job.files.length > 1) await region.getByRole("tab", { name: job.edit.path, exact: true }).click();
+        await region.getByRole("button", { name: /^v1\b/ }).click();
+        await region.getByRole("heading", { name: "Earlier edit" }).waitFor();
+        const editor = region.getByRole("textbox", { name: "Lean source" });
+        const lines = editor.locator(".cm-line");
+        await lines.first().waitFor();
+        assert.equal((await lines.allTextContents()).join("\n"), job.edit.content);
+        await page.evaluate(() => navigator.clipboard.writeText(""));
+        await region.getByRole("button", { name: "Copy", exact: true }).click();
+        await page.waitForFunction(async source => (await navigator.clipboard.readText()) === source, job.edit.content);
+        await region.getByRole("button", { name: "Show the file as it stands" }).click();
+        await region.getByRole("heading", { name: /checked by Lean/ }).waitFor();
     }
+    console.log("Passed historical edit readback against the packaged harness traces for both recovered proofs");
     await page.goto(origin + "/app/prove/" + history);
     await page.getByText("1005 of 1005 succeeded", { exact: true }).waitFor();
     await page.getByText("3: firstProof, Nat, lastProof", { exact: true }).waitFor();

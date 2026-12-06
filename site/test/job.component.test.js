@@ -207,3 +207,93 @@ test("raw Lean replies carry no verdict and shortened diagnostics stay visible",
     await expect.element(raw.getByText("older provider output", { exact: false })).toBeVisible();
     await expect.element(timeline().getByTitle("#check missing").getByText("unknown declaration", { exact: false })).toBeVisible();
 });
+
+test("selecting an earlier edit shows its own Lean diagnostics and restores the verified project on return", async () => {
+    const files = [{ path: "Main.lean", content: fixed }, { path: "Helper.lean", content: "def helper := 1" }];
+    getJob.mockResolvedValue(row("first", { status: "verified", result_files: files }));
+    listJobEvents.mockResolvedValue([
+        event(1, "tool", { name: "apply_patch", changed: files.map(file => ({ ...file, content: source })) }),
+        event(2, "tool", { name: "lean_sync", summary: { path: "Helper.lean", errors: 0 } }),
+        event(3, "tool", { name: "lean_sync", summary: { path: "Main.lean", errors: 2 } }),
+        event(4, "attempt_end", { status: "verified" }),
+    ]);
+    show();
+    const region = page.getByRole("region", { name: "Lean files" });
+    await region.getByRole("button", { name: /^v1/ }).click();
+    expect(region.getByRole("heading").element().textContent).toBe("Earlier edit");
+    expect(region.element().textContent).toContain("Lean then reported 2 errors");
+    await region.getByRole("tab", { name: "Helper.lean" }).click();
+    await region.getByRole("button", { name: /^v1/ }).click();
+    expect(region.element().textContent).toContain("Lean then reported 0 errors");
+    await region.getByRole("button", { name: "Show the file as it stands" }).click();
+    await expect.element(region.getByRole("heading", { name: "Project, checked by Lean" })).toBeVisible();
+});
+
+test("a finished proof survives a delayed running event and an older reconnect snapshot", async () => {
+    const done = row("first", { status: "verified", finished_at: "2026-01-01T00:01:00Z", proof: fixed });
+    getJob.mockResolvedValueOnce(done);
+    show();
+    const proof = page.getByRole("heading", { name: "Proof, checked by Lean" });
+    await expect.element(proof).toBeVisible();
+    const live = channel.get("first");
+    live.onJob(row("first", { finished_at: null, proof: null }));
+    await tick();
+    expect(proof.elements()).toHaveLength(1);
+    await live.onReady();
+    await tick();
+    expect(proof.elements()).toHaveLength(1);
+    expect(page.getByRole("button", { name: "Stop", exact: true }).elements()).toHaveLength(0);
+});
+
+test.each([
+    [null, "What you sent"],
+    [{ candidate: source }, "Candidate"],
+])("a verified job without a returned artifact identifies the visible source (%j)", async (progress, label) => {
+    getJob.mockResolvedValue(row("first", { status: "verified", proof: null, result_files: [], progress }));
+    show();
+    const region = page.getByRole("region", { name: "Lean files" });
+    await expect.element(region.getByRole("heading", { name: label })).toBeVisible();
+    expect(region.element().textContent).toContain("The verified files are unavailable.");
+    expect(region.element().textContent).not.toContain("kernel accepted");
+});
+
+test("a missing or failed sync keeps the last actual file diagnostic in the outcome", async () => {
+    getJob.mockResolvedValue(row("first", { progress: { agents: [{ attempt: "lead", label: "Lead", turns: 1, status: "running" }] } }));
+    listJobEvents.mockResolvedValue([
+        event(1, "tool", { name: "lean_sync", summary: { path: "Helper.lean", errors: 2, warnings: 1 } }),
+        event(2, "tool", { name: "lean_sync", error: true, summary: { path: "Other.lean", errors: 0 } }),
+        event(3, "tool", { name: "lean_sync", summary: { path: "Main.lean" } }),
+    ]);
+    show();
+    const state = page.getByRole("region", { name: "Current state" });
+    await expect.element(state.getByText("Last Lean file check", { exact: true })).toBeVisible();
+    expect(state.element().textContent).toContain("Helper.lean · 2 errors, 1 warning");
+    expect(timeline().getByText("no errors", { exact: true }).elements()).toHaveLength(0);
+});
+
+test("a claimed job the worker could not start can go back in the queue during a refresh", async () => {
+    const claimed = row("first", { started_at: "2026-01-01T00:00:00Z" });
+    getJob.mockResolvedValue(claimed);
+    show();
+    await expect.element(title("first")).toBeVisible();
+    const history = Promise.withResolvers();
+    listJobEvents.mockReturnValueOnce(history.promise);
+    const live = channel.get("first");
+    const reading = live.onReady();
+    live.onJob(row("first", { status: "queued", started_at: null }));
+    history.resolve([]);
+    await reading;
+    await expect.element(page.getByText(/Waiting for a prover slot/)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+});
+
+test("a completed realtime delivery wins even if a running event follows before the first read finishes", async () => {
+    const history = Promise.withResolvers();
+    listJobEvents.mockReturnValueOnce(history.promise);
+    show(); await tick();
+    const live = channel.get("first");
+    live.onJob(row("first", { status: "verified", finished_at: "2026-01-01T00:01:00Z", proof: fixed }));
+    live.onJob(row("first", { status: "running", finished_at: null, proof: null }));
+    history.resolve([]);
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+});

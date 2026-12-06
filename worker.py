@@ -915,10 +915,12 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
         if name == "lean_sync":
             r = json.loads(output or "{}")
             counts = (r.get("diagnostics") or {}).get("counts") or {}
+            if type(counts.get("error")) is not int or counts["error"] < 0:
+                return None
             diags = [{"line": (d.get("range") or {}).get("start", {}).get("line"), "severity": d.get("severity"),
                       "message": str(d.get("message", ""))[:400]}
                      for d in ((r.get("readiness") or {}).get("blocking_diagnostics") or [])]
-            return {"errors": counts.get("error", 0), "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
+            return {"errors": counts["error"], "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
                     "path": r.get("path") or json.loads(arguments or "{}").get("path"), "diagnostics": diags[:20]}
         if name == "shell":
             m = re.search(r"--- exit status: (\d+) ---", output or "")
