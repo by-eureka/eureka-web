@@ -109,15 +109,23 @@ async function checkDelayedGitSave(page, repo, helper, main) {
     const previous = (await response.json()).head;
     assert.deepEqual(response.request().postDataJSON().changes, [{ path: "Main.lean", content: secondText }]);
 
-    const reload = page.waitForResponse(r => new URL(r.url()).pathname === new URL(repo).pathname + "/files" && r.ok());
-    await page.reload();
-    const { files } = await (await reload).json();
+    const { files } = await reloadProjectFiles(page, new URL(repo).pathname);
     for (const [path, content] of [["Helper.lean", firstText], ["Main.lean", secondText]]) {
         assert.equal(files.find(f => f.path === path)?.content, content, path + " in the committed project");
     }
     console.log("Passed a delayed Git save across tabs and reloaded both committed files");
     await restoreProjectVersion(page, repo, earlier, previous,
         { "Helper.lean": firstText, "Main.lean": main });
+}
+
+async function reloadProjectFiles(page, repoPath) {
+    // The old page may already have a files request in flight after a save or restore.
+    const nextFiles = page.waitForEvent("framenavigated", frame => frame === page.mainFrame())
+        .then(() => page.waitForRequest(request => new URL(request.url()).pathname === repoPath + "/files" && request.method() === "GET"));
+    const [request] = await Promise.all([nextFiles, page.reload()]);
+    const response = await request.response();
+    assert.equal(response?.status(), 200);
+    return response.json();
 }
 
 async function restoreProjectVersion(page, repo, earlier, previous, expected) {
@@ -138,9 +146,7 @@ async function restoreProjectVersion(page, repo, earlier, previous, expected) {
     const { head, changed } = await restored.json();
     assert.ok(changed && head !== earlier && head !== previous);
     await page.getByText("Restore the version of " + earlier.slice(0, 10), { exact: true }).waitFor();
-    const files = page.waitForResponse(r => new URL(r.url()).pathname === repoPath + "/files" && r.ok());
-    await page.reload();
-    const snapshot = await (await files).json();
+    const snapshot = await reloadProjectFiles(page, repoPath);
     assert.equal(snapshot.head, head);
     assert.deepEqual(Object.fromEntries(snapshot.files.map(f => [f.path, f.content])), expected);
     console.log("Passed signed-in project version restore and reopened both files at the restored head");
