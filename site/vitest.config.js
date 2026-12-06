@@ -36,6 +36,8 @@ export default defineConfig({
                 "src/app/components/Explorer.svelte": { lines: 96 },
                 "src/app/components/SourcePane.svelte": { lines: 100 },
                 "src/app/components/Review.svelte": { lines: 100 },
+                "src/app/components/ModelKey.svelte": { lines: 100 },
+                "src/app/routes/Status.svelte": { lines: 100, functions: 100 },
                 "src/app/components/ProverStatus.svelte": { lines: 100 },
                 "src/app/routes/Job.svelte": { lines: 78 },
                 "src/app/routes/Runs.svelte": { lines: 100 },

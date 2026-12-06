@@ -116,6 +116,19 @@ try {
     assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
     if (signedIn) {
         await verifySignedInProofs(page, origin, environment);
+        const snapshot = page.waitForResponse(r => r.url() === origin + "/v1/status" && r.ok());
+        await page.goto(origin + "/app/status");
+        const gateway = await (await snapshot).json();
+        await page.getByText(gateway.queue.current_size + " waiting", { exact: true }).waitFor();
+        await page.getByText(gateway.cache.size + " responses · " + gateway.cache.hits + " hits", { exact: true }).waitFor();
+        const workers = page.getByRole("region", { name: "Workers per environment" });
+        for (const [name, pool] of Object.entries(gateway.environments)) {
+            if (pool.image_present || pool.warm || pool.busy || pool.starting || pool.queued) {
+                const row = workers.getByRole("row").filter({ has: page.getByRole("cell", { name, exact: true }) });
+                assert.deepEqual(await row.getByRole("cell").allTextContents(), [name, pool.warm, pool.busy, pool.starting, pool.queued].map(String));
+            }
+        }
+        console.log("Passed signed-in Engine queue, cache and environment counts");
         await checkTutorialProof(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }

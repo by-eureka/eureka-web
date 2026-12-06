@@ -209,6 +209,8 @@
     let proverStatus = $state(null);
     let modelKey = $state(null);
     let keyLoaded = $state(false);
+    let keyReadError = $state("");
+    let keyRead = 0;
     let showKey = $state(new URLSearchParams(location.search).has("model")); // /app/prove?model opens the panel
     let spend = $state(null); // what this account has used of the service's key
     async function loadProverStatus() {
@@ -216,8 +218,17 @@
     }
     async function loadModelKey() {
         if (preview) { keyLoaded = true; return; }
-        try { modelKey = await getModelKey(); } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
-        keyLoaded = true;
+        const read = ++keyRead;
+        keyReadError = "";
+        try {
+            const next = await getModelKey();
+            if (read === keyRead) { modelKey = next; keyLoaded = true; }
+        } catch (e) {
+            if (read === keyRead) {
+                keyReadError = e.message || String(e);
+                toast(keyReadError, { tone: "rose" });
+            }
+        }
     }
     // A new or changed setting is tried by the worker within about half a minute: ask again
     // until its answer is in.
@@ -365,7 +376,16 @@
             <ProverStatus status={proverStatus} {modelKey} {keyLoaded} {now} {spend} onmanage={manageKey} />
         </div>
         {#if showKey}
-            <div class="mt-4"><ModelKey {modelKey} serviceModel={!!proverStatus?.serving} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+            {#if keyLoaded || preview}
+                <div class="mt-4"><ModelKey {modelKey} serviceModel={!!proverStatus?.serving} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+            {:else if keyReadError}
+                <div class="mt-4">
+                    <p class="text-sm text-rose-300" role="alert">{keyReadError}</p>
+                    <button type="button" class={btn} onclick={loadModelKey}>Retry model settings</button>
+                </div>
+            {:else}
+                <p class="mt-4 text-sm text-zinc-400" role="status">Loading model settings…</p>
+            {/if}
         {/if}
         <p class="mt-4 rounded-lg border border-sky-400/20 bg-sky-400/[0.05] px-3 py-2 text-sm leading-6 text-zinc-300">The place to work with Eureka is now the <a href={href("workbench")} class={link}>workbench</a>: open a <a href={href("projects")} class={link}>project</a>, put the cursor on a declaration or select a passage of your paper, and press <span class="font-mono text-white">⌘I</span>. Results come back as suggestions in your files, with their history. This page is the record of every run on your account, with tokens and cost; free-standing jobs on a single file can still be started below.</p>
         {#if !approved && access !== undefined}

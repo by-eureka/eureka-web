@@ -130,3 +130,40 @@ test("cancellation targets the selected run, and declining confirmation leaves i
     expect(confirm).toHaveBeenCalledWith("Remove this job from the queue?");
     expect(cancelJob).toHaveBeenCalledWith("queued");
 });
+
+test("opening model settings before the account read finishes preserves the saved gateway and budget", async () => {
+    const lookup = Promise.withResolvers();
+    getModelKey.mockReturnValue(lookup.promise);
+    const original = location.href;
+    try {
+        history.replaceState(null, "", location.pathname + "?model");
+        component = mount(Prove, { target: document.body, props: { route: { name: "prove", params: {}, search: "?model" } } });
+        await expect.poll(() => getModelKey.mock.calls.length).toBeGreaterThan(0);
+        expect(document.querySelector("#model-gateway")).toBeNull();
+        lookup.resolve({ user_id: "reader", gateway: "custom", base_url: "https://fixture.example/v1", model: "proof-v2",
+            spend_limit_usd: 23, use_when: "offline", key_hint: "1234", checked_at: new Date().toISOString() });
+        await expect.element(page.getByLabelText("Gateway", { exact: true })).toHaveValue("custom");
+        await expect.element(page.getByLabelText(/Gateway address/)).toHaveValue("https://fixture.example/v1");
+        await expect.element(page.getByLabelText(/^Spend limit/)).toHaveValue(23);
+        await expect.element(page.getByLabelText(/^API key/)).toHaveValue("");
+        await expect.element(button("Save changes")).toBeVisible();
+    } finally {
+        history.replaceState(null, "", original);
+    }
+});
+
+test("an unavailable account lookup allows a retry before a model setting can be written", async () => {
+    getModelKey.mockRejectedValueOnce(new Error("account lookup unavailable")).mockResolvedValue(null);
+    const original = location.href;
+    try {
+        history.replaceState(null, "", location.pathname + "?model");
+        component = mount(Prove, { target: document.body, props: { route: { name: "prove", params: {}, search: "?model" } } });
+        await expect.element(button("Retry model settings")).toBeVisible();
+        expect(document.querySelector("#model-gateway")).toBeNull();
+        await button("Retry model settings").click();
+        await expect.element(button("Save")).toBeVisible();
+        expect(insert).not.toHaveBeenCalled();
+    } finally {
+        history.replaceState(null, "", original);
+    }
+});

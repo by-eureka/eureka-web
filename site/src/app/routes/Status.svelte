@@ -10,15 +10,29 @@
 
     let status = $state(null);
     let prover = $state(null);
-    const proverView = $derived(proverState(prover));
-    async function loadProver() { try { prover = await getProverStatus(); } catch { /* shown as unknown */ } }
+    let now = $state(Date.now());
+    const proverView = $derived(proverState(prover, now));
+    let lastPoll = 0, lastProverRead = 0;
+    async function loadProver() {
+        const read = ++lastProverRead;
+        try {
+            const next = await getProverStatus();
+            if (read === lastProverRead) prover = next;
+        } catch { /* The last successful heartbeat still ages out. */ }
+    }
     let error = $state("");
     let fetchedAt = $state(null);
     let timer;
 
     async function refresh() {
-        try { status = await getJSON("/v1/status"); error = ""; fetchedAt = new Date(); }
-        catch (e) { error = e.message || String(e); }
+        now = Date.now();
+        const poll = ++lastPoll;
+        try {
+            const next = await getJSON("/v1/status");
+            if (poll === lastPoll) { status = next; error = ""; fetchedAt = new Date(); }
+        } catch (e) {
+            if (poll === lastPoll) error = e.message || String(e);
+        }
     }
     // Coming back from connecting the operator's TACC account for the proof pods (tapis_auth.py).
     let podsNotice = $state(null);
@@ -28,7 +42,7 @@
         else if (params.get("pods_error")) podsNotice = { tone: "rose", text: params.get("pods_error") };
         if (podsNotice) history.replaceState(null, "", location.pathname + location.search);
     });
-    onMount(() => { refresh(); loadProver(); const unwatch = watchProverStatus(loadProver); timer = setInterval(refresh, 15000); return () => { clearInterval(timer); unwatch(); }; });
+    onMount(() => { refresh(); loadProver(); const unwatch = watchProverStatus(loadProver); timer = setInterval(refresh, 15000); return () => { clearInterval(timer); unwatch(); lastPoll++; lastProverRead++; }; });
 
     function uptime(iso) {
         if (!iso) return "";
@@ -38,7 +52,7 @@
     }
     const tools = $derived(Object.entries(status?.stats?.by_tool ?? {}).sort((a, b) => b[1].total_requests - a[1].total_requests));
     const maxTool = $derived(Math.max(1, ...tools.map(([, t]) => t.total_requests)));
-    const envs = $derived(Object.entries(status?.environments ?? {}).filter(([, e]) => e.image_present || e.warm || e.busy || e.starting));
+    const envs = $derived(Object.entries(status?.environments ?? {}).filter(([, e]) => e.image_present || e.warm || e.busy || e.starting || e.queued));
     const healthy = $derived(status?.status === "healthy");
 </script>
 
