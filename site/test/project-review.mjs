@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkSourcePassage } from "./source-passage.mjs";
 
 export async function checkProjectReview(page, origin, fixture, environment) {
     const { project, request, base, path, after } = fixture;
@@ -51,5 +52,6 @@ export async function checkProjectReview(page, origin, fixture, environment) {
         console.log("Compiled Lean verified the accepted Git file against the original request");
     }
     assert.equal(await getFile("Other.lean"), "-- unrelated edit\n");
+    await checkSourcePassage(page, origin, project, headers);
     console.log("Passed worker suggestion delivery, stale review, reload and Git acceptance in signed-in Chromium");
 }

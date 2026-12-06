@@ -540,6 +540,27 @@ def thread_branch(request: dict) -> str:
     return "eureka/" + (request.get("parent_id") or request["id"])[:13]
 
 
+def check_passage(pid: str, revision: str, source: dict) -> None:
+    """Compare a workbench selection with the immutable Git revision the worker will use."""
+    start, end = source.get("start"), source.get("end")
+    path, quote = source.get("path"), source.get("quote")
+    if (type(start) is not int or type(end) is not int or not 0 <= start < end
+            or not isinstance(path, str) or not path.startswith(SOURCES) or not isinstance(quote, str) or not quote):
+        raise Refused("Select a passage from a project source.")
+    contents = read(pid, path, revision)
+    # DOM offsets count UTF-16 code units, including both units of a supplementary character.
+    encoded = contents.encode("utf-16-le") if contents is not None else b""
+    if end <= len(encoded) // 2:
+        try:
+            passage = encoded[start * 2:end * 2].decode("utf-16-le")
+        except UnicodeDecodeError:
+            pass
+        else:
+            if passage == quote or passage.strip() == quote:
+                return
+    raise Refused("The selected passage changed. Reload the sources and select it again.", 409)
+
+
 def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     """Queue a workflow on the project as it stands on main (or, for a follow-up, on the
     thread's branch): a row of project_requests and the job the worker runs."""
@@ -567,6 +588,9 @@ def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     root = (parent.get("parent_id") or parent["id"]) if parent else None
     branch = parent["branch"] if parent and parent.get("branch") else None
     start = (rev(pid, branch) if branch else None) or head
+    source = scope.get("source") if isinstance(scope.get("source"), dict) else None
+    if source and ("start" in source or "end" in source):
+        check_passage(pid, start, source)
     modules = lean_files(pid, start)
     problem = preflight(pid, start, modules, scope.get("path"))
     if problem:
@@ -581,7 +605,6 @@ def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     spec = {"project": pid, "commit": start, "branch": branch, "prompt": compose_prompt(workflow, scope, prompt), "primary": primary}
     if workflow == "disprove" and theorems:
         spec["refute"] = theorems[0]
-    source = scope.get("source") if isinstance(scope.get("source"), dict) else None
     if source and isinstance(source.get("path"), str) and source["path"].startswith(SOURCES):
         spec["source"] = source["path"]
     job = rest("jobs", "POST", {"user_id": user["id"], "workflow": workflow, "theorems": theorems, "spec": spec,

@@ -50,6 +50,29 @@ class Submission(unittest.TestCase):
         self.assertEqual(link, {"job_id": row["job_id"], "branch": row["branch"]})
         self.event.assert_called_once()
 
+    def test_passage_offsets_use_browser_utf16_units_on_the_selected_commit(self):
+        paper = "🧮\r\n  Lemma 1.  "
+        with patch.object(pg, "read", return_value=paper) as read:
+            self.submit(workflow="formalize", scope={"source": {
+                "path": "sources/paper.tex", "start": 4, "end": 16, "quote": "Lemma 1."}})
+        read.assert_called_once_with(PID, "sources/paper.tex", HEAD)
+        self.assertIn("Lemma 1.", self.rows[1][2]["spec"]["prompt"])
+
+    def test_an_invalid_or_obsolete_passage_is_refused_before_creating_a_request_or_job(self):
+        source = {"path": "sources/paper.tex", "start": 0, "end": 2, "quote": "🧮"}
+        for contents, changes, status in [
+            ("🧮 changed", {"start": True}, 400), ("🧮 changed", {"end": None}, 400),
+            ("🧮 changed", {"start": -1}, 400), ("🧮 changed", {"end": 0}, 400),
+            ("🧮 changed", {"path": "Main.lean"}, 400), ("🧮 changed", {"quote": None}, 400),
+            ("🧮", {"end": 3}, 409), (None, {}, 409), ("abc", {}, 409),
+            ("🧮 changed", {"start": 1}, 409),
+        ]:
+            with self.subTest(contents=contents, changes=changes), patch.object(pg, "read", return_value=contents):
+                with self.assertRaises(pg.Refused) as caught:
+                    self.submit(workflow="formalize", scope={"source": {**source, **changes}})
+                self.assertEqual(caught.exception.status, status)
+                self.assertEqual(self.rows, [])
+
     def test_new_draft_accepts_a_source_only_project_and_delivers_the_passage(self):
         self.modules.return_value = []
         self.submit(workflow="formalize", scope={"kind": "selection", "path": "sources/paper.md",

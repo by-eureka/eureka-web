@@ -46,7 +46,13 @@ export function blocks(text) {
     const out = [];
     const body = text.indexOf("\\begin{document}");
     let at = body >= 0 ? body + "\\begin{document}".length : 0;
-    const pattern = /\n[ \t]*\n/g;
+    if (body >= 0) {
+        const closing = /^[ \t]*\\end\{document\}/gm;
+        closing.lastIndex = at;
+        const end = closing.exec(text);
+        if (end) text = text.slice(0, end.index);
+    }
+    const pattern = /\r?\n[ \t]*\r?\n/g;
     pattern.lastIndex = at;
     const pieces = [];
     let m;
@@ -58,15 +64,19 @@ export function blocks(text) {
         const prev = merged[merged.length - 1];
         if (prev && unclosed(text.slice(prev[0], prev[1]))) prev[1] = e; else merged.push([s, e]);
     }
-    for (const [start, end] of merged) {
-        const raw = text.slice(start, end);
-        if (!raw.trim() || /^\s*\\(documentclass|usepackage|newcommand|renewcommand|newtheorem|bibliography|bibliographystyle|title|author|date|address|email|thanks|def)\b/.test(raw) || /^\s*%/.test(raw) && raw.split("\n").every((l) => /^\s*(%|$)/.test(l))) continue;
+    for (const [from, to] of merged) {
+        const piece = text.slice(from, to);
+        const raw = piece.trim();
+        const start = from + piece.length - piece.trimStart().length;
+        const end = start + raw.length;
+        if (!raw || /^\s*\\(documentclass|usepackage|newcommand|renewcommand|newtheorem|bibliography|bibliographystyle|title|author|date|address|email|thanks|def)\b/.test(raw) || /^\s*%/.test(raw) && raw.split("\n").every((l) => /^\s*(%|$)/.test(l))) continue;
         const heading = /^\s*\\(section|subsection|subsubsection|paragraph|chapter)\*?\{([^{}]*)\}/.exec(raw) ?? /^\s*(#{1,4})\s+(.+)$/m.exec(raw.split("\n").length === 1 ? raw : "");
         if (heading) {
             const level = heading[1].startsWith("#") ? heading[1].length : { chapter: 1, section: 1, subsection: 2, subsubsection: 3, paragraph: 3 }[heading[1]];
-            out.push({ start, end, kind: "heading", level, label: heading[2].trim(), html: inline(heading[2]) });
-            const rest = raw.slice(raw.indexOf(heading[0]) + heading[0].length);
-            if (rest.trim()) out.push({ start: start + raw.indexOf(heading[0]) + heading[0].length, end, kind: "text", label: "", html: inline(rest.trim()) });
+            const headingEnd = start + heading[0].length;
+            out.push({ start, end: headingEnd, kind: "heading", level, label: heading[2].trim(), html: inline(heading[2]) });
+            const rest = raw.slice(heading[0].length).trimStart();
+            if (rest) out.push({ start: end - rest.length, end, kind: "text", label: "", html: inline(rest) });
             continue;
         }
         const env = THEOREMS.exec(raw);
@@ -80,7 +90,7 @@ export function blocks(text) {
     return out;
 }
 function unclosed(raw) {
-    const open = (raw.match(/\\begin\{(theorem|thm|lemma|lem|proposition|prop|corollary|cor|definition|defn|conjecture|claim|proof|equation|align|gather)\*?\}/g) ?? []).length;
-    const close = (raw.match(/\\end\{(theorem|thm|lemma|lem|proposition|prop|corollary|cor|definition|defn|conjecture|claim|proof|equation|align|gather)\*?\}/g) ?? []).length;
+    const open = (raw.match(/\\begin\{(theorem|thm|lemma|lem|proposition|prop|corollary|cor|definition|defn|conjecture|claim|remark|example|proof|equation|align|gather|multline|eqnarray)\*?\}/g) ?? []).length;
+    const close = (raw.match(/\\end\{(theorem|thm|lemma|lem|proposition|prop|corollary|cor|definition|defn|conjecture|claim|remark|example|proof|equation|align|gather|multline|eqnarray)\*?\}/g) ?? []).length;
     return open > close;
 }

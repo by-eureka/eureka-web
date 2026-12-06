@@ -15,7 +15,7 @@
     let adding = $state(null); // null | {mode: arxiv | text, arxiv, name, text, busy}
     let links = $state([]);
     let picked = $state(null); // {start, end, quote, label, x, y}
-    let pane;
+    let pane = $state();
     const source = $derived(sources.find((s) => s.path === path) ?? sources[0] ?? null);
     const parsed = $derived(source ? blocks(source.content) : []);
     const proved = $derived.by(() => { const all = new Set(projectTheorems(files)); const open = new Set(files.flatMap((f) => theoremsWithSorry(f.content))); return { all, open }; });
@@ -25,12 +25,21 @@
     const statements = $derived(parsed.filter((b) => b.kind === "statement"));
     const covered = $derived(statements.filter((b) => linkAt(b).length).length);
 
-    async function loadLinks() { try { links = await listLinks(project.id); } catch { /* shown as none */ } }
-    $effect(() => { void head; void project.id; loadLinks(); });
+    $effect(() => {
+        void head;
+        let current = true;
+        links = [];
+        listLinks(project.id).then(rows => { if (current) links = rows; }).catch(() => {});
+        return () => { current = false; };
+    });
+    $effect(() => {
+        void project.id; void head; void source?.path; void source?.content;
+        picked = null;
+    });
 
     function selected() {
         const sel = window.getSelection();
-        if (!sel || sel.isCollapsed || !pane?.contains(sel.anchorNode)) { picked = null; return; }
+        if (!sel || sel.isCollapsed || !pane?.contains(sel.anchorNode) || !pane.contains(sel.focusNode)) { picked = null; return; }
         const block = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest("[data-start]");
         const a = block(sel.anchorNode), b = block(sel.focusNode);
         if (!a || !b) { picked = null; return; }
