@@ -932,7 +932,7 @@ def note_event(state: dict, event: dict) -> None:
                      phase="starting sandbox", since=ts)
     elif kind == "model_start" and agent:
         agent.update(phase="thinking", since=ts, tool=None, turns=max(agent["turns"], int(event.get("turn") or 0)))
-    elif kind == "model" and agent:
+    elif kind in ("model", "compaction_model") and agent:
         for k in USAGE_KEYS:
             agent["usage"][k] += int((event.get("usage") or {}).get(k, 0))
         agent.update(phase="deciding", since=ts)
@@ -1007,6 +1007,7 @@ def read_trace(path: Path, state: dict) -> dict:
                 state["pending"].append(row)
             if kind == "model":
                 state["turns"] += 1
+            if kind in ("model", "compaction_model"):
                 for k in USAGE_KEYS:
                     state["usage"][k] += int((event.get("usage") or {}).get(k, 0))
             elif kind == "attempt_end":

@@ -50,8 +50,8 @@ def export_recovery(base, recheck, destination, job, expected):
         {"path": name, "content": content} for name, content in expected.items()]}))
 
 
-def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export):
-    from lifecycle import call
+def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export, *, compact=False):
+    from lifecycle import call, context_error, message
 
     job_id = base.parent.name
     template = base / "problem"
@@ -63,15 +63,31 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     built = harness_jobs.build(job, template, controller)
     (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": workflow}))
     turns = 0
+    overflowed = False
+    summaries = 0
+    handoff = "The arithmetic check passed. Continue the proof in the two-file project."
 
     def respond(body):
-        nonlocal turns
+        nonlocal turns, overflowed, summaries
+        server.response_extra = {}
+        if body["tool_choice"] == "none":
+            assert compact and overflowed and summaries == 0
+            summaries += 1
+            server.response_extra = {"usage": {"input_tokens": 31, "input_tokens_details": {"cached_tokens": 8},
+                                               "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}}}
+            return [message(handoff)]
+        if turns == 1 and not overflowed:
+            output = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"][-1]
+            assert json.loads(output)[0]["success"], output
+            if compact:
+                overflowed = True
+                return context_error()
+        if overflowed:
+            assert summaries == 1 and handoff in json.dumps(body["input"])
         turns += 1
         if turns == 1:
             return [call("lean_check", {"text": "example : 1 + 1 = 2 := rfl"})]
         assert turns == 2, f"{workflow} unexpectedly requested turn {turns}"
-        output = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"][-1]
-        assert json.loads(output)[0]["success"], output
         if workflow == "review":
             return [call("finish_report", {"note": NOTE})]
         edits = [call("write_file", {"path": p, "content": content})
@@ -97,7 +113,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
             raise
     assert not server.errors, server.errors
     assert process.returncode == (2 if verdict == "rejected" else 0), log
-    assert turns == 2, log
+    assert turns == 2 and summaries == int(compact), log
 
     record_path, = store.glob("pool-*/attempts/*/result.json")
     record = json.loads(record_path.read_text())
@@ -120,8 +136,15 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     live = worker.read_trace(trace, worker.new_trace_state(built["sources"]))
     assert live["agents"][record["id"]]["status"] == verdict, live["agents"]
     assert live["tracker"].files(record["id"]) == expected
+    # The two proof calls each use 11 input and 7 output tokens. A context handoff
+    # is a third billable model call, while the number of proof turns stays at two.
+    usage = {"input_tokens": 53, "cached_input_tokens": 8, "output_tokens": 26, "reasoning_tokens": 3} if compact else {
+        "input_tokens": 22, "cached_input_tokens": 0, "output_tokens": 14, "reasoning_tokens": 0}
+    assert live["run_end"] == record["usage"] == live["usage"] == live["agents"][record["id"]]["usage"] == usage
+    assert live["turns"] == record["turns"] == turns
     subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"],
-                    verdict], input=json.dumps({"paths": built["files"], "result": observed}), text=True, check=True)
+                    verdict], input=json.dumps({"paths": built["files"], "result": observed, "usage": usage, "turns": turns}),
+                   text=True, check=True)
     if len(expected) > 1 and verdict == "verified":
         # A file lost in transit must never become a partial verified project on Web.
         dependency = built["files"][1]
@@ -187,7 +210,8 @@ def main():
             project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
                        "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
             check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
-                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified", contract, args.export_recovery)
+                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified",
+                      contract, args.export_recovery, compact=True)
         finally:
             server.shutdown()
             thread.join()

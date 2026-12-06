@@ -54,6 +54,32 @@ class MeteredWorker(unittest.TestCase):
         self.assertEqual({k: result["usage"][k] for k in TOKENS}, TOKENS)
         self.assertIsNone(self.result["model_error"])
 
+    def test_compaction_usage_survives_an_interruption_without_adding_proof_turns(self):
+        trace = self.out / "trace.jsonl"
+        state = worker.new_trace_state({})
+        worker.read_trace(trace, state)
+        summary = {"input_tokens": 30, "cached_input_tokens": 8, "output_tokens": 12, "reasoning_tokens": 3}
+        expected = {key: TOKENS[key] + 2 * summary[key] for key in TOKENS}
+        with trace.open("a") as stream:
+            for incomplete in ("max_output_tokens", None):
+                print(json.dumps({"event": "compaction_model", "attempt": "lead", "number": 1,
+                                  "incomplete": incomplete, "usage": summary}), file=stream)
+            print(json.dumps({"event": "attempt_end", "attempt": "lead", "turns": 1, "usage": expected}), file=stream)
+        worker.read_trace(trace, state)
+        progress = worker.progress_record(state, PRICE)
+        self.assertEqual(progress["turns"], 1)
+        self.assertEqual(progress["usage"], expected)
+        self.assertEqual(progress["agents"][0]["usage"], expected)
+        self.assertEqual(progress["cost_usd"], 0.5002)
+        interrupted = worker.usage_record(state, PRICE)
+        self.assertEqual({key: interrupted[key] for key in TOKENS}, expected)
+        self.assertEqual(interrupted["cost_usd"], progress["cost_usd"])
+        with trace.open("a") as stream:
+            print(json.dumps({"event": "run_end", "usage": expected}), file=stream)
+        worker.read_trace(trace, state)
+        self.assertEqual(worker.usage_record(state, PRICE), interrupted)
+        self.assertEqual(worker.progress_record(worker.read_trace(trace, state), PRICE)["usage"], expected)
+
     def test_cancellation_wins_over_a_simultaneous_budget_stop(self):
         self.cancel = "2026-01-01T12:00:00Z"
         worker.wait(self.job, self.out)
