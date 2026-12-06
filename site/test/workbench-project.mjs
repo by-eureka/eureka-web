@@ -95,11 +95,14 @@ async function checkDelayedGitSave(page, repo, helper, main) {
     } finally {
         release.resolve();
     }
-    assert.equal((await firstReply).status(), 200);
+    const first = await firstReply;
+    assert.equal(first.status(), 200);
+    const earlier = (await first.json()).head;
     const secondReply = page.waitForResponse(r => r.url() === commit && r.request().method() === "POST");
     await save();
     const response = await secondReply;
     assert.equal(response.status(), 200);
+    const previous = (await response.json()).head;
     assert.deepEqual(response.request().postDataJSON().changes, [{ path: "Main.lean", content: secondText }]);
 
     const reload = page.waitForResponse(r => new URL(r.url()).pathname === new URL(repo).pathname + "/files" && r.ok());
@@ -109,4 +112,32 @@ async function checkDelayedGitSave(page, repo, helper, main) {
         assert.equal(files.find(f => f.path === path)?.content, content, path + " in the committed project");
     }
     console.log("Passed a delayed Git save across tabs and reloaded both committed files");
+    await restoreProjectVersion(page, repo, earlier, previous,
+        { "Helper.lean": firstText, "Main.lean": main });
+}
+
+async function restoreProjectVersion(page, repo, earlier, previous, expected) {
+    const repoPath = new URL(repo).pathname;
+    const log = page.waitForResponse(r => new URL(r.url()).pathname === repoPath + "/log" && r.ok());
+    await page.getByRole("tab", { name: "Versions", exact: true }).click();
+    const { commits } = await (await log).json();
+    assert.equal(commits[0].commit, previous);
+    const index = commits.findIndex(c => c.commit === earlier);
+    assert.ok(index > 0, "the earlier version should be available to restore");
+    const versions = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: "See what changed" }) });
+    const restore = page.waitForResponse(r => r.url() === repo + "/restore" && r.request().method() === "POST");
+    page.once("dialog", dialog => dialog.accept());
+    await versions.nth(index).getByRole("button", { name: "Restore this version" }).click();
+    const restored = await restore;
+    assert.equal(restored.status(), 200);
+    assert.equal(restored.request().postDataJSON().commit, earlier);
+    const { head, changed } = await restored.json();
+    assert.ok(changed && head !== earlier && head !== previous);
+    await page.getByText("Restore the version of " + earlier.slice(0, 10), { exact: true }).waitFor();
+    const files = page.waitForResponse(r => new URL(r.url()).pathname === repoPath + "/files" && r.ok());
+    await page.reload();
+    const snapshot = await (await files).json();
+    assert.equal(snapshot.head, head);
+    assert.deepEqual(Object.fromEntries(snapshot.files.map(f => [f.path, f.content])), expected);
+    console.log("Passed signed-in project version restore and reopened both files at the restored head");
 }
