@@ -43,13 +43,18 @@ async function request(path, init = {}) {
         throw new EngineError("network", "Could not reach the engine. Check your connection and try again.");
     }
     let body = null;
-    try { body = await response.json(); } catch { /* not JSON; handled below */ }
+    try {
+        body = await response.json();
+    } catch (error) {
+        if (error?.name === "AbortError") throw new EngineError("aborted", "Cancelled.");
+        // A non-JSON error response may still have a useful status or status text.
+    }
     if (response.status === 429) {
         throw new EngineError("busy", body?.detail || "Too many active requests. Wait a moment and try again.", 429);
     }
     if (!response.ok) {
-        const detail = body?.detail || body?.user_error || body?.error || response.statusText || `HTTP ${response.status}`;
-        throw new EngineError("http", `${detail} (HTTP ${response.status})`, response.status);
+        const detail = body?.detail || body?.user_error || body?.error || response.statusText;
+        throw new EngineError("http", detail ? `${detail} (HTTP ${response.status})` : `HTTP ${response.status}`, response.status);
     }
     if (body === null) throw new EngineError("http", "The engine sent a response that wasn't JSON.", response.status);
     return body;
