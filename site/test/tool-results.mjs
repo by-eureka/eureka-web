@@ -82,8 +82,8 @@ export async function checkToolResults(page, origin, environment, contractPath) 
                 ? page.getByRole("listitem").filter({ has: page.getByText(documentName, { exact: true }) })
                 : page.getByText("content (as processed)", { exact: true }).locator("../..");
             const source = documentName ? result.documents[documentName].content : result.content;
-            await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment);
-            console.log("Checked " + (documentName ?? "merged source") + " in a new workbench tab");
+            await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
+            console.log("Checked " + (documentName ?? tool + " result") + " in a new workbench tab");
         }
         if (tool === "repair_proofs") {
             assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
@@ -94,7 +94,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
 }
 
-async function checkReturnedSource(page, origin, block, source, consumer, environment) {
+async function checkReturnedSource(page, origin, block, source, consumer, environment, unfinished) {
     await block.getByRole("button", { name: "Open in new file", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
     const opened = (await editor.locator(".cm-line").allTextContents()).join("\n");
@@ -112,6 +112,7 @@ async function checkReturnedSource(page, origin, block, source, consumer, enviro
     const checked = await response.json();
     assert.equal(checked.okay, true);
     assert.deepEqual(checked.lean_messages.errors, []);
+    assert.deepEqual(checked.failed_declarations, unfinished);
     await page.getByRole("status").filter({ hasText: checked.info.request_id.slice(0, 8) }).waitFor();
 }
 
