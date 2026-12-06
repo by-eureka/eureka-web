@@ -11,8 +11,8 @@ function shellQuote(text) {
 export function curlSnippet(origin, tool, body, key = null) {
     const json = JSON.stringify(body, null, 2);
     return [
-        `curl -s -X POST ${origin}/api/v1/${tool} \\`,
-        `    -H 'Authorization: Bearer ${key || KEY_PLACEHOLDER}' \\`,
+        `curl --fail-with-body -sS -X POST ${shellQuote(origin + "/api/v1/" + tool)} \\`,
+        `    -H ${shellQuote("Authorization: Bearer " + (key || KEY_PLACEHOLDER))} \\`,
         `    -H 'Content-Type: application/json' \\`,
         `    -d ${shellQuote(json)}`,
     ].join("\n");
@@ -41,42 +41,55 @@ function pyString(text) {
 }
 
 export function pythonSnippet(origin, tool, body, key = null) {
-    const args = Object.entries(body).map(([k, v]) => `            ${k}=${toPython(v, "            ")},`).join("\n");
+    // The typed verify_proof method drops the Eureka-specific comparator result.
+    const call = Object.hasOwn(body, "use_comparator")
+        ? [`        result = await client.run_one(${pyString(tool)}, ${toPython(body, "        ")})`]
+        : [`        result = await client.${tool}(`,
+            ...Object.entries(body).map(([k, v]) => `            ${k}=${toPython(v, "            ")},`),
+            "        )"];
     return [
         `import asyncio`,
         `from axle import AxleClient  # pip install axiom-axle`,
         ``,
         `# Or set AXLE_API_URL and AXLE_API_KEY and call AxleClient() with no arguments.`,
         `async def main():`,
-        `    async with AxleClient(url=${JSON.stringify(origin)}, api_key="${key || KEY_PLACEHOLDER}") as client:`,
-        `        result = await client.${tool}(`,
-        args,
-        `        )`,
+        `    async with AxleClient(url=${pyString(origin)}, api_key=${pyString(key || KEY_PLACEHOLDER)}) as client:`,
+        ...call,
         `        print(result)`,
         ``,
         `asyncio.run(main())`,
     ].join("\n");
 }
 
-// The axle CLI: content goes to a file, the other arguments become flags.
+// The CLI reads one document from stdin. Multi-file commands need separate paths.
 export function cliSnippet(origin, tool, body, key = null) {
-    const lines = [`export AXLE_API_URL=${origin}`, `export AXLE_API_KEY=${key || KEY_PLACEHOLDER}  # optional`, ``];
-    const files = [];
-    const flags = [];
-    const command = tool.replace(/_/g, "-");
-    for (const [k, v] of Object.entries(body)) {
-        if (k === "content") { lines.push(`cat > file.lean <<'LEAN'`, String(v), `LEAN`); files.push("file.lean"); continue; }
-        if (k === "formal_statement") { lines.push(`cat > statement.lean <<'LEAN'`, String(v), `LEAN`); files.unshift("statement.lean"); continue; }
-        if (k === "documents" && Array.isArray(v)) {
-            v.forEach((doc, i) => { lines.push(`cat > part${i + 1}.lean <<'LEAN'`, String(doc), `LEAN`); files.push(`part${i + 1}.lean`); });
-            continue;
-        }
-        const flag = `--${k.replace(/_/g, "-")}`;
-        if (typeof v === "boolean") flags.push(v ? flag : `--no-${k.replace(/_/g, "-")}`);
-        else if (Array.isArray(v)) flags.push(`${flag} ${shellQuote(v.join(","))}`);
-        else if (v && typeof v === "object") flags.push(`${flag} ${shellQuote(JSON.stringify(v))}`);
-        else flags.push(`${flag} ${shellQuote(String(v))}`);
+    if (Object.hasOwn(body, "use_comparator")) {
+        return "# The axle CLI has no comparator flag. Use curl for this request.\n" + curlSnippet(origin, tool, body, key);
     }
-    lines.push(``, `axle ${command} ${[...files, ...flags].join(" ")}`);
+    const { content, formal_statement, documents, ...options } = body;
+    const flags = [];
+    for (const [name, value] of Object.entries(options)) {
+        const flag = name.replace(/_/g, "-");
+        if (typeof value === "boolean") flags.push(value ? `--${flag}` : `--no-${flag}`);
+        else {
+            const argument = Array.isArray(value) ? value.join(",")
+                : typeof value === "object" ? JSON.stringify(value) : String(value);
+            flags.push(`--${flag} ${shellQuote(argument)}`);
+        }
+    }
+    const command = `axle ${tool.replace(/_/g, "-")}`;
+    const lines = [`export AXLE_API_URL=${shellQuote(origin)}`, `export AXLE_API_KEY=${shellQuote(key || KEY_PLACEHOLDER)}`, ""];
+    if (documents || formal_statement !== undefined) {
+        const inputs = documents
+            ? documents.map((doc, i) => [`part${i + 1}.lean`, doc])
+            : [["statement.lean", formal_statement], ["file.lean", content ?? ""]];
+        const paths = inputs.map(([name]) => `"$inputs/${name}"`);
+        lines.push("(", "    set -e", "    inputs=$(mktemp -d)",
+            `    trap 'rm -f ${paths.join(" ")}; rmdir "$inputs"' 0`);
+        inputs.forEach(([, source], i) => lines.push(`    printf '%s' ${shellQuote(source)} > ${paths[i]}`));
+        lines.push(`    ${[command, ...paths, ...flags].join(" ")}`, ")");
+    } else {
+        lines.push(`printf '%s' ${shellQuote(content ?? "")} | ${[command, "-", ...flags].join(" ")}`);
+    }
     return lines.join("\n");
 }

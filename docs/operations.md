@@ -8,7 +8,7 @@ On the Linux service host you need Node and npm, Python, Git, Caddy, cloudflared
 ./start.sh
 ```
 
-The script builds `site/dist/` and starts each missing service. Check `logs/worker.log` and the signed-in [Status page](https://by-eureka.org/app/status) for the harness revision, model availability and sandbox backend. The separate Engine gateway must already be running for interactive Lean checks. To rebuild only the site, run `(cd site && npm run build)`. To stop the services started here, run `./stop.sh`. Active harness processes run independently and the worker resumes tracking them after a restart.
+The script builds `site/dist/` and starts each missing service. Check `logs/worker.log` and the signed-in [Status page](https://by-eureka.org/app/status) for the harness revision, model availability and sandbox backend. The separate Engine gateway must already be running for interactive Lean checks. To rebuild only the site, run `(cd site && npm run build)`. To stop the services started here, run `./stop.sh`. Active harness processes run independently and the worker resumes tracking them after a restart. Keep the job’s run directory when restarting the worker. It contains the stop reason, submitted files and any independently verified proof that still needs to reach the job row.
 
 ## Configure a service host
 
@@ -58,9 +58,9 @@ The TACC sign-in links an identity to a Supabase account. The database token hoo
 
 ## Recover a project
 
-Each project's files and history live in a bare Git repository under `repos/`. Supabase holds project membership, requests and source links. When the backup bucket is configured, the project service periodically copies changed repositories as Git bundles to private storage. A bundle covers the Git refs and objects. Database recovery is separate.
+Each project's files and history live in a bare Git repository under `repos/`. Supabase holds project membership, requests and source links. When the backup bucket is configured, the project service periodically copies changed Git refs and objects to private storage. This includes unmerged proof branches written by the worker. Database recovery is separate.
 
-Use `python3 project_git.py backup` to refresh the backups. To inspect a saved project, choose a new local directory and substitute its project ID:
+Use `python3 project_git.py backup` to refresh all backups. The command reports how many uploads failed and exits with status 1 if any failed. To inspect a saved project, choose a new directory and substitute its project ID.
 
 ```sh
 python3 project_git.py fetch-backup PROJECT_ID project.bundle
@@ -72,6 +72,12 @@ Compare the recovered history with the project record before replacing a live re
 
 ## Change the database
 
-The root SQL files are grouped by feature. [schema.sql](../schema.sql) defines jobs. [Workflow](../schema-workflows.sql) and [live event](../schema-live.sql) tables support runs and reports. [Model settings](../schema-models.sql) build on [per-account keys](../schema-byok.sql). Engine uses [API keys](../schema-engine.sql) and [workbench history](../schema-workbench.sql). Projects use [project metadata](../schema-projects.sql), [collaboration](../schema-collaboration.sql) and [repository requests](../schema-repos.sql).
+Before upgrading the prover worker or portal, apply the job usage migration after the model and workflow schemas. It saves a personal-key job's result and token counters in one transaction. The shared account allowance includes finished jobs and the latest reported cost of active jobs. The daily limit controls admission of new jobs. The migration also indexes queued jobs by submission time and ID. [Job usage migration](../schema-job-usage.sql)
+
+The root SQL files are grouped by feature. [schema.sql](../schema.sql) defines jobs. [Workflow](../schema-workflows.sql) and [live event](../schema-live.sql) tables support runs and reports. [Model settings](../schema-models.sql) build on [per-account keys](../schema-byok.sql). Engine uses [API keys](../schema-engine.sql) and [workbench history](../schema-workbench.sql). Projects use [project metadata](../schema-projects.sql), [collaboration](../schema-collaboration.sql) and [repository requests](../schema-repos.sql). Apply the [project file edits migration](../schema-project-file-edits.sql) after the repository schema and before deploying the portal. It keeps ordered changes to saved-file projects in one transaction. Then apply the [project creation migration](../schema-project-creation.sql) so the portal can save a project and its initial file selection together.
+
+Apply the membership migration after the collaboration and lockdown schemas and before updating the portal. It records invitations, role changes and departures in the same transaction as the membership change. [Project membership migration](../schema-project-membership.sql)
+
+Apply the project queue results migration after the repository schema. It updates the project thread when the worker cancels or refuses a job before launch and repairs older threads still marked as queued or running. [Project queue results migration](../schema-project-queue-results.sql)
 
 Apply migrations through the configured Supabase connection, then reapply [the access policies](../schema-lockdown.sql) after adding tables. The TACC identity records come from [schema-tapis.sql](../schema-tapis.sql). On the configured host, `python3 scripts/lockdown.py` checks the authentication settings and reports drift. Its `apply` subcommand changes those settings. [Authentication settings tool](../scripts/lockdown.py)

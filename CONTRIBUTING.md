@@ -24,6 +24,56 @@ node --test tests/*.test.mjs
 
 The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks on pull requests. The production build writes `site/dist/`. For a route change, open its address directly in a fresh browser tab as well as by navigation. For documentation changes, follow a section link, run the example and check the narrow-screen reader.
 
+### Measure unit coverage
+
+The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
+
+CI requires full statement and branch coverage across the Python services and operator scripts. The worker integration suite also runs the prover access command against disposable Postgres and checks each decision from a separate process. The frontend job requires full coverage for project import expansion in `flatten.js` and tool request forms in `form.js`.
+
+### Check the portal in Chromium
+
+In `site/`, run `npx playwright install chromium`, `npm run build` and `npm run test:browser`. This loads the built site in a fresh profile, searches the local guide with the gateway offline and checks the signed-out experience.
+
+To exercise the catalog and guide reader against Engine, prepare the compiled worker in the [Engine integration fixture](https://github.com/by-eureka/eureka-engine/pull/4). From the Engine checkout, run the following with the path to your Web checkout. Both servers bind to loopback and the browser uses a fresh profile. The test loads the live tool catalog and checks that the Web form can submit and share each advertised example with its published arguments and defaults.
+
+```sh
+python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site run test:engine
+```
+
+### Test signed-in proof submission
+
+Use the Engine revision pinned in the [paired browser workflow](.github/workflows/engine-browser.yml). Its shared tool fixtures cover all published tools against a compiled Lean worker and the signed-in workbench.
+
+From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Git, Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
+
+Chromium signs in through the Tapis callback and checks two workflows.
+
+- **Submit a proof.** The workbench submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It repeats the complete proof while Comparator is unavailable and checks that the gateway attempts it again. The browser checks every verdict, finds each submission in the exported history, and opens the truncated run.
+- **Edit a Git project.** The workbench saves a file that imports a second module, leaves that module edited, and checks both files against Lean with a valid draft and a broken one. It delays one Git reply while switching tabs, saves the next file, and reloads both committed sources.
+
+The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. A fixture supplies the external TACC tenant. The build uses the temporary project's `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. The test removes its project and volumes at the end.
+
+The [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs on pull requests that change files other than Markdown. You can also start it from Actions. It checks out a pinned commit from the public Engine repository over HTTPS. Local runs use the checkouts already on disk.
+
+To check a harness change, run `node tests/contracts/harness-workflows.mjs /path/to/eureka` and `python3 tests/contracts/harness_jobs_contract.py /path/to/eureka`. CI uses a pinned harness revision for PRs and checks the current `dev` revision nightly.
+
+### Test a recovered proof in the portal
+
+This command checks a Git project from the proof form through the worker’s input builder.
+
+```sh
+python3 tests/integration/queued_proof.py /path/to/eureka --prepare-only
+```
+
+Use the harness toolchain in `examples/simple/lean-toolchain` and the signed-in browser prerequisites above. The test edits the Git project after the form opens it, then compiles the submitted snapshot with Lean. On the native Linux release runner the same test also submits a candidate through the harness and reopens the verified files in Chromium.
+
+The [packaged harness workflow](.github/workflows/packaged-harness.yml) runs one-file and two-file jobs on Linux using the published Beam image. It checks the controller’s result and terminal event against the harness contract, then compares the files delivered to Web and VS Code. It uses pinned revisions on pull requests and follows both public `dev` branches weekly.
+
+The workflow kills a Web worker before its final job update commits. A fresh process must deliver the complete, independently verified project after the original candidate is withdrawn. A second runner restores the published proof files in an isolated Supabase project and interrupts the database write once. Chromium signs in through the TACC test tenant and opens and copies every verified file from the job page.
+
+To repeat the database and browser check, download the `published-proof-fixtures` artifact from that workflow and extract it. Install the portal dependencies, Chromium, Docker and Supabase CLI as for the signed-in tests. From the Web checkout, run `python3 tests/integration/harness_delivery.py /path/to/extracted-fixtures`.
+
+
 ## Change a guide
 
 Describe the task and expected result in an issue before changing a reader-facing workflow. Update the guide in the same PR and record the account type and paths you tested. [Report a documentation issue](https://github.com/by-eureka/eureka-web/issues/new)

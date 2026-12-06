@@ -55,7 +55,12 @@ export function match(pathname) {
         const m = route.regex.exec(path);
         if (!m) continue;
         const params = {};
-        route.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+        try {
+            route.keys.forEach((k, i) => (params[k] = decodeURIComponent(m[i + 1])));
+        } catch {
+            // Malformed percent escapes in a copied link belong on the missing-page route.
+            break;
+        }
         return { name: route.name, params, path };
     }
     return { name: "notfound", params: {}, path };

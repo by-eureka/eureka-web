@@ -39,6 +39,8 @@ MAX_FILE = 100_000          # characters per Lean file (jobs.lean has the same c
 MAX_PROJECT = 1_000_000     # characters over all files
 MAX_PROMPT = 20_000
 MAX_PAPER = 1_500_000       # characters of Paper.txt
+MAX_TEX_FILE = 8_000_000    # bytes from one TeX archive member
+MAX_TEX_TOTAL = 30_000_000  # bytes across extracted TeX sources
 MAX_RESULT_FILE = 200_000
 PLACEHOLDER = "no_trusted_theorem"
 PAPER_FILE = "Paper.txt"
@@ -66,7 +68,9 @@ def declared_theorems(source: str) -> list[str]:
         elif first == "end" and spaces and spaces[-1] == second:
             spaces.pop()
         elif first in ("theorem", "lemma"):
-            names.append(".".join([*spaces, re.split(r"[:({\[]", second)[0]]))
+            name = re.split(r"[:({\[]", second, maxsplit=1)[0]
+            if name:
+                names.append(".".join([*spaces, name]))
     return list(dict.fromkeys(n for n in names if n))
 
 
@@ -147,7 +151,7 @@ def read_eprint(raw: bytes) -> dict[str, str]:
             for member in archive:
                 if not member.isfile() or not member.name.lower().endswith((".tex", ".ltx")):
                     continue
-                if member.size > 8_000_000 or total > 30_000_000:
+                if member.size > MAX_TEX_FILE or total + member.size > MAX_TEX_TOTAL:
                     continue
                 total += member.size
                 files[member.name.removeprefix("./")] = archive.extractfile(member).read().decode("utf-8", "replace")
@@ -326,19 +330,51 @@ def _clip(text: str) -> str:
     return text if len(text) <= MAX_RESULT_FILE else text[:MAX_RESULT_FILE] + "\n-- [cut: the file is longer than is kept here]\n"
 
 
-def declared(pool: Path) -> list[str]:
+def declared(pool: Path, winner: Path | None = None) -> list[str]:
     """The run's proof paths, primary first (for a refutation, its generated solution file)."""
-    manifest = pool / "source/proof-files.json"
-    try:
-        paths = json.loads(manifest.read_text())
-        return [p for p in paths if isinstance(p, str)] or [SINGLE]
-    except (OSError, ValueError):
-        return [SINGLE]
+    paths = None
+    projects = [pool / "source"]
+    if winner is not None:
+        projects.append(winner)
+    for project in projects:
+        try:
+            names = json.loads((project / "proof-files.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue  # Legacy single-file runs have no manifest.
+        except (OSError, ValueError) as error:
+            raise JobError("Could not read proof-files.json.") from error
+        if not isinstance(names, list) or not names or not all(
+            isinstance(p, str) and p.endswith(".lean") and not any(part in ("", ".", "..") for part in p.split("/"))
+            for p in names
+        ) or len(set(names)) != len(names):
+            raise JobError("Invalid proof paths in proof-files.json.")
+        if paths is not None and paths != names:
+            raise JobError("The source and winner disagree on proof-files.json.")
+        paths = names
+    return paths or [SINGLE]
+
+
+def winner_files(project: Path, paths: list[str]) -> list[dict]:
+    """Deliver all verified sources with their original characters and line endings."""
+    files = []
+    for path in paths:
+        file = project / path
+        if not file.is_file():
+            raise JobError(f"The verified project is missing {path}.")
+        try:
+            with file.open(encoding="utf-8", newline="") as stream:
+                text = stream.read(MAX_RESULT_FILE + 1)
+        except (OSError, UnicodeError) as error:
+            raise JobError(f"Could not read the verified source {path}.") from error
+        if len(text) > MAX_RESULT_FILE:
+            raise JobError(f"The verified source {path} exceeds the Web delivery limit of {MAX_RESULT_FILE:,} characters.")
+        files.append({"path": path, "content": text})
+    return files
 
 
 def read_candidate(candidate, paths: list[str]) -> list[dict]:
     """[{path, content}] from a saved candidate: candidate.lean, or a candidate/ directory."""
-    if not candidate:
+    if not candidate or not paths:
         return []
     candidate = Path(candidate)
     out = []
@@ -361,19 +397,22 @@ def collect(out: Path, log: str) -> dict:
     last words when there are any, so an unfinished run is not empty-handed."""
     pools = sorted((out / "store").glob("pool-*"))
     pool = pools[0] if pools else None
-    paths = declared(pool) if pool else [SINGLE]
+    paths = [SINGLE]
     if pool:
-        winners = sorted(pool.glob("results/**/winner/project"))
-        for winner in winners:
-            files = [{"path": p, "content": _clip((winner / p).read_text(errors="replace"))}
-                     for p in paths if (winner / p).is_file()]
-            if files:
+        try:
+            for winner in sorted(pool.glob("results/**/winner/project")):
+                files = winner_files(winner, declared(pool, winner))
                 return {"status": "verified", "files": files, "report": lead_note(pool)}
+            paths = declared(pool)
+        except JobError as error:
+            return {"status": "none", "files": [], "report": str(error)}
     reports = []
     for line in log.splitlines():
         if line.startswith("REPORT "):
             try:
-                reports.append(json.loads(Path(line[7:].strip()).read_text()))
+                report = json.loads(Path(line[7:].strip()).read_text())
+                if isinstance(report, dict):
+                    reports.append(report)
             except (OSError, ValueError):
                 continue
     if reports:
@@ -488,6 +527,8 @@ class FileTracker:
         try:
             args = json.loads(arguments or "{}")
         except ValueError:
+            return []
+        if not isinstance(args, dict):
             return []
         files, unknown = self.files(attempt), self.unknown.setdefault(attempt, set())
         changed: dict[str, str] = {}

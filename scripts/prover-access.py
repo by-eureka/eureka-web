@@ -42,7 +42,8 @@ def main(args: list[str]) -> int:
         return 0
     if args[0] == "remove" and args[1:]:
         for name in args[1:]:
-            tapis_auth.rest(f"prover_access?username=eq.{urllib.parse.quote(name)}", "DELETE", prefer="return=minimal")
+            username = urllib.parse.quote(name.strip().lower(), safe="")
+            tapis_auth.rest(f"prover_access?username=eq.{username}", "DELETE", prefer="return=minimal")
             print("removed", name)
         return 0
     print(__doc__)

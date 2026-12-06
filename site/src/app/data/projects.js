@@ -5,8 +5,11 @@
 import { db } from "../../lib/supabase.js";
 import { runTool, fatal } from "../../lib/engine.js";
 import { declarationsFromResponses, summarize, diffSnapshots } from "../lib/blueprint.js";
+import { flattenImports, moduleOfPath } from "../lib/flatten.js";
 import { logEvent } from "./collab.js";
-import { repoFiles, repoInit, repoCommit, asFile, isLean } from "./repo.js";
+import { repoFiles, repoInit, repoCommit, repoFile, asFile, isLean } from "./repo.js";
+
+import { getFile } from "./files.js";
 
 const PROJECT = "id, user_id, name, description, environment, is_public, created_at, updated_at, repo_ready, head, github, backup, auto_accept";
 
@@ -22,12 +25,17 @@ export async function getProject(id) {
     return data;
 }
 
-export async function createProject({ name, description = "", environment = null }, { init = true } = {}) {
-    const { data, error } = await db.from("engine_projects").insert({ name, description, environment }).select(PROJECT).single();
+export async function createProject({ name, description = "", environment = null },
+    { id = crypto.randomUUID(), fileIds = [], init = true } = {}) {
+    const { data, error } = await db.rpc("engine_create_project", {
+        pid: id, project_name: name, details: description, env: environment, file_ids: fileIds,
+    });
     if (error) throw error;
-    await logEvent(data.id, "created", { name });
-    // Every project is a git repository on the server from its first moment.
-    if (init) await startRepository(data);
+    if (init) {
+        // The welcome screen can open saved-file projects while Git is offline.
+        try { await startRepository(data); }
+        catch (e) { console.warn("repository not created:", e.message); }
+    }
     return data;
 }
 
@@ -45,8 +53,9 @@ export async function deleteProject(id) {
 
 // Create the project's repository; saved files already chosen for it become its first files.
 export async function startRepository(project) {
-    try { const r = await repoInit(project.id); project.repo_ready = true; project.head = r.head; }
-    catch (e) { console.warn("repository not created:", e.message); }
+    const { head } = await repoInit(project.id);
+    project.repo_ready = true;
+    project.head = head;
     return project;
 }
 
@@ -62,38 +71,47 @@ export async function projectFiles(projectId, { all = false } = {}) {
     return (data ?? []).filter((r) => r.engine_files).map((r) => ({ ...r.engine_files, position: r.position }));
 }
 
-// Replace the project's file set; `names` (id -> name) labels the events.
-export async function setProjectFiles(projectId, fileIds, names = new Map()) {
-    const { data: before } = await db.from("engine_project_files").select("file_id").eq("project_id", projectId);
-    const previous = new Set((before ?? []).map((r) => r.file_id));
-    const { error: delError } = await db.from("engine_project_files").delete().eq("project_id", projectId);
-    if (delError) throw delError;
-    if (fileIds.length) {
-        const rows = fileIds.map((file_id, position) => ({ project_id: projectId, file_id, position }));
-        const { error } = await db.from("engine_project_files").insert(rows);
-        if (error) throw error;
-    }
-    for (const id of fileIds) if (!previous.has(id)) await logEvent(projectId, "file_added", { file_id: id, name: names.get(id) ?? null });
-    for (const id of previous) if (!fileIds.includes(id)) await logEvent(projectId, "file_removed", { file_id: id, name: names.get(id) ?? null });
-}
-
-// Attach files after the current ones (keeps order); `names` labels the events.
-// Put a new file in the project's repository; returns the file object.
-export async function createProjectFile(projectId, path, content) {
-    const r = await repoCommit(projectId, [{ path, content }], { message: `Add ${path}` });
-    return asFile(projectId, path, content, { head: r.head });
-}
-
-export async function addProjectFiles(projectId, fileIds, names = new Map()) {
-    const { data: current, error: readError } = await db.from("engine_project_files").select("file_id, position").eq("project_id", projectId);
-    if (readError) throw readError;
-    const have = new Set((current ?? []).map((r) => r.file_id));
-    let position = Math.max(-1, ...(current ?? []).map((r) => r.position)) + 1;
-    const rows = fileIds.filter((id) => !have.has(id)).map((file_id) => ({ project_id: projectId, file_id, position: position++ }));
-    if (!rows.length) return;
-    const { error } = await db.from("engine_project_files").insert(rows);
+async function editAttachments(projectId, entries, replace = false) {
+    const { error } = await db.rpc("engine_edit_project_files", { pid: projectId, entries, replace_selection: replace });
     if (error) throw error;
-    for (const r of rows) await logEvent(projectId, "file_added", { file_id: r.file_id, name: names.get(r.file_id) ?? null });
+}
+
+export function setProjectFiles(projectId, fileIds) {
+    return editAttachments(projectId, fileIds.map(id => ({ id })), true);
+}
+
+export function addProjectFiles(projectId, fileIds) {
+    return editAttachments(projectId, fileIds.map(id => ({ id })));
+}
+
+export async function createAttachedFile(projectId, { name, content, environment }) {
+    const { data, error } = await db.rpc("engine_create_attached_file", {
+        pid: projectId, filename: name, body: content, env: environment,
+    }).single();
+    if (error) throw error;
+    return data;
+}
+
+// Explorer rows can identify either a saved file or a file at a particular Git revision.
+export async function addSelectedFiles(project, selected) {
+    if (!selected.length) return;
+    const git = project.repo_ready ?? project.repo;
+    if (!git && selected.every(file => !file.repo)) return addProjectFiles(project.id, selected.map(file => file.id));
+    const entries = await Promise.all(selected.map(async file => {
+        if (!git && !file.repo) return { id: file.id };
+        const full = file.repo ? await repoFile(file.repo.pid, file.repo.path, file.repo.head) : await getFile(file.id);
+        if (!full || typeof full.content !== "string") throw new Error(`Could not read ${file.name}`);
+        if (!git) return { source: file.id, name: full.name, content: full.content };
+        const path = !file.repo && !/\.[^/]+$/.test(full.name) ? full.name + ".lean" : full.name;
+        return { path, content: full.content, create: true };
+    }));
+    if (git) await repoCommit(project.id, entries, { message: "Add " + entries.map(f => f.path).join(", ") });
+    else await editAttachments(project.id, entries);
+}
+
+export async function createProjectFile(projectId, path, content) {
+    const r = await repoCommit(projectId, [{ path, content, create: true }], { message: `Add ${path}` });
+    return asFile(projectId, path, content, { head: r.head });
 }
 
 // Detach a file (the file itself stays).
@@ -132,7 +150,8 @@ export async function latestSummaries(projectIds) {
     for (const row of data ?? []) if (!map.has(row.project_id)) map.set(row.project_id, row);
     if ((data ?? []).length >= 500) {
         await Promise.all(projectIds.filter((id) => !map.has(id)).map(async (id) => {
-            const { data: one } = await db.from("engine_project_snapshots").select("project_id, created_at, summary").eq("project_id", id).order("created_at", { ascending: false }).limit(1).maybeSingle();
+            const { data: one, error } = await db.from("engine_project_snapshots").select("project_id, created_at, summary").eq("project_id", id).order("created_at", { ascending: false }).limit(1).maybeSingle();
+            if (error) throw error;
             if (one) map.set(id, one);
         }));
     }
@@ -152,28 +171,39 @@ export async function fileCounts(projectIds) {
 // Run extract_decls and check for every file and store a snapshot. `onProgress`
 // gets {index, total, file, step} as it goes. Resolves with the new snapshot row.
 export async function analyzeProject(project, files, environment, onProgress, { signal } = {}) {
+    signal?.throwIfAborted();
     const declarations = [];
     const problems = [];
+    const modules = new Map(files.filter(f => isLean(f.name)).map(f => [moduleOfPath(f.name), f.content]));
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         onProgress?.({ index: i, total: files.length, file: file.name, step: "extract_decls" });
-        const decls = await runTool("extract_decls", { content: file.content, environment }, { signal });
+        const expanded = flattenImports(file.content, modules, moduleOfPath(file.name));
+        if (expanded.problem) {
+            problems.push({ file: file.name, step: "imports", message: expanded.problem });
+            continue;
+        }
+        const body = { content: expanded.content, environment };
+        const decls = await runTool("extract_decls", body, { signal });
         const fatalDecls = fatal(decls);
         onProgress?.({ index: i, total: files.length, file: file.name, step: "check" });
         let check = null;
         try {
-            check = await runTool("check", { content: file.content, environment }, { signal });
-            if (fatal(check)) { problems.push({ file: file.name, step: "check", message: fatal(check).message }); check = null; }
+            check = await runTool("check", body, { signal });
+            const failure = fatal(check);
+            if (failure) { problems.push({ file: file.name, step: "check", message: failure.message }); check = null; }
         } catch (error) {
-            problems.push({ file: file.name, step: "check", message: error.message || String(error) });
+            if (error.kind === "aborted") throw error;
+            problems.push({ file: file.name, step: "check", message: error.message });
         }
         if (fatalDecls) { problems.push({ file: file.name, step: "extract_decls", message: fatalDecls.message }); continue; }
-        declarations.push(...declarationsFromResponses(file, file.content, decls, check));
+        declarations.push(...declarationsFromResponses(file, file.content, decls, check, expanded));
     }
     const summary = summarize(declarations, files, environment);
     summary.problems = problems;
     summary.files = files.map((f) => ({ id: f.id, name: f.name, updated_at: f.updated_at }));
     const previous = await latestSnapshot(project.id);
+    signal?.throwIfAborted();
     const { data, error } = await db.from("engine_project_snapshots").insert({ project_id: project.id, summary, declarations }).select("*").single();
     if (error) throw error;
     await updateProject(project.id, { environment });

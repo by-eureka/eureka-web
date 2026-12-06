@@ -8,7 +8,8 @@
     import SignInPanel from "../components/SignInPanel.svelte";
     import { auth, handoff, prefs, toast } from "../lib/stores.svelte.js";
     import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel, cancelJob, stoppable, jobStatus, startError, jobTitle, jobFiles, sandboxLabel } from "../data/jobs.js";
-    import { workflowOf } from "../../lib/lean.js";
+    import { fileVersions } from "../data/job-history.js";
+    import { checkedDeclaration, workflowOf } from "../../lib/lean.js";
     import { usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import { ms, ago, when, timeOnly, bytes, copyText } from "../lib/format.js";
     import { href, navigate } from "../lib/router.js";
@@ -20,14 +21,33 @@
     let events = $state([]);
     let error = $state("");
     let now = $state(Date.now());
-    let openOutputs = $state(new Set());
-    let showAll = $state(false);
-    let unwatch = null;
+    let observation = 0;
+    let stopping = $state(false);
+    let refreshJob;
+
+    // A stop request is durable even if a snapshot or live event predates its receipt.
+    function mergeJob(previous, row) {
+        return { ...previous, ...row, cancel_requested_at: row.cancel_requested_at ?? previous?.cancel_requested_at };
+    }
 
     async function stop() {
-        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
-        try { await cancelJob(job.id); job = { ...job, cancel_requested_at: new Date().toISOString() }; toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        if (stopping || !confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? A candidate already submitted can still be verified.")) return;
+        const current = observation;
+        stopping = true;
+        try {
+            const requested = await cancelJob(job.id);
+            if (current !== observation) return;
+            if (!requested) {
+                await refreshJob();
+            } else if (stoppable(job)) {
+                job = { ...job, cancel_requested_at: requested };
+                toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 });
+            }
+        } catch (e) {
+            if (current === observation) toast(e.message || String(e), { tone: "rose" });
+        } finally {
+            if (current === observation) stopping = false;
+        }
     }
     const progress = $derived(job?.progress ?? null);
     const agents = $derived(progress?.agents ?? []);
@@ -37,50 +57,66 @@
     const usage = $derived(job?.usage ?? progress?.usage ?? null);
     const cost = $derived(job?.cost_usd ?? job?.usage?.cost_usd ?? progress?.cost_usd);
 
-    async function load() {
-        try {
-            const [j, ev] = await Promise.all([getJob(id), listJobEvents(id)]);
-            if (!j) { error = "This job does not exist or is not yours."; return; }
-            job = j; events = ev; error = "";
-        } catch (e) { error = e.message || String(e); }
-    }
-    function addEvent(row) {
-        if (events.some((e) => e.seq === row.seq)) return;
-        events = [...events, row].sort((a, b) => a.seq - b.seq);
-    }
+    const account = $derived(auth.session?.user?.id);
     $effect(() => {
-        void id;
-        if (auth.session === undefined) return;
-        if (!auth.session) return;
-        load();
-        unwatch?.();
-        unwatch = watchJob(id, { onJob: (row) => { job = { ...(job ?? {}), ...row }; }, onEvent: addEvent });
-        return () => { unwatch?.(); unwatch = null; };
+        const jobId = id;
+        const current = ++observation;
+        job = null; error = ""; events = []; stopping = false;
+        filePath = null; versionKey = null; agentFilter = "all"; openThinking = new Set(); openCall = new Set();
+        if (!account) return;
+        let reading = 0;
+        let historyRead;
+        let updates;
+        async function refresh() {
+            if (current !== observation) return;
+            const request = ++reading;
+            historyRead?.abort();
+            historyRead = new AbortController();
+            updates = {};
+            try {
+                const [snapshot, history] = await Promise.all([getJob(jobId), listJobEvents(jobId, historyRead.signal)]);
+                if (current !== observation || reading !== request) return;
+                if (!snapshot) { error = "This job does not exist or is not yours."; return; }
+                // A published result is final. While a read is in flight, keep live
+                // changes newer than its snapshot and merge overlapping history by seq.
+                const latest = mergeJob(snapshot, updates);
+                if (snapshot.progress?.updated_at > updates?.progress?.updated_at) latest.progress = snapshot.progress;
+                if (!(job?.finished_at && stoppable(latest))) {
+                    job = mergeJob(job, snapshot.finished_at && stoppable(updates) ? snapshot : latest);
+                }
+                const bySeq = new Map(events.map(e => [e.seq, e]));
+                for (const e of history) bySeq.set(e.seq, e);
+                events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+                error = "";
+            } catch (e) {
+                if (current === observation && reading === request) error = e.message || String(e);
+            } finally {
+                if (reading === request) updates = null;
+            }
+        }
+        refreshJob = refresh;
+        refresh();
+        const unwatch = watchJob(jobId, {
+            onReady: refresh,
+            onJob(row) {
+                if (current !== observation) return;
+                if (stoppable(row) && (job?.finished_at || updates?.finished_at)) return;
+                if (updates) updates = mergeJob(updates, row);
+                if (job) job = mergeJob(job, row);
+            },
+            onEvent(row) {
+                if (current === observation && !events.some(e => e.seq === row.seq))
+                    events = [...events, row].sort((a, b) => a.seq - b.seq);
+            },
+        });
+        return () => { observation++; historyRead?.abort(); unwatch(); };
     });
     onMount(() => { const t = setInterval(() => (now = Date.now()), 1000); return () => clearInterval(t); });
 
     // Timeline rendering helpers.
-    function args(e) { try { return JSON.parse(e.data?.arguments ?? "{}"); } catch { return {}; } }
-    function argSummary(e) {
-        const a = args(e), name = e.data?.name;
-        if (name === "read_file" || name === "write_file") return a.path ?? e.data?.summary?.path ?? "";
-        if (name === "shell") return (a.command ?? a.cmd ?? "").slice(0, 160);
-        if (name === "lean_check") { const c = a.commands ?? []; return `${c.length} command${c.length === 1 ? "" : "s"}: ${String(c[0] ?? "").slice(0, 120)}${c.length > 1 ? " …" : ""}`; }
-        if (name === "submit") return a.note ?? "";
-        const s = JSON.stringify(a); return s.length > 160 ? s.slice(0, 160) + "…" : s;
-    }
-    function leanCheckSummary(e) {
-        try {
-            const r = JSON.parse(e.data?.output ?? "[]");
-            if (!Array.isArray(r)) return null;
-            const ok = r.filter((x) => x.success).length, errors = r.reduce((n, x) => n + (x.messages ?? []).filter((m) => m.severity === "error").length, 0);
-            return `${ok}/${r.length} succeeded${errors ? `, ${errors} error${errors === 1 ? "" : "s"}` : ""}`;
-        } catch { return null; }
-    }
     const TOOL_TONE = { lean_check: "sky", lean_sync: "sky", write_file: "amber", apply_patch: "amber", read_file: "zinc", read_guide: "zinc", shell: "zinc", submit: "emerald", finish: "emerald", finish_report: "emerald", spawn_subagents: "violet",
         mcp_retrieval_lean_loogle: "emerald", mcp_retrieval_lean_leansearch: "emerald", mcp_retrieval_lean_leanfinder: "emerald", mcp_retrieval_lean_hammer_premise: "emerald", mcp_retrieval_lean_local_search: "emerald" };
     const isSearch = (name) => String(name ?? "").startsWith("mcp_retrieval_");
-    function toggleOutput(seq) { const s = new Set(openOutputs); s.has(seq) ? s.delete(seq) : s.add(seq); openOutputs = s; }
     function openInWorkbench(text) { handoff.request = { tool: "check", body: { content: text, environment: prefs.environment } }; navigate(href("workbench")); }
     async function copy(text) { toast((await copyText(text)) ? "Copied" : "Could not copy", { timeout: 1500 }); }
     const title = $derived(job ? jobTitle(job) : "");
@@ -98,55 +134,33 @@
     const shownFile = $derived(fileList.find((f) => f.path === filePath) ?? fileList[0] ?? null);
     const touched = $derived(!!finalFiles || (liveFiles ?? []).some((f) => f.changed));
 
-    // Versions of a file: every edit that changed it (a write or a patch, with the content
-    // the worker reconstructed), each with the next Lean sync's verdict.
-    const allVersions = $derived.by(() => {
-        const out = [];
-        for (let i = 0; i < events.length; i++) {
-            const e = events[i];
-            let changed = null;
-            if (e.event === "tool" && Array.isArray(e.data?.changed)) changed = e.data.changed;
-            // Runs recorded before patches were followed: the write itself carries the file.
-            else if (e.event === "tool_start" && e.data?.name === "write_file" && typeof e.data?.content === "string") changed = [{ path: args(e).path ?? e.data?.summary?.path ?? SINGLE, content: e.data.content }];
-            if (!changed) continue;
-            let verdict = null;
-            for (let j = i + 1; j < events.length; j++) {
-                const f = events[j];
-                if (f.attempt !== e.attempt) continue;
-                if (f.event === "tool_start" && (f.data?.name === "write_file" || f.data?.name === "apply_patch")) break;
-                if (f.event === "tool" && f.data?.name === "lean_sync" && f.data?.summary) { verdict = f.data.summary; break; }
-                if (f.event === "attempt_end") { verdict = { status: f.data?.status }; break; }
-            }
-            for (const c of changed) out.push({ seq: e.seq, key: `${e.seq}:${c.path}`, ts: e.ts, attempt: e.attempt, path: c.path, content: c.content, sorries: c.sorries ?? (c.content.match(/\bsorry\b/g) ?? []).length, verdict: verdict && (verdict.path == null || verdict.path === c.path || verdict.status) ? verdict : null });
-        }
-        return out;
-    });
+    const allVersions = $derived(fileVersions(events, sentFiles.length === 1 && fileList.length === 1 ? sentFiles[0].path : null));
     const versions = $derived(allVersions.filter((v) => v.path === shownFile?.path));
     let versionKey = $state(null); // null = the file as it stands
     const shownVersion = $derived(versions.find((v) => v.key === versionKey) ?? null);
     $effect(() => { void shownFile?.path; versionKey = null; });
-    const checked = $derived(job?.status === "verified" && !!finalFiles);
+    const checked = $derived(job?.status === "verified" && !!finalFiles && !shownVersion);
     const text = $derived(shownVersion?.content ?? shownFile?.content ?? "");
-    const liveAgent = $derived(agents.find((a) => a.status === "running"));
+    const liveAgent = $derived(agents.find((a) => a.status === "running" && a.thinking));
 
     // What worked and what did not, from the Lean tools.
     const findings = $derived.by(() => {
-        let checks = 0, checksOk = 0; const unknown = new Set(), found = new Set(); let lastSync = null; let shells = 0;
+        let checks = 0, checksOk = 0, unreported = 0; const unknown = new Set(), found = new Set(); let lastSync = null; let shells = 0;
         for (const e of events) {
             if (e.event !== "tool") continue;
             const s = e.data?.summary; const name = e.data?.name;
             if (name === "lean_check" && s) {
-                checks += s.total; checksOk += s.succeeded;
+                checks += s.total; checksOk += s.succeeded; unreported += s.unreported ?? 0;
                 for (const c of s.commands ?? []) {
-                    const m = /^#check\s+@?([\w.'!?]+)/.exec(c.command ?? "");
-                    if (!m) continue;
-                    (c.success ? found : unknown).add(m[1]);
+                    const declaration = checkedDeclaration(c.command);
+                    if (!declaration || typeof c.success !== "boolean") continue;
+                    (c.success ? found : unknown).add(declaration);
                 }
-            } else if (name === "lean_sync" && s) lastSync = { ...s, ts: e.ts };
+            } else if (name === "lean_sync" && !e.data.error && Number.isInteger(s?.errors)) lastSync = { ...s, ts: e.ts };
             else if (name === "shell") shells++;
         }
         for (const n of found) unknown.delete(n);
-        return { checks, checksOk, found: [...found], unknown: [...unknown], lastSync, shells };
+        return { checks, checksOk, unreported, found: [...found], unknown: [...unknown], lastSync, shells };
     });
     let openThinking = $state(new Set());
     function toggleThinking(seq) { const s = new Set(openThinking); s.has(seq) ? s.delete(seq) : s.add(seq); openThinking = s; }
@@ -170,8 +184,19 @@
             const a = e.attempt; const d = e.data ?? {};
             if (e.event === "model_start") { current.set(a, e.turn); const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); }
             else if (e.event === "model") { const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.model = e; tr.startSeq = Math.min(tr.startSeq, e.seq); current.set(a, e.turn); }
-            else if (e.event === "tool_start") { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; openCalls.set(d.call_id, { start: e, tr }); const c = { start: e, end: null, name: d.name }; tr.calls.push(c); openCalls.get(d.call_id).c = c; }
-            else if (e.event === "tool") { const o = openCalls.get(d.call_id); if (o) { o.c.end = e; openCalls.delete(d.call_id); } else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); } }
+            else if (e.event === "tool_start") {
+                const tr = turnOf(a, current.get(a) ?? 0);
+                tr.ts ??= e.ts;
+                const call = { start: e, end: null, name: d.name };
+                tr.calls.push(call);
+                if (!openCalls.has(a)) openCalls.set(a, new Map());
+                openCalls.get(a).set(d.call_id, call);
+            } else if (e.event === "tool") {
+                const calls = openCalls.get(a);
+                const call = calls?.get(d.call_id);
+                if (call) { call.end = e; calls.delete(d.call_id); }
+                else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); }
+            }
             else if (e.event === "child_spawn") { const tr = turnOf(a, current.get(a) ?? 0); tr.spawned.push(d.label ?? d.child); }
             else if (["submit", "finish", "finish_report", "verification_start", "attempt_end", "agent_error", "request_retry", "attempt_start", "run_end", "normalized", "compaction_start", "initial_build", "diagnose_initial_sync"].includes(e.event)) { const tr = turnOf(a ?? "harness", e.event === "attempt_start" ? 0 : current.get(a) ?? 0); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); (tr.marks ??= []).push(e); }
         }
@@ -219,8 +244,12 @@
     function callVerdict(c) {
         const d = c.end?.data; if (!d) return null; const s = d.summary;
         if (d.error) return { tone: "rose", text: "error" };
-        if (c.name === "lean_check" && s) return { tone: s.succeeded === s.total ? "emerald" : s.succeeded ? "amber" : "rose", text: `${s.succeeded}/${s.total} ok` };
-        if (c.name === "lean_sync" && s) return { tone: s.errors ? "rose" : "emerald", text: s.errors ? `${s.errors} error${s.errors === 1 ? "" : "s"}` : `no errors${s.warnings ? `, ${s.warnings} warning${s.warnings === 1 ? "" : "s"}` : ""}` };
+        if (c.name === "lean_check" && s) {
+            const failed = s.failed ?? s.total - s.succeeded;
+            return { tone: failed ? (s.succeeded ? "amber" : "rose") : s.unreported ? "zinc" : "emerald",
+                text: `${s.succeeded}/${s.total} ok` + (s.unreported ? ` · ${s.unreported} without a verdict` : "") };
+        }
+        if (c.name === "lean_sync" && Number.isInteger(s?.errors)) return { tone: s.errors ? "rose" : "emerald", text: s.errors ? `${s.errors} error${s.errors === 1 ? "" : "s"}` : `no errors${s.warnings ? `, ${s.warnings} warning${s.warnings === 1 ? "" : "s"}` : ""}` };
         if (c.name === "shell" && s?.exit != null) return { tone: s.exit ? "rose" : "zinc", text: `exit ${s.exit}` };
         return null;
     }
@@ -249,7 +278,7 @@
                 </p>
             </div>
             <span class="flex items-center gap-2">
-                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else}<button type="button" onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
+                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else if job.user_id === account}<button type="button" disabled={stopping} onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
                 <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
             </span>
         </div>
@@ -277,7 +306,7 @@
                         <li class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
                             <span class="font-mono text-zinc-200">{a.label}</span>{#if a.role}<span class="text-xs text-zinc-500">{a.role}</span>{/if}
                             <span class="text-xs text-zinc-500">turn {a.turns}</span>
-                            {#if a.pod}<span class="font-mono text-[11px] text-zinc-500" title={a.pod_ready_s ? `Its own TACC pod, ready after ${Math.round(a.pod_ready_s)} s` : "Its own TACC pod"}>pod {a.pod}</span>{/if}
+                            {#if a.pod}<span class="font-mono text-[11px] text-zinc-500" title={a.pod_ready_s != null ? `Its own TACC pod, ready after ${Math.round(a.pod_ready_s)} s` : "Its own TACC pod"}>pod {a.pod}</span>{/if}
                             {#if a.status === "running"}
                                 <span class="inline-flex items-center gap-1.5 text-sky-200"><span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{phaseLabel(a)}{#if liveSince(a.since)} <span class="text-zinc-500">for {liveSince(a.since)}</span>{/if}</span>
                                 {#if a.stream_bytes}<span class="text-xs text-zinc-500" title="Size of the model's stream for this turn">{bytes(a.stream_bytes)} streamed this turn</span>{/if}
@@ -298,10 +327,10 @@
                 {/if}
                 {#if events.length}
                     <dl class="mt-3 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-4" aria-label="What worked and what did not">
-                        <div><dt class="text-zinc-500">Lean checks</dt><dd class="text-zinc-200">{findings.checksOk} of {findings.checks} succeeded</dd></div>
+                        <div><dt class="text-zinc-500">Lean checks</dt><dd class="text-zinc-200">{findings.checksOk} of {findings.checks} succeeded{#if findings.unreported} · {findings.unreported} without a verdict{/if}</dd></div>
                         <div><dt class="text-zinc-500">Lemmas confirmed</dt><dd class="truncate font-mono text-emerald-200" title={findings.found.join(", ")}>{findings.found.length}{#if findings.found.length}: {findings.found.slice(-4).join(", ")}{/if}</dd></div>
                         <div><dt class="text-zinc-500">Names that did not exist</dt><dd class="truncate font-mono text-rose-200" title={findings.unknown.join(", ")}>{findings.unknown.length}{#if findings.unknown.length}: {findings.unknown.slice(-4).join(", ")}{/if}</dd></div>
-                        <div><dt class="text-zinc-500">Last full check of the solution</dt><dd class={findings.lastSync ? (findings.lastSync.errors ? "text-rose-200" : "text-emerald-200") : "text-zinc-500"}>{#if findings.lastSync}{findings.lastSync.errors} error{findings.lastSync.errors === 1 ? "" : "s"}, {findings.lastSync.warnings} warning{findings.lastSync.warnings === 1 ? "" : "s"} <span class="text-zinc-500">({ago(findings.lastSync.ts, now)})</span>{:else}none yet{/if}</dd></div>
+                        <div><dt class="text-zinc-500">Last Lean file check</dt><dd class={findings.lastSync ? (findings.lastSync.errors ? "text-rose-200" : "text-emerald-200") : "text-zinc-500"}>{#if findings.lastSync}{#if findings.lastSync.path}<span class="font-mono">{findings.lastSync.path}</span>{" · "}{/if}{findings.lastSync.errors} error{findings.lastSync.errors === 1 ? "" : "s"}, {findings.lastSync.warnings} warning{findings.lastSync.warnings === 1 ? "" : "s"} <span class="text-zinc-500">({ago(findings.lastSync.ts, now)})</span>{:else}none yet{/if}</dd></div>
                     </dl>
                     {#if findings.lastSync?.diagnostics?.length}
                         <ul class="mt-2 space-y-0.5 font-mono text-[11px] text-zinc-400">
@@ -334,7 +363,7 @@
             <!-- Candidate / proof -->
             <section class="{card} min-w-0 p-4 lg:col-span-2" aria-label="Lean files">
                 <div class="flex items-center justify-between gap-2">
-                    <h2 class="text-sm font-semibold text-white">{checked ? (fileList.length > 1 ? "Project, checked by Lean" : "Proof, checked by Lean") : finalFiles ? (job.status === "reported" ? (drafting ? "Proposed Lean" : "The source") : "Last saved candidate") : touched ? (fileList.length > 1 ? "The files as they stand" : "Candidate") : "What you sent"}</h2>
+                    <h2 class="text-sm font-semibold text-white">{shownVersion ? "Earlier edit" : checked ? (fileList.length > 1 ? "Project, checked by Lean" : "Proof, checked by Lean") : finalFiles ? (job.status === "reported" ? (drafting ? "Proposed Lean" : "The source") : "Last saved candidate") : touched ? (fileList.length > 1 ? "The files as they stand" : "Candidate") : "What you sent"}</h2>
                     <span class="flex items-center gap-1">
                         {#if text}<button type="button" onclick={() => copy(text)} class={small}>Copy</button><button type="button" onclick={() => openInWorkbench(text)} class={small}>Open in workbench</button>{/if}
                     </span>
@@ -350,7 +379,7 @@
                     <ul class="mt-2 flex flex-wrap gap-1" aria-label="Versions of this file">
                         {#each versions as v, i (v.key)}
                             {@const picked = v.key === versionKey}
-                            {@const tone = v.verdict?.status === "verified" ? "emerald" : v.verdict?.errors === 0 ? "emerald" : v.verdict?.errors > 0 ? "rose" : "zinc"}
+                            {@const tone = v.verdict?.errors === 0 ? "emerald" : v.verdict?.errors > 0 ? "rose" : "zinc"}
                             <li><button type="button" onclick={() => (versionKey = picked ? null : v.key)} aria-pressed={picked} class="{small} h-6 gap-1 border {picked ? 'border-white/30 bg-white/10 text-white' : 'border-white/10'}" title={`${when(v.ts)} · ${v.sorries} sorr${v.sorries === 1 ? "y" : "ies"}${v.verdict?.errors != null ? ` · ${v.verdict.errors} errors` : ""}`}>v{i + 1}<span class="size-1.5 rounded-full {tone === 'emerald' ? 'bg-emerald-400' : tone === 'rose' ? 'bg-rose-400' : 'bg-zinc-500'}" aria-hidden="true"></span><span class="text-zinc-500">{v.sorries ? `${v.sorries} sorry` : "no sorry"}{#if v.verdict?.errors != null} · {v.verdict.errors} err{/if}</span></button></li>
                         {/each}
                     </ul>
@@ -358,6 +387,7 @@
                 <p class="mt-1 text-xs text-zinc-500">
                     {#if shownVersion}Version written {ago(shownVersion.ts, now)}{#if shownVersion.verdict?.errors != null} · Lean then reported {shownVersion.verdict.errors} error{shownVersion.verdict.errors === 1 ? "" : "s"}{/if}. <button type="button" class={link} onclick={() => (versionKey = null)}>Show the file as it stands</button>
                     {:else if checked}Lean's kernel accepted {fileList.length > 1 ? "these files" : "this file"} against your statements.
+                    {:else if job.status === "verified"}The verified files are unavailable. {touched ? "Showing the last files reported by the worker." : "Showing what you sent."}
                     {:else if finalFiles && job.status === "reported"}{drafting ? "Handed back with the report; not certified." : "Handed back with the report."}
                     {:else if finalFiles}Saved when the run ended; not verified.
                     {:else if touched}{#if shownFile?.stale}An edit to this file could not be followed; it is shown as of the last edit that could. {/if}The agent's work in progress{#if progress?.candidate_at}, last edited {ago(progress.candidate_at, now)}{/if}; not yet verified.
@@ -407,7 +437,7 @@
                                 {#if m?.text?.trim()}<p class="mt-1 whitespace-pre-wrap text-zinc-200">{m.text.trim()}</p>{/if}
                                 {#each tr.marks ?? [] as e (e.seq)}
                                     {@const d = e.data ?? {}}
-                                    <p class="mt-1 text-xs">
+                                    <div class="mt-1 text-xs">
                                         {#if e.event === "attempt_start"}<span class="text-zinc-300">{d.label ?? e.attempt} starts{#if d.role}{" as "}{d.role}{/if}</span>
                                         {:else if e.event === "submit"}<span class={badge("emerald")}>submit</span> <span class="text-zinc-200">{d.note ?? "candidate submitted"}</span>
                                         {:else if e.event === "finish_report"}<span class={badge("sky")}>report</span> <span class="whitespace-pre-wrap text-zinc-200">{d.note ?? "finished with a report"}</span>
@@ -421,7 +451,7 @@
                                         {:else if e.event === "request_retry"}<span class="text-amber-300">retrying the model request (try {d.try}): {d.reason}</span>
                                         {:else if e.event === "run_end"}<span class="text-zinc-400">run finished · {usageLine(d.usage)}</span>
                                         {:else}<span class="text-zinc-500">{e.event}</span>{/if}
-                                    </p>
+                                    </div>
                                 {/each}
                                 {#if tr.calls.length || tr.waits || tr.spawned.length}
                                     <ul class="mt-1.5 space-y-1">
@@ -442,7 +472,14 @@
                                                 {#if c.name === "shell"}<p class="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={a.command}>$ {a.command}</p>{/if}
                                                 {#if c.name === "lean_check" && d.summary?.commands?.length}
                                                     <ul class="mt-0.5 font-mono text-[11px] leading-4">
-                                                        {#each d.summary.commands as cmd}<li class="truncate" title={cmd.command}><span class={cmd.success ? "text-emerald-300" : "text-rose-300"}>{cmd.success ? "✓" : "✗"}</span> <span class="text-zinc-300">{cmd.command.split("\n")[0]}</span>{#if !cmd.success && cmd.errors?.length} <span class="text-zinc-500">— {cmd.errors[0]}</span>{/if}</li>{/each}
+                                                        {#each d.summary.commands as cmd}
+                                                            <li class="truncate" title={cmd.command}>
+                                                                <span class={cmd.success === true ? "text-emerald-300" : cmd.success === false ? "text-rose-300" : "text-zinc-400"}>{cmd.success === true ? "✓" : cmd.success === false ? "✗" : "·"}</span>
+                                                                <span class="text-zinc-300">{cmd.command.split("\n")[0]}</span>
+                                                                {#if cmd.errors?.length || cmd.preview}<span class="text-zinc-500">— {cmd.errors?.[0] || cmd.preview}</span>{/if}
+                                                                {#if cmd.truncated}<span class="text-zinc-500">(shortened)</span>{/if}
+                                                            </li>
+                                                        {/each}
                                                     </ul>
                                                 {/if}
                                                 {#if c.name === "lean_sync" && d.summary?.diagnostics?.length}

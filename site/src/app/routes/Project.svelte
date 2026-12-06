@@ -5,7 +5,7 @@
     // live), People (members, invitations), Snapshots. Serves
     // /app/projects/<id> for owners and members and /app/p/<id> read-only for
     // anyone when the project is public.
-    import { onMount } from "svelte";
+    import { getAbortSignal, untrack } from "svelte";
     import DepGraph from "../components/DepGraph.svelte";
     import Markdown from "../components/Markdown.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
@@ -13,8 +13,8 @@
     import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog, handoff } from "../lib/stores.svelte.js";
-    import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addProjectFiles, removeProjectFile } from "../data/projects.js";
-    import { listFileNames, createFile } from "../data/files.js";
+    import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addSelectedFiles, createAttachedFile, createProjectFile, removeProjectFile } from "../data/projects.js";
+    import { listFileNames, deleteFile } from "../data/files.js";
     import { listMembers, inviteMember, setMemberRole, removeMember, roleOf, listNotes, addNote, setNoteStatus, deleteNote, listEvents, subscribeProject, me, myEmail } from "../data/collab.js";
     import { dependents as dependentsOf, blueprintMarkdown, diffSnapshots } from "../lib/blueprint.js";
     import { href, navigate } from "../lib/router.js";
@@ -36,8 +36,8 @@
     let filters = $state({ kind: "", status: "", file: "", q: "", claimed: "" });
     let selected = $state(null); // declaration name shown in the side panel
     let analyzing = $state(null);
-    let loadedId = null;
-    let unsubscribe = null;
+    let projectSignal;
+    let comparisonRequest = 0;
 
     // -- roles ---------------------------------------------------------------------
     const role = $derived(publicView ? null : roleOf(project, members)); // owner | editor | viewer | null
@@ -78,59 +78,88 @@
     // -- loading --------------------------------------------------------------------
     // Everything is fetched at once and shown as each query returns (the snapshot
     // first of all); every query goes through RLS the same way for owners and members.
-    async function load(id) {
+    async function load(id, signal) {
+        projectSignal = signal;
+        analyzing = null;
         project = undefined; snapshot = undefined; error = ""; compare = null; selected = null;
-        const settle = (promise, assign, fallback) => promise.then(assign).catch((e) => { assign(fallback); if (fallback === null) error = e.message || String(e); });
+        files = []; history = []; members = []; notes = []; events = []; adding = null;
+        const settle = async (promise, assign, fallback) => {
+            try {
+                const value = await promise;
+                if (!signal.aborted) assign(value);
+            } catch (e) {
+                if (!signal.aborted && fallback !== undefined) {
+                    assign(fallback);
+                    if (fallback === null) error = e.message || String(e);
+                }
+            }
+        };
         const projectReq = getProject(id);
-        const snapshotReq = settle(latestSnapshot(id), (v) => (snapshot = v ?? null), null);
         const rest = Promise.all([
-            settle(projectFiles(id), (v) => (files = v), []),
-            settle(listSnapshots(id), (v) => (history = v), []),
-            settle(listMembers(id), (v) => (members = v), []),
-            settle(listNotes(id), (v) => (notes = v), []),
-            settle(listEvents(id), (v) => (events = v), []),
+            settle(latestSnapshot(id), v => snapshot = v ?? null, null),
+            settle(projectFiles(id), v => files = v, []),
+            settle(listSnapshots(id), v => history = v, []),
+            settle(listMembers(id), v => members = v, []),
+            settle(listNotes(id), v => notes = v, []),
+            settle(listEvents(id), v => events = v, []),
         ]);
         try {
-            project = await projectReq;
-            if (!project) { snapshot = null; return; }
-        } catch (e) { error = e.message || String(e); project = null; snapshot = null; return; }
-        await Promise.all([snapshotReq, rest]);
-        unsubscribe?.();
-        unsubscribe = subscribeProject(id, async (table, payload) => {
-            try {
-                if (table === "engine_project_notes") notes = await listNotes(id);
-                else if (table === "engine_project_events") {
-                    events = await listEvents(id);
-                    // Files and snapshots have no realtime channel; the events say when they changed.
-                    const type = payload?.new?.type;
-                    if (type === "analyzed") { snapshot = (await latestSnapshot(id)) ?? snapshot; history = await listSnapshots(id); }
-                    if (type === "file_added" || type === "file_removed" || type === "file_saved") files = await projectFiles(id);
-                } else members = await listMembers(id);
-            } catch { /* lost access */ }
+            const row = await projectReq;
+            if (signal.aborted) return;
+            project = row;
+            if (!row) return;
+        } catch (e) {
+            if (!signal.aborted) { error = e.message || String(e); project = null; }
+            return;
+        }
+        await rest;
+        if (signal.aborted) return;
+        const unsubscribe = subscribeProject(id, async (table, payload) => {
+            if (signal.aborted) return;
+            if (table === "engine_project_notes") await settle(listNotes(id), v => notes = v);
+            else if (table === "engine_project_events") {
+                const reads = [settle(listEvents(id), v => events = v)];
+                const type = payload?.new?.type;
+                if (type === "analyzed") reads.push(settle(latestSnapshot(id), v => snapshot = v ?? snapshot),
+                    settle(listSnapshots(id), v => history = v));
+                if (type === "member_added" || type === "member_removed") reads.push(settle(listMembers(id), v => members = v));
+                if (["file_added", "file_removed", "file_saved"].includes(type)) reads.push(settle(projectFiles(id), v => files = v));
+                await Promise.all(reads);
+            } else await settle(listMembers(id), v => members = v);
         });
+        signal.addEventListener("abort", unsubscribe, { once: true });
     }
+    const reader = $derived(auth.session === undefined ? undefined : auth.session?.user?.id ?? null);
     $effect(() => {
         const id = route.params.id;
-        if (auth.session === undefined || loadedId === id) return;
-        loadedId = id;
-        load(id);
-        loadCatalog();
+        view = new URLSearchParams(route.search).get("view") === "files" ? "files" : "table";
+        if (reader === undefined) return;
+        const signal = getAbortSignal();
+        untrack(() => { load(id, signal); loadCatalog(); });
     });
-    onMount(() => () => unsubscribe?.());
 
     // -- actions --------------------------------------------------------------------
     async function analyze() {
         if (analyzing || !canEdit) return;
+        if (!files.length) { toast("Add files to the project first (Projects → Edit).", { tone: "amber" }); return; }
+        const signal = projectSignal;
+        const id = project.id;
         analyzing = { step: "loading files", index: 0, total: files.length, file: "" };
         try {
-            if (!files.length) { toast("Add files to the project first (Projects → Edit).", { tone: "amber" }); return; }
             const env = project.environment && catalog.environments?.some((e) => e.name === project.environment) ? project.environment : prefs.environment;
-            snapshot = await analyzeProject(project, files, env, (p) => (analyzing = p));
-            history = await listSnapshots(project.id);
-            events = await listEvents(project.id);
+            // Finish the requested snapshot for its project even if the reader moves on.
+            const saved = await analyzeProject(project, files, env, progress => {
+                if (!signal.aborted) analyzing = progress;
+            });
+            if (signal.aborted) return;
+            snapshot = saved;
+            const [updatedHistory, updatedEvents] = await Promise.all([listSnapshots(id), listEvents(id)]);
+            if (signal.aborted) return;
+            history = updatedHistory;
+            events = updatedEvents;
             toast("Snapshot taken", { tone: "emerald" });
-        } catch (e) { toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
-        finally { analyzing = null; }
+        } catch (e) { if (!signal.aborted) toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
+        finally { if (!signal.aborted) analyzing = null; }
     }
     async function togglePublic() {
         try { project = await updateProject(project.id, { is_public: !project.is_public }); toast(project.is_public ? "Public: anyone with the link can read the dashboard, notes and activity" : "Private again"); }
@@ -139,7 +168,17 @@
     async function copyPublicLink() { toast((await copyText(location.origin + href("project_public", { id: project.id }))) ? "Public link copied" : "Could not copy"); }
     function exportJSON() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-snapshot.json`, JSON.stringify({ project: { name: project.name, description: project.description }, snapshot, notes }, null, 2), "application/json"); }
     function exportMarkdown() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-blueprint.md`, blueprintMarkdown(project, snapshot), "text/markdown"); }
-    async function loadCompare(id) { if (!id) { compare = null; return; } try { compare = await getSnapshot(id); } catch (e) { toast(e.message, { tone: "rose" }); } }
+    async function loadCompare(id) {
+        const signal = projectSignal;
+        const request = ++comparisonRequest;
+        compare = null;
+        try {
+            const older = await getSnapshot(id);
+            if (!signal.aborted && request === comparisonRequest) compare = older;
+        } catch (e) {
+            if (!signal.aborted && request === comparisonRequest) toast(e.message, { tone: "rose" });
+        }
+    }
     const diff = $derived(compare && snapshot ? diffSnapshots(compare, snapshot) : null);
 
     function reveal(name) { view = "table"; selected = name; queueMicrotask(() => document.getElementById(`decl-${name}`)?.scrollIntoView({ behavior: "smooth", block: "center" })); }
@@ -186,8 +225,23 @@
         catch (e) { toast(e.code === "23505" ? "Already a member." : e.message, { tone: "rose" }); }
         finally { inviting = false; }
     }
-    async function changeRole(m, newRole) {
-        try { await setMemberRole(project.id, m.email, newRole); members = await listMembers(project.id); } catch (e) { toast(e.message, { tone: "rose" }); }
+    async function changeRole(member, select) {
+        const id = project.id;
+        const requested = select.value;
+        select.value = member.role;
+        select.disabled = true;
+        try {
+            await setMemberRole(id, member.email, requested);
+            const [updatedMembers, updatedEvents] = await Promise.all([listMembers(id), listEvents(id)]);
+            if (project?.id === id) {
+                members = updatedMembers;
+                events = updatedEvents;
+            }
+        } catch (e) {
+            if (project?.id === id) toast(e.message, { tone: "rose" });
+        } finally {
+            select.disabled = false;
+        }
     }
     async function kick(m) {
         if (!confirm(`Remove ${m.email} from the project?`)) return;
@@ -196,7 +250,7 @@
     async function leave() {
         const mine = members.find((m) => m.user_id === me()?.id || m.email === myEmail());
         if (!mine || !confirm("Leave this project? You can be invited again.")) return;
-        try { await removeMember(project.id, mine.email, { left: true }); navigate(href("projects")); toast("You left the project."); }
+        try { await removeMember(project.id, mine.email); navigate(href("projects")); toast("You left the project."); }
         catch (e) { toast(e.message, { tone: "rose" }); }
     }
 
@@ -204,35 +258,57 @@
     let adding = $state(null); // null | {files, chosen: Set, q, newName, loading}
     async function showAddFile() {
         adding = { files: [], chosen: new Set(), q: "", newName: "", loading: true };
-        try { adding.files = (await listFileNames()).filter((f) => !files.some((x) => x.id === f.id)); } catch (e) { toast(e.message, { tone: "rose" }); }
-        adding.loading = false;
+        const dialog = adding;
+        try {
+            const available = await listFileNames();
+            if (adding === dialog) dialog.files = available.filter(f => !files.some(x => x.id === f.id));
+        } catch (e) {
+            if (adding === dialog) toast(e.message, { tone: "rose" });
+        } finally {
+            if (adding === dialog) dialog.loading = false;
+        }
     }
     async function addChosen() {
-        if (!adding?.chosen.size) return;
+        const dialog = adding, target = project;
+        if (!dialog?.chosen.size || dialog.saving) return;
+        dialog.saving = true;
         try {
-            await addProjectFiles(project.id, [...adding.chosen], new Map(adding.files.map((f) => [f.id, f.name])));
-            files = await projectFiles(project.id); events = await listEvents(project.id);
-            toast(`Added ${adding.chosen.size} file${adding.chosen.size === 1 ? "" : "s"}; analyse again to include them.`, { tone: "emerald" });
-            adding = null;
+            const selected = dialog.files.filter(f => dialog.chosen.has(f.id));
+            await addSelectedFiles(target, selected);
+            const [updatedFiles, updatedEvents] = await Promise.all([projectFiles(target.id), listEvents(target.id)]);
+            if (project?.id === target.id) { files = updatedFiles; events = updatedEvents; }
+            toast(`Added ${selected.length} file${selected.length === 1 ? "" : "s"} to ${target.name}.`, { tone: "emerald" });
+            if (adding === dialog) adding = null;
         } catch (e) { toast(e.message, { tone: "rose" }); }
+        finally { dialog.saving = false; }
     }
     async function createInProject(event) {
         event?.preventDefault();
-        const name = adding?.newName.trim();
-        if (!name) return;
+        const dialog = adding, target = project;
+        const name = dialog?.newName.trim();
+        if (!name || dialog.saving) return;
+        dialog.saving = true;
         try {
-            const env = project.environment && catalog.environments?.some((e) => e.name === project.environment) ? project.environment : prefs.environment;
+            const env = target.environment && catalog.environments?.some((e) => e.name === target.environment) ? target.environment : prefs.environment;
             const header = catalog.environments?.find((e) => e.name === env)?.imports ?? "import Mathlib";
-            const f = await createFile({ name: name.endsWith(".lean") ? name : `${name}.lean`, content: `${header}\n\n`, environment: env });
-            await addProjectFiles(project.id, [f.id], new Map([[f.id, f.name]]));
-            adding = null;
-            navigate(href("file", { id: f.id }) + `?project=${project.id}`);
+            const path = name.endsWith(".lean") ? name : `${name}.lean`;
+            const content = `${header}\n\n`;
+            const f = target.repo_ready ? await createProjectFile(target.id, path, content)
+                : await createAttachedFile(target.id, { name: path, content, environment: env });
+            if (adding === dialog) { adding = null; navigate(href("file", { id: f.id }) + `?project=${target.id}`); }
         } catch (e) { toast(e.message, { tone: "rose" }); }
+        finally { dialog.saving = false; }
     }
     async function detach(f) {
-        if (!confirm(`Remove ${f.name} from the project? The file itself stays in its owner's files.`)) return;
-        try { await removeProjectFile(project.id, f.id, f.name); files = files.filter((x) => x.id !== f.id); events = await listEvents(project.id); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const id = project.id;
+        const detail = f.repo ? "Earlier versions remain in the project history." : "The file itself stays in its owner's files.";
+        if (!confirm(`Remove ${f.name} from the project? ${detail}`)) return;
+        try {
+            if (f.repo) await deleteFile(f.id, f.repo.head);
+            else await removeProjectFile(id, f.id, f.name);
+            const updatedEvents = await listEvents(id);
+            if (project?.id === id) { files = files.filter(x => x.id !== f.id); events = updatedEvents; }
+        } catch (e) { toast(e.message, { tone: "rose" }); }
     }
     function statusOf(fileName) {
         const c = summary?.by_file?.[fileName];
@@ -326,7 +402,16 @@
                         <div><dt class="text-rose-300">errors</dt><dd class="font-mono text-base text-white">{summary.errors}</dd></div>
                         <div><dt class="text-sky-300">claimed</dt><dd class="font-mono text-base text-white">{claimsByDecl.size}</dd></div>
                     </dl>
-                    {#if summary.problems?.length}<p class="mt-3 text-xs text-amber-300">{summary.problems.length} file(s) could not be fully analysed: {summary.problems.map((p) => `${p.file} (${p.step})`).join(", ")}.</p>{/if}
+                    {#if summary.problems?.length}
+                        <details class="mt-3 text-xs text-amber-300">
+                            <summary class={focus}>{plural(summary.problems.length, "analysis problem")}</summary>
+                            <ul class="mt-1.5 space-y-1">
+                                {#each summary.problems as problem}
+                                    <li><span class="font-mono">{problem.file}</span> ({problem.step}){#if problem.message} · {problem.message}{/if}</li>
+                                {/each}
+                            </ul>
+                        </details>
+                    {/if}
                 </div>
                 <div class="{card} p-4">
                     <h2 class="text-sm font-semibold text-white">People</h2>
@@ -492,7 +577,7 @@
                                 <tr>
                                     <td class="{td} py-2"><span class="inline-flex items-center gap-2"><span class="inline-flex size-6 items-center justify-center rounded-full bg-white/10 font-mono text-[10px] text-zinc-200" aria-hidden="true">{initials(m.email)}</span>{who(m.email)}{#if !m.user_id}<span class={badge("amber")} title="Has not signed in with this email yet">pending</span>{/if}</span></td>
                                     <td class="{td} py-2">
-                                        {#if isOwner && !publicView}<select value={m.role} onchange={(e) => changeRole(m, e.currentTarget.value)} class="{selectClass} w-auto text-xs" aria-label="Role of {m.email}"><option value="editor">editor</option><option value="viewer">viewer</option></select>
+                                        {#if isOwner && !publicView}<select value={m.role} onchange={(e) => changeRole(m, e.currentTarget)} class="{selectClass} w-auto text-xs" aria-label="Role of {m.email}"><option value="editor">editor</option><option value="viewer">viewer</option></select>
                                         {:else}<span class={badge(m.role === "editor" ? "sky" : "zinc")}>{m.role}</span>{/if}
                                     </td>
                                     <td class="{td} py-2 text-xs text-zinc-500" title={when(m.created_at)}>{ago(m.created_at)}</td>
@@ -576,8 +661,8 @@
     <Modal title="Add a file to {project?.name}" onclose={() => (adding = null)}>
         <form onsubmit={createInProject} class="rounded-md border border-white/10 p-3">
             <label for="new-project-file" class="block text-sm font-medium text-zinc-200">New file in this project</label>
-            <p class="mt-0.5 text-xs text-zinc-500">Created in your files with the environment's default header, attached here, and opened in the workbench.</p>
-            <div class="mt-2 flex gap-2"><input id="new-project-file" type="text" bind:value={adding.newName} placeholder="Basic/Defs.lean" class="{inputClass} font-mono" /><button type="submit" disabled={!adding.newName.trim()} class={primary}>Create</button></div>
+            <p class="mt-0.5 text-xs text-zinc-500">{project.repo_ready ? "Saved to the project repository" : "Saved to your files and attached here"} with the environment's default header, then opened in the workbench.</p>
+            <div class="mt-2 flex gap-2"><input id="new-project-file" type="text" bind:value={adding.newName} placeholder="Basic/Defs.lean" class="{inputClass} font-mono" /><button type="submit" disabled={adding.saving || !adding.newName.trim()} class={primary}>Create</button></div>
         </form>
         <div class="mt-4">
             <div class="flex items-center justify-between"><p class="text-sm font-medium text-zinc-200">From your saved files</p><input type="search" bind:value={adding.q} placeholder="Filter" class="{inputClass} w-40" aria-label="Filter files" /></div>
@@ -593,7 +678,7 @@
                         {/each}
                     </ul>
                 {/if}
-                <div class="mt-3 flex justify-end gap-2"><button type="button" onclick={() => (adding = null)} class={btn}>Cancel</button><button type="button" onclick={addChosen} disabled={!adding.chosen.size} class={primary}>Add {adding.chosen.size || ""} file{adding.chosen.size === 1 ? "" : "s"}</button></div>
+                <div class="mt-3 flex justify-end gap-2"><button type="button" onclick={() => (adding = null)} class={btn}>Cancel</button><button type="button" onclick={addChosen} disabled={adding.saving || !adding.chosen.size} class={primary}>Add {adding.chosen.size || ""} file{adding.chosen.size === 1 ? "" : "s"}</button></div>
             {/if}
         </div>
     </Modal>

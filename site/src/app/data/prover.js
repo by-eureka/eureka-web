@@ -41,8 +41,9 @@ export function watchProverStatus(onchange) {
 //   sandboxes: "tapis" = a TACC pod per proof agent, "local" = a container per agent on our server
 export const SERVICE_KEY = "shared";
 export function proverState(status, now = Date.now()) {
-    if (!status) return { kind: "unknown", label: "Prover status unknown", detail: "The prover has not reported yet." };
-    const age = now - new Date(status.worker_alive_at ?? status.checked_at).getTime();
+    const heartbeat = Date.parse(status?.worker_alive_at ?? status?.checked_at);
+    if (!Number.isFinite(heartbeat)) return { kind: "unknown", label: "Prover status unknown", detail: "No worker heartbeat is available." };
+    const age = now - heartbeat;
     if (age > 5 * 60 * 1000) return { kind: "down", label: "Prover worker not running", detail: `Last heard from ${Math.round(age / 60000)} min ago.` };
     const sandboxes = status.pool === "local" ? "on our server" : status.pool === "tapis" ? "TACC pods, one per agent" : "";
     const fallback = status.pool === "local";
@@ -56,11 +57,11 @@ export function proverState(status, now = Date.now()) {
     return { ...common, kind: "own", label: "Prover online", detail: status.serving_detail || "Eureka provides no model of its own right now." };
 }
 
-// What this account has used of the model the service provides (finished jobs; RLS limits to own jobs).
+// Finished and in-flight usage across this account's jobs, under the jobs table's read policies.
 export async function getServiceSpend() {
-    const { data, error } = await db.from("jobs").select("cost_usd").eq("provider", SERVICE_KEY).not("cost_usd", "is", null);
+    const { data, error } = await db.rpc("shared_model_spend");
     if (error) throw error;
-    return (data ?? []).reduce((n, r) => n + (Number(r.cost_usd) || 0), 0);
+    return Number(data);
 }
 
 const KEY_COLUMNS = "user_id, provider, gateway, base_url, model, key_hint, spend_limit_usd, use_when, price_input, price_cached, price_output, checked_at, check_error, spent_usd, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, jobs_run, last_used_at, last_error, created_at, updated_at";
@@ -104,7 +105,7 @@ export async function saveModelKey({ gateway, baseUrl, model, apiKey, spendLimit
     const name = (model ?? "").trim();
     if (!name || /\s/.test(name) || name.length > 200) throw new Error("Give the model's id exactly as the gateway lists it (no spaces).");
     const limit = Number(spendLimit);
-    if (!(limit > 0 && limit <= 1000)) throw new Error("Set a spend limit between $0.01 and $1000.");
+    if (!(limit >= 0.01 && limit <= 1000)) throw new Error("Set a spend limit between $0.01 and $1000.");
     if (!["offline", "always"].includes(useWhen)) throw new Error("Choose when your model is used.");
     const key = (apiKey ?? "").trim();
     if (!existing && key.length < 20) throw new Error("Paste your API key for this gateway.");

@@ -1,0 +1,12 @@
+[run]
+branch = True
+relative_files = True
+source = .
+omit =
+    tests/*
+    site/*
+
+[report]
+include_namespace_packages = True
+precision = 2
+show_missing = True

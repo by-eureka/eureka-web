@@ -14,6 +14,22 @@ example : 1 + 1 = 2 := by decide
 
 A file containing `sorry` can elaborate while still containing unfinished declarations. To check a proposed solution against a separate statement, use the Engine proof verification tool. [Engine tool guides](https://by-eureka.org/app/docs) · [Your tool runs](https://by-eureka.org/app/runs)
 
+To check a project, open it in the workbench and choose **Tools → Check all files**. Each file uses the edits that were open when you started the check, including changes to modules it imports. Open **Problems** to see failures grouped by file. **Cancel** stops the remaining checks.
+
+## Start a project from saved files
+
+Open **Projects → New project**, enter a name and select the saved files to include. Use the arrows to set their order, then choose **Create**. Open the project’s **+ file** link to manage its files. [Projects](https://by-eureka.org/app/projects)
+
+If a selected file was deleted, clear its checkbox and submit again. If Git setup is interrupted, choose **Retry Git setup**. After reopening the page, choose **Set up Git** on the saved project to finish its first version.
+
+## Compare proof progress
+
+Open a project and choose **Analyze now** to save its declarations and proof status. After editing and saving a proof, choose **Analyze again**. Under **Snapshots**, choose **compare** beside the earlier version to see which theorems changed. You can leave the project page while the analysis runs in the open workbench.
+
+Choose **Graph** to follow a declaration to the proofs that use it. **Blueprint .md** exports the current declarations and dependencies. **Snapshot .json** includes their saved source locations and diagnostics.
+
+Local imports use the saved Lean files in the project. If a file could not be analysed, expand **analysis problems** under **Theorems** to see the file and the reason.
+
 ## Submit a prover job
 
 1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.
@@ -38,13 +54,21 @@ theorem add_zero_demo (n : Nat) : n + 0 = n := by sorry
 
 **Verified** means the independent verifier accepted the submitted candidate against the supplied statements. **Reported** means there is a report, draft or inconclusive result to inspect. **Failed** and **Cancelled** jobs can still have a saved candidate. Check its status before reusing it. [Your proofs](https://by-eureka.org/app/proofs)
 
+Under **Lean files**, select a version to see the source at that edit. When Lean checked the file before its next edit in the same attempt, the version shows the error count. Choose **Show the file as it stands** to return to the delivered result.
+
+In a proof timeline, expand a Lean check to read its commands and diagnostics. A dot marks a response without a Lean verdict. A shortened preview keeps the verdict that Beam returned.
+
 ## Review project changes
 
-Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. If someone edited the same file after you opened it, reload and reconcile the changes before saving.
+Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. You can switch tabs while a save finishes. Further edits stay in their own tab as an unsaved draft. If someone edited the same file after you opened it, reload and reconcile the changes before saving.
+
+To share one proof separately, choose **File → Save a copy…**. The personal copy starts private. **Make public** lets other signed-in TACC users read the saved copy. **Make private** revokes that public access. Files in a Git project follow the project’s sharing settings.
 
 Select a declaration, passage or file and choose **Ask Eureka** in the workbench. The job starts from the project revision you saw. Its edits go to a thread branch. Open **Review** to compare the suggestion with the current project, inspect any changed statement, and choose which changes to accept. Accepting writes a new commit. If the project owner enables automatic acceptance, qualifying verified proofs and golfs can be committed when the affected files still match.
 
-For a paper, add it under **Sources**, select a passage and choose **Formalize this**. Check that the proposed statement expresses the passage before accepting it. Project history lets you inspect earlier versions and restore one as a new commit.
+For a paper, add it under **Sources**, select a passage and choose **Formalize this**. The dialog shows the selected source blocks. If someone edits the passage before you send it, reload the source and select it again. Check that the proposed statement expresses the passage before accepting it. Under **Sources**, select a linked declaration to open its line in the Lean file. A partial acceptance links only new declarations in the changes you kept.
+
+Open **Versions** to inspect Git history. The file checkbox narrows the list to commits that changed the selected file. **Restore this version** restores the whole project as a new commit. If someone saves first, Eureka refreshes the history so you can review the new revision before retrying.
 
 ## Get help
 

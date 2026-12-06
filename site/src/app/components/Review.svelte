@@ -14,7 +14,9 @@
     let { project, request = null, files: given = null, title = "", readonly = false, onclose, ondone } = $props();
     let loading = $state(true);
     let error = $state("");
-    let files = $state([]); // [{path, before, after, moved, decided: text | undefined, pending}]
+    let reviewedHead = null;
+    let generation = 0;
+    let files = $state([]); // A decision can be text, null for an absent file, or undefined before review.
     let index = $state(0);
     let host = $state(null);
     let working = $state(false);
@@ -25,51 +27,78 @@
     const movedFiles = $derived(files.filter((f) => f.moved));
 
     async function load() {
+        const ticket = ++generation;
+        error = "";
+        loading = true;
+        index = 0;
+        diff?.destroy(); diff = null;
         try {
-            if (given) files = given.map((f) => ({ ...f }));
-            else { const r = await suggestionOf(project.id, request.id); files = r.files.filter((f) => !f.binary).map((f) => ({ ...f })); }
+            const result = given ? { files: given, head: null } : await suggestionOf(project.id, request.id);
+            if (ticket !== generation) return;
+            reviewedHead = result.head;
+            const visible = given ? result.files : result.files.filter((f) => !f.binary);
+            files = visible.map((f) => ({ ...f }));
             loading = false;
             await tick();
-            mount();
-        } catch (e) { error = e.message || String(e); loading = false; }
+            if (ticket === generation) await mount(ticket);
+        } catch (e) { if (ticket === generation) { error = e.message || String(e); loading = false; } }
     }
-    function keep() { if (diff && current) { current.decided = diff.text(); current.pending = diff.pending(); } }
-    async function mount() {
+    function keep() {
+        if (!diff || !current) return;
+        const text = diff.text();
+        // CodeMirror represents both an absent file and an empty file as an empty document.
+        current.decided = text === "" && (current.after === null || (current.before === null && current.after !== "")) ? null : text;
+    }
+    async function mount(ticket) {
         diff?.destroy(); diff = null;
         if (!host || !current) return;
         const { createDiff } = await import("../editor/diff.js");
+        if (ticket !== generation) return;
         host.replaceChildren();
-        // Against main as it is now; a file the user changed meanwhile shows their text as the base.
-        diff = createDiff({ parent: host, before: current.before ?? "", after: current.decided ?? current.after ?? "", decide: !readonly, isLean: current.path.endsWith(".lean"), onChange: keep });
+        diff = createDiff({ parent: host, before: current.before ?? "", after: finalOf(current) ?? "",
+            decide: !readonly, isLean: current.path.endsWith(".lean"), onChange: keep });
     }
-    async function show(i) { keep(); index = i; await tick(); mount(); }
-    const finalOf = (f) => (f.decided ?? f.after);
+    async function show(i) {
+        keep();
+        diff?.destroy(); diff = null;
+        const ticket = ++generation;
+        index = i;
+        await tick();
+        if (ticket === generation) await mount(ticket);
+    }
+    const finalOf = (f) => f.decided === undefined ? f.after : f.decided;
     const untouched = (f) => finalOf(f) === f.after;
 
     async function accept(all) {
+        const done = ondone;
         keep();
         working = true;
         try {
-            const out = {};
+            const changes = [];
             for (const f of files) {
                 const text = all ? f.after : finalOf(f);
-                if (text !== f.before) out[f.path] = text;   // null deletes the file
+                if (text !== f.before) changes.push({ path: f.path, before: f.before, after: text });
             }
-            if (!Object.keys(out).length) { await resolveRequest(project.id, request.id, "reject"); toast("Nothing was kept; the suggestion is turned down.", { timeout: 3000 }); ondone?.("rejected"); return; }
+            if (!changes.length) { await resolveRequest(project.id, request.id, "reject"); toast("Nothing was kept; the suggestion is turned down.", { timeout: 3000 }); done?.("rejected"); return; }
             const whole = all || files.every(untouched);
-            const r = await resolveRequest(project.id, request.id, "accept", { files: out, whole });
+            const out = Object.fromEntries(changes.map(f => [f.path, f.after]));
+            const r = await resolveRequest(project.id, request.id, "accept", { files: out, whole, base: reviewedHead });
             toast(whole ? "Accepted. It is in your project now." : "The changes you kept are in your project now.", { tone: "emerald", timeout: 3000 });
-            ondone?.("accepted", r);
-        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+            done?.("accepted", r, changes);
+        } catch (e) {
+            if (e.status === 409) error = e.message;
+            else toast(e.message || String(e), { tone: "rose" });
+        }
         finally { working = false; }
     }
     async function reject() {
+        const done = ondone;
         working = true;
-        try { await resolveRequest(project.id, request.id, "reject"); toast("Turned down. Nothing in your project changed.", { timeout: 2500 }); ondone?.("rejected"); }
+        try { await resolveRequest(project.id, request.id, "reject"); toast("Turned down. Nothing in your project changed.", { timeout: 2500 }); done?.("rejected"); }
         catch (e) { toast(e.message || String(e), { tone: "rose" }); }
         finally { working = false; }
     }
-    onMount(() => { load(); return () => diff?.destroy(); });
+    onMount(() => { load(); return () => { generation++; diff?.destroy(); }; });
 </script>
 
 <div class="flex h-full min-h-0 flex-col bg-ink" role="region" aria-label="Review">
@@ -78,7 +107,7 @@
         {#if trust}<span class={badge(trust.tone)} title={trust.text}>{trust.label}</span>{/if}
         <span class="text-xs text-zinc-500">{files.length} file{files.length === 1 ? "" : "s"} changed</span>
         <span class="ml-auto flex items-center gap-1.5">
-            {#if !readonly && request && !loading && files.length}
+            {#if !readonly && request && !loading && !error && files.length}
                 <button type="button" onclick={reject} disabled={working} class={danger}>Turn down</button>
                 <button type="button" onclick={() => accept(false)} disabled={working} class={btn} title="Commit the changes you left in place; the ones you rejected stay as they were">Keep what I left</button>
                 <button type="button" onclick={() => accept(true)} disabled={working} class={primary}>Accept all</button>
@@ -95,7 +124,7 @@
     {#if loading}
         <div class="p-4"><div class="wb-skeleton h-40"></div></div>
     {:else if error}
-        <p class="p-4 text-sm text-rose-300" role="alert">{error}</p>
+        <div class="p-4"><p class="text-sm text-rose-300" role="alert">{error}</p><button type="button" class={btn} onclick={load}>Reload review</button></div>
     {:else if !files.length}
         <p class="p-4 text-sm text-zinc-400">{request?.result_commit ? "This run left the project's files as they are now." : "No file was changed."}</p>
     {:else}

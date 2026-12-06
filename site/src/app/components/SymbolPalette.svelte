@@ -4,7 +4,7 @@
     import { palette } from "../editor/palette.js";
     import { focus, small } from "../lib/styles.js";
 
-    let { oninsert, onclose } = $props();
+    let { oninsert, onclose, readOnly = false } = $props();
     let group = $state(palette[0].title);
     const current = $derived(palette.find((g) => g.title === group) ?? palette[0]);
 </script>
@@ -19,7 +19,7 @@
     </div>
     <div class="flex flex-wrap gap-1 p-2" role="tabpanel">
         {#each current.items as { symbol, abbreviation } (symbol)}
-            <button type="button" onclick={() => oninsert(symbol)} title={abbreviation ? `\\${abbreviation}` : symbol}
+            <button type="button" disabled={readOnly} onclick={() => oninsert(symbol)} title={abbreviation ? `\\${abbreviation}` : symbol}
                 aria-label="Insert {symbol}{abbreviation ? `, abbreviation \\${abbreviation}` : ''}"
                 class="group flex h-9 min-w-9 flex-col items-center justify-center rounded-md border border-white/10 px-1 font-mono text-zinc-100 transition hover:border-white/25 hover:bg-white/[0.06] {focus}">
                 <span class="text-base leading-none">{symbol}</span>

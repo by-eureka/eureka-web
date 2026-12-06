@@ -2,8 +2,8 @@
     // {errors, warnings, infos} as a list: errors red, warnings amber, infos
     // muted. Messages with a position become buttons when `onjump` is given
     // (the workbench jumps the editor there).
-    import { parseMessage, summary } from "../lib/messages.js";
-    let { title, messages, mono = false, onjump = null, offset = 0 } = $props();
+    import { parseMessage, summary, toEditor } from "../lib/messages.js";
+    let { title, messages, mono = false, onjump = null, offset = 0, sourceLineCount = Infinity } = $props();
 
     const LEVELS = [
         { key: "errors", label: "error", tone: "border-rose-400/30 bg-rose-400/[0.06] text-rose-200", dot: "bg-rose-400" },
@@ -24,14 +24,15 @@
             {#each LEVELS as level}
                 {#each messages?.[level.key] ?? [] as text}
                     {@const parsed = parseMessage(text, level.label)}
+                    {@const position = toEditor(parsed, offset, sourceLineCount)}
                     <li class="rounded-md border px-2.5 py-1.5 text-sm {level.tone}">
                         <span class="sr-only">{level.label}: </span>
-                        {#if parsed.line != null && onjump}
-                            <button type="button" onclick={() => onjump(parsed.line - offset, parsed.col)} class="mb-0.5 inline-flex items-center gap-1 rounded font-mono text-[11px] text-zinc-400 hover:text-white">
-                                <span class="size-1.5 rounded-full {level.dot}" aria-hidden="true"></span>line {parsed.line - offset}:{parsed.col}
+                        {#if position.line != null && onjump}
+                            <button type="button" onclick={() => onjump(position.line, position.col)} class="mb-0.5 inline-flex items-center gap-1 rounded font-mono text-[11px] text-zinc-400 hover:text-white">
+                                <span class="size-1.5 rounded-full {level.dot}" aria-hidden="true"></span>line {position.line}:{position.col}
                             </button>
                         {:else if parsed.line != null}
-                            <span class="mb-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-zinc-500"><span class="size-1.5 rounded-full {level.dot}" aria-hidden="true"></span>line {parsed.line}:{parsed.col}</span>
+                            <span class="mb-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-zinc-500"><span class="size-1.5 rounded-full {level.dot}" aria-hidden="true"></span>{position.outside ? "processed line" : "line"} {position.line ?? parsed.line}:{parsed.col}</span>
                         {/if}
                         <pre class="whitespace-pre-wrap {mono ? 'font-mono text-xs leading-5' : 'font-sans text-[13px] leading-5'}">{parsed.line != null ? (/:\s*$/.test(parsed.text) ? summary(parsed.text) : parsed.text) : String(text).trimEnd()}</pre>
                     </li>

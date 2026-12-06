@@ -2,14 +2,16 @@
     // Proofs: the ledger. A: proofs verified by you (verify_proof runs with
     // okay = true), grouped by statement fingerprint. B: theorems proved by
     // Eureka (the jobs table). C: counts.
+    import { untrack } from "svelte";
     import LeanEditor from "../editor/LeanEditor.svelte";
+    import { lineOffset } from "../lib/messages.js";
     import Results from "../components/Results.svelte";
     import Modal from "../components/Modal.svelte";
     import EmptyState from "../components/EmptyState.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
     import EnvName from "../components/EnvName.svelte";
-    import { auth, handoff, catalog, loadCatalog, prefs } from "../lib/stores.svelte.js";
-    import { verifiedProofs, proofCounts } from "../data/runs.js";
+    import { auth, handoff, loadCatalog, prefs } from "../lib/stores.svelte.js";
+    import { completeRunRequest, verifiedProofs, proofCounts } from "../data/runs.js";
     import { listJobs, jobElapsed, jobTitle, jobStatus } from "../data/jobs.js";
     import { workflowOf } from "../../lib/lean.js";
     import { href, navigate } from "../lib/router.js";
@@ -22,16 +24,33 @@
     let error = $state("");
     let detail = $state(null); // a verified run
     let jobDetail = $state(null);
-    let started = false;
+    const accountId = $derived(auth.session?.user.id);
+    $effect(() => {
+        const id = accountId;
+        proofs = null;
+        jobs = null;
+        counts = null;
+        detail = null;
+        jobDetail = null;
+        error = "";
+        if (!id) return;
+        let current = true;
+        untrack(() => loadCatalog());
+        load();
+        return () => { current = false; };
 
-    async function load() {
-        try {
-            const [p, j, c] = await Promise.all([verifiedProofs(), listJobs(), proofCounts()]);
-            for (const run of p) run.fp = await fingerprint(run.request?.formal_statement ?? "");
-            proofs = p; jobs = j; counts = c;
-        } catch (e) { error = e.message || String(e); proofs = proofs ?? []; jobs = jobs ?? []; }
-    }
-    $effect(() => { if (auth.session && !started) { started = true; load(); loadCatalog(); } });
+        async function load() {
+            const [p, j, c] = await Promise.allSettled([
+                verifiedProofs().then(rows => Promise.all(rows.map(async r => ({ ...r, fp: await fingerprint(r.request?.formal_statement ?? "") })))),
+                listJobs(), proofCounts(),
+            ]);
+            if (!current) return;
+            proofs = p.status === "fulfilled" ? p.value : [];
+            jobs = j.status === "fulfilled" ? j.value : [];
+            counts = c.status === "fulfilled" ? c.value : null;
+            error = [...new Set([p, j, c].filter(r => r.status === "rejected").map(r => r.reason?.message || String(r.reason)))].join(" · ");
+        }
+    });
 
     // Group by fingerprint: first (newest) run per statement, with the count.
     const groups = $derived.by(() => {
@@ -47,11 +66,20 @@
     const weekAgo = Date.now() - 7 * 86400000;
     const distinctWeek = $derived(new Set((proofs ?? []).filter((r) => new Date(r.created_at).getTime() > weekAgo).map((r) => r.fp)).size);
 
-    function verifyAgain(statement, content, environment) {
-        handoff.request = { tool: "verify_proof", body: { formal_statement: statement, content, environment: catalog.environments?.some((e) => e.name === environment) ? environment : prefs.environment } };
+    function canReplayJob(job) {
+        return job.proof && !job.spec?.files && !(job.result_files?.length > 1) && job.workflow !== "disprove";
+    }
+
+    function verifyJob(job) {
+        const version = job.harness?.match(/\bLean\s+(\d+\.\d+\.\d+(?:-rc\d+)?)/i)?.[1];
+        const environment = version ? `lean-${version}` : job.harness ? prefs.environment : "lean-4.33.0";
+        verifyAgain({ formal_statement: job.lean, content: job.proof }, environment);
+    }
+
+    function verifyAgain(request, environment) {
+        handoff.request = { tool: "verify_proof", body: { ...request, environment: environment || request.environment || prefs.environment } };
         navigate(href("workbench"));
     }
-    const JOB_TONE = { verified: "emerald", failed: "rose", running: "sky", queued: "zinc" };
 </script>
 
 <div class="mx-auto max-w-screen-2xl px-4 py-5 sm:px-6">
@@ -125,7 +153,7 @@
                                     <td class="{td} py-1.5 text-right whitespace-nowrap">
                                         <button type="button" onclick={() => (jobDetail = j)} class={small}>{j.proof ? "Proof" : "Details"}</button>
                                         <a href={href("job", { id: j.id })} class={small}>Trace</a>
-                                        {#if j.proof && !j.spec?.files && j.workflow !== "disprove"}<button type="button" onclick={() => verifyAgain(j.lean, j.proof, /4\.33/.test(j.harness ?? "4.33") ? "lean-4.33.0" : "lean-4.35.0")} class={small}>Verify again</button>{/if}
+                                        {#if canReplayJob(j)}<button type="button" onclick={() => verifyJob(j)} class={small}>Verify again</button>{/if}
                                     </td>
                                 </tr>
                             {/each}
@@ -141,24 +169,26 @@
     <Modal title="Verified proof · {detail.fp.slice(0, 10)}" onclose={() => (detail = null)} wide>
         <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
             <span class={badge("emerald")}>✓ okay</span><EnvName name={detail.environment} /><span>{when(detail.created_at)}</span><span>{ms(detail.duration_ms)}</span>
-            <span class="ml-auto flex gap-2"><a href={href("run", { id: detail.id })} class={btn}>Run details</a><button type="button" onclick={() => verifyAgain(detail.request.formal_statement, detail.request.content, detail.environment)} class={primary}>Verify again in workbench</button></span>
+            <span class="ml-auto flex gap-2"><a href={href("run", { id: detail.id })} class={btn}>Run details</a><button type="button" onclick={() => verifyAgain(detail.request, detail.environment)} class={primary} disabled={!completeRunRequest(detail)}>Verify again in workbench</button></span>
         </div>
+        {#if !completeRunRequest(detail)}<p class="mt-2 text-sm text-zinc-400">The saved request is incomplete. Open Run details to inspect it.</p>{/if}
         <div class="mt-3 grid gap-3 lg:grid-cols-2">
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">formal_statement</p><div class="h-72"><LeanEditor value={detail.request.formal_statement ?? ""} readOnly minHeight="18rem" /></div></div>
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">content (the proof)</p><div class="h-72"><LeanEditor value={detail.request.content ?? ""} readOnly minHeight="18rem" /></div></div>
         </div>
-        <div class="mt-3"><Results phase="done" result={detail.response} tool="verify_proof" /></div>
+        <div class="mt-3"><Results phase="done" result={detail.response} tool="verify_proof" offset={lineOffset(detail.request.content, detail.response?.content)} sourceLineCount={detail.request.content?.split("\n").length ?? Infinity} /></div>
     </Modal>
 {/if}
 
 {#if jobDetail}
     <Modal title="Eureka job · {jobTitle(jobDetail)}" onclose={() => (jobDetail = null)} wide>
         <div class="flex flex-wrap items-center gap-2 text-xs text-zinc-500"><span class={badge(jobStatus(jobDetail).tone)}>{jobStatus(jobDetail).label}</span><span>submitted {when(jobDetail.created_at)}</span>{#if jobDetail.finished_at}<span>finished {when(jobDetail.finished_at)}</span>{/if}
-            {#if jobDetail.proof && !jobDetail.spec?.files && jobDetail.workflow !== "disprove"}<button type="button" onclick={() => verifyAgain(jobDetail.lean, jobDetail.proof, /4\.33/.test(jobDetail.harness ?? "4.33") ? "lean-4.33.0" : "lean-4.35.0")} class="ml-auto {primary}">Verify again in workbench</button>{/if}</div>
+            {#if canReplayJob(jobDetail)}<button type="button" onclick={() => verifyJob(jobDetail)} class="ml-auto {primary}">Verify again in workbench</button>{/if}</div>
+        {#if jobDetail.result_files?.length > 1}<a href={href("job", { id: jobDetail.id })} class={btn}>Open all {jobDetail.result_files.length} verified files</a>{/if}
         <div class="mt-3 grid gap-3 lg:grid-cols-2">
             <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">statement (as submitted)</p><div class="h-80"><LeanEditor value={jobDetail.lean} readOnly minHeight="20rem" /></div></div>
             {#if jobDetail.proof}
-                <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">Solution.lean (verified)</p><div class="h-80"><LeanEditor value={jobDetail.proof} readOnly minHeight="20rem" /></div></div>
+                <div class="rounded-lg border border-white/10"><p class="border-b border-white/5 px-3 py-1.5 font-mono text-xs text-zinc-500">{jobDetail.result_files?.[0]?.path || "Solution.lean"} (verified)</p><div class="h-80"><LeanEditor value={jobDetail.proof} readOnly minHeight="20rem" /></div></div>
             {:else if jobDetail.log}
                 <CodeBlock code={jobDetail.log} label="harness log (tail)" tall />
             {:else}

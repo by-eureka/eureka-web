@@ -1,0 +1,165 @@
+name: Packaged Beam with the Web worker and VS Code
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+  schedule:
+    - cron: '33 6 * * 3'
+
+permissions:
+  contents: read
+
+jobs:
+  project-files:
+    name: Signed-in workbench with Git and Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install the disposable database and Chromium
+        working-directory: site
+        run: |
+          bash ../tests/integration/install-supabase-ci.sh
+          npm ci
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Page and export run history, then create, rename, save and restore project files
+        run: python3 tests/integration/signed_in.py --project-files
+
+  queue:
+    name: Worker queue against Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Install the local Supabase test runner
+        run: bash tests/integration/install-supabase-ci.sh
+      - name: Check queue order, cancellation and competing worker processes
+        run: python3 tests/integration/worker_queue.py -v
+
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      recovery: ${{ steps.proofs.outputs.artifact-id }}
+    env:
+      HARNESS_IMAGE: debganguly/lean-beam@sha256:6ee47f108562f2d919ba669ad6eb24ad065c5a3d05a1b164a5832798be7d65a8
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: web
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '92b2feced66611b68fd2317841158bf8f394098f' }}
+          submodules: true
+          path: controller
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka-vscode
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'e55e4b533486608df879740a1ab406dca5caaa4a' }}
+          path: extension
+          persist-credentials: false
+      - name: Prepare the disposable Linux runner
+        run: |
+          git -C controller rev-parse HEAD
+          git -C extension rev-parse HEAD
+          echo "HARNESS_PACKAGES=$RUNNER_TEMP/lean-packages" >> "$GITHUB_ENV"
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y bubblewrap elan libgmp-dev
+          bash extension/scripts/ci-bubblewrap.sh
+          systemd-run --user --wait --pipe --quiet true
+      - name: Build the controller and install its verification toolchain
+        working-directory: controller
+        run: |
+          elan toolchain install "$(cat examples/simple/lean-toolchain)"
+          cargo build --locked --manifest-path harness/Cargo.toml
+      - name: Resolve the portal's submitted theorem names with the harness compiler
+        working-directory: web
+        run: python3 tests/contracts/harness_jobs_contract.py ../controller --check-lean
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Compile the extension
+        working-directory: extension
+        run: |
+          npm ci
+          npm run compile
+      - name: Extract the matching Mathlib packages from the published image
+        run: |
+          docker pull "$HARNESS_IMAGE"
+          expected=$(jq -er '.packages[] | select(.name == "mathlib") | .rev' controller/examples/simple/lake-manifest.json)
+          actual=$(docker image inspect --format '{{index .Config.Labels "dev.lean.mathlib.revision"}}' "$HARNESS_IMAGE")
+          test "$actual" = "$expected"
+          container=$(docker create "$HARNESS_IMAGE")
+          trap 'docker rm "$container" >/dev/null' EXIT
+          mkdir "$HARNESS_PACKAGES"
+          docker cp "$container:/opt/beam-project/.lake/packages/." "$HARNESS_PACKAGES/"
+      - name: Compare the Web and VS Code views of verified, reported and rejected runs
+        working-directory: web
+        run: |
+          python3 -m venv "$RUNNER_TEMP/contracts"
+          "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
+          "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
+      - name: Keep the published proofs for the portal test
+        id: proofs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: published-proof-fixtures
+          path: ${{ runner.temp }}/recovery
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Install the disposable database and headless browser
+        working-directory: web/site
+        run: |
+          bash ../tests/integration/install-supabase-ci.sh
+          npm ci
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Submit a new job through the portal and verify both modules through Lean
+        working-directory: web
+        run: "$RUNNER_TEMP/contracts/bin/python tests/integration/queued_proof.py ../controller"
+      - name: Verify a Mathlib proof using the read-only packages from the published image
+        working-directory: controller
+        run: '"$RUNNER_TEMP/contracts/bin/python" harness/tests/lifecycle.py -v Lifecycle.test_mathlib_imports_work_from_readonly_packages'
+
+  signed-in-delivery:
+    needs: run
+    if: ${{ !cancelled() && needs.run.outputs.recovery != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: published-proof-fixtures
+          path: ${{ runner.temp }}/recovery
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install the local Supabase test runner
+        run: bash tests/integration/install-supabase-ci.sh
+      - name: Install the portal and Chromium
+        working-directory: site
+        run: |
+          npm ci
+          npx --no-install playwright install --with-deps chromium
+      - name: Read the recovered controller proofs through a signed-in account
+        run: |
+          python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery" \
+            --probe-trace "$RUNNER_TEMP/recovery/multi-file/launch/run/trace.jsonl"

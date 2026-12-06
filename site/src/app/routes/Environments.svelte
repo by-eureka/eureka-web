@@ -12,18 +12,23 @@
     let status = $state(null);
     let full = $state(null); // /v1/catalog: every environment, with `available` and `validated`
     let error = $state("");
-    let timer;
+    let lastPoll = 0;
 
     async function refresh() {
-        try { status = await getJSON("/v1/status"); error = ""; }
-        catch (e) { error = e.message || String(e); }
+        const poll = ++lastPoll;
+        try {
+            const next = await getJSON("/v1/status");
+            if (poll === lastPoll) { status = next; error = ""; }
+        } catch (e) {
+            if (poll === lastPoll) { status = null; error = e.message || String(e); }
+        }
     }
     onMount(() => {
         loadCatalog();
         refresh();
         getJSON("/v1/catalog").then((list) => (full = Array.isArray(list) ? list : null)).catch(() => (full = null));
-        timer = setInterval(refresh, 15000);
-        return () => clearInterval(timer);
+        const timer = setInterval(refresh, 15000);
+        return () => { clearInterval(timer); lastPoll++; };
     });
 
     // The full catalog when the gateway has it, else what /v1/environments lists (all available).
@@ -119,7 +124,7 @@
                     </div>
                     <p class="mt-3 text-xs text-zinc-500">
                         {#if !e.available}Not resident on this server right now. {#if e.validated} Built and tested here; rebuilt on request (<a href={href("doc", { slug: "setup/configuration" })} class="text-sky-300 underline">how environments are built</a>).{:else} Not yet built on this host.{/if}
-                        {:else if !e.live}Worker state unknown.{:else if e.live.warm > 0}Ready: your request starts at once.{:else if e.live.starting > 0}A worker is loading its imports now; a request will wait for it.{:else}Cold: the first request starts a worker and waits while it loads Mathlib (typically 1–3 minutes). Later requests reuse the warm pool.{/if}
+                        {:else if !e.live}Worker state unknown.{:else if e.live.warm > 0}Ready: your request starts at once.{:else if e.live.starting > 0}A worker is loading its imports now; a request will wait for it.{:else if e.live.busy > 0}All workers are busy. New requests wait for an available worker.{:else}Cold: the first request starts a worker and waits while it loads Mathlib (typically 1–3 minutes). Later requests reuse the warm pool.{/if}
                     </p>
                     <div class="mt-3 flex items-center gap-2">
                         {#if e.available}

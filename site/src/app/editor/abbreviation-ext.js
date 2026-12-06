@@ -18,9 +18,19 @@ const action = Annotation.define(); // "replace" | "drop"
 export const abbreviationField = StateField.define({
     create: () => null,
     update(value, tr) {
+        // A tracked range belongs to one cursor. Let CodeMirror edit every selection together.
+        if (tr.newSelection.ranges.length !== 1) return null;
         for (const effect of tr.effects) if (effect.is(setTracked)) return effect.value;
         if (tr.annotation(action)) return null;
         if (tr.docChanged) {
+            // Typing a backslash can insert at a cursor or replace selected text.
+            if (tr.isUserEvent("input.type")) {
+                let started = null;
+                tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+                    if (toB === tr.newSelection.main.head && inserted.toString() === "\\") started = { from: fromB, to: toB };
+                });
+                if (started) return started;
+            }
             if (value) {
                 const from = tr.changes.mapPos(value.from, 1);
                 const to = tr.changes.mapPos(value.to, 1);
@@ -30,14 +40,6 @@ export const abbreviationField = StateField.define({
                 // possible abbreviation ends the tracking.
                 if (/[\n\r]/.test(text) || !canExtend(text.slice(1))) return null;
                 return { from, to };
-            }
-            // A typed backslash starts an abbreviation.
-            if (tr.isUserEvent("input.type")) {
-                let started = null;
-                tr.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
-                    if (fromA === toA && inserted.toString() === "\\") started = { from: fromB, to: toB };
-                });
-                if (started) return started;
             }
             return value;
         }
@@ -130,7 +132,10 @@ const leaveListener = EditorView.updateListener.of((update) => {
     const r = replacement(abbreviation);
     // Dispatch after this update finishes.
     queueMicrotask(() => {
-        if (update.view.state.field(abbreviationField, false) !== tracked) return;
+        const state = update.view.state;
+        if (state.field(abbreviationField, false) !== tracked) return;
+        const head = state.selection.main.head;
+        if (head >= tracked.from && head <= tracked.to) return;
         if (r) update.view.dispatch({ ...replaceSpec(tracked, 0, r), selection: undefined });
         else update.view.dispatch({ effects: setTracked.of(null) });
     });

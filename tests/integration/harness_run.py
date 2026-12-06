@@ -1,0 +1,246 @@
+"""Check one controller run from each outcome family with Web and VS Code.
+
+Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKAGES:
+    python3 tests/integration/harness_run.py /path/to/eureka /path/to/eureka-vscode
+Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
+and run npm ci && npm run compile in the extension first.
+"""
+import argparse
+from http.server import ThreadingHTTPServer
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+from jsonschema import Draft202012Validator
+
+WEB = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(WEB))
+import harness_jobs
+import worker
+from harness_resume import restart_before_delivery
+
+TARGET = "Proofs/Solution.lean"
+OPEN = "theorem demo : 1 + 1 = 2 := by sorry\n"
+PROOF = "theorem demo : 1 + 1 = 2 := by decide\n"
+LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
+NOTE = "Reviewed the submitted theorem."
+
+
+def export_recovery(base, recheck, destination, job, expected):
+    """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
+    winner, = recheck.glob("store/pool-*/results/**/winner/project")
+    pool, = recheck.glob("store/pool-*")
+    paths = [base / "meta.json", base / "run/trace.jsonl"]
+    for source in (pool / "source", winner):
+        manifest = source / "proof-files.json"
+        if manifest.is_file():
+            paths.append(manifest)
+    for name in expected:
+        paths.extend((base / "problem" / name, winner / name))
+    for source in paths:
+        target = destination / "launch" / source.relative_to(base)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    inputs = {**job, "lean": (base / "problem" / next(iter(expected))).read_text()}
+    (destination / "expected.json").write_text(json.dumps({"job": inputs, "files": [
+        {"path": name, "content": content} for name, content in expected.items()]}))
+
+
+def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export, *, compact=False):
+    from lifecycle import call, context_error, message
+
+    job_id = base.parent.name
+    template = base / "problem"
+    run = base / "run"
+    store = run / "store"
+    store.mkdir(parents=True)
+    trace = run / "trace.jsonl"
+    workflow = job["workflow"]
+    built = harness_jobs.build(job, template, controller)
+    (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": workflow}))
+    turns = 0
+    overflowed = False
+    summaries = 0
+    progress_note = "Check the goal after the context handoff."
+    handoff = "The arithmetic check passed. Continue the proof in the two-file project."
+
+    def respond(body):
+        nonlocal turns, overflowed, summaries
+        server.stream_prefix = []
+        server.response_extra = {}
+        if body["tool_choice"] == "none":
+            assert compact and overflowed and summaries == 0
+            summaries += 1
+            server.response_extra = {"usage": {"input_tokens": 31, "input_tokens_details": {"cached_tokens": 8},
+                                               "output_tokens": 12, "output_tokens_details": {"reasoning_tokens": 3}}}
+            return [message(handoff)]
+        if turns == 1 and not overflowed:
+            output = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"][-1]
+            probes = json.loads(output)
+            assert probes[0]["success"], probes[0]
+            if compact:
+                assert [r["success"] for r in probes] == [True, False, True]
+                assert probes[-1]["truncated"] and len(output.encode()) <= 64 * 1024
+                overflowed = True
+                return context_error()
+        if overflowed:
+            assert summaries == 1 and handoff in json.dumps(body["input"])
+        turns += 1
+        if turns == 1:
+            commands = ["example : 1 + 1 = 2 := rfl"]
+            if compact:
+                commands.extend(["#check absent_probe_fixture", "#check Nat -- " + "λ" * 36000])
+            return [call("lean_check", {"commands": commands})]
+        assert turns == 2, f"{workflow} unexpectedly requested turn {turns}"
+        if workflow == "review":
+            return [call("finish_report", {"note": NOTE})]
+        edits = [call("write_file", {"path": p, "content": content})
+                 for p, content in expected.items() if content != built["sources"][p]]
+        if workflow == "autoprove":
+            edits.append(call("submit", {}))
+        if compact:
+            server.stream_prefix = [{"type": "response.reasoning_summary_text.delta", "delta": progress_note}]
+            edits.insert(0, {"type": "reasoning", "id": "proof-summary", "summary": [
+                {"type": "summary_text", "text": progress_note}]})
+        return edits
+
+    server.respond = respond
+    command = [controller / "harness/target/debug/harness", "--template", template, "--store", store,
+               "--trace", trace, "--packages", os.environ["HARNESS_PACKAGES"], "--image", os.environ["HARNESS_IMAGE"],
+               "--beam-skill", controller / "lean-beam/skills/lean-beam", "--base-url", f"http://127.0.0.1:{server.server_port}",
+               "--no-bearer-auth", "--model", "scripted", "--max-turns", "2", "--logprobs=false", *built["args"]]
+    if workflow == "golf":
+        command.append("--verify-shorter-at-limit")
+    with subprocess.Popen(command, cwd=controller, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        (run / "pid").write_text(str(process.pid))
+        try:
+            log, _ = process.communicate(timeout=420)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+    assert not server.errors, server.errors
+    assert process.returncode == (2 if verdict == "rejected" else 0), log
+    assert turns == 2 and summaries == int(compact), log
+
+    record_path, = store.glob("pool-*/attempts/*/result.json")
+    record = json.loads(record_path.read_text())
+    terminal, = [e for e in map(json.loads, trace.read_text().splitlines()) if e["event"] == "attempt_end"]
+    contract.validate(record)
+    contract.validate(terminal)
+    assert record["workflow"] == workflow and record["status"] == verdict, record
+    assert terminal["attempt"] == record["id"] and terminal["status"] == verdict, terminal
+    assert terminal["candidate"] == record["candidate"], terminal
+    for path, original in built["sources"].items():
+        assert (template / path).read_text() == original, path
+    winners = list(store.glob("pool-*/results/**/winner/project"))
+    assert len(winners) == int(verdict == "verified"), winners
+
+    observed = harness_jobs.collect(run, log)
+    assert observed["status"] == web_status, observed
+    assert observed["files"] == [{"path": path, "content": text} for path, text in expected.items()], observed
+    if workflow == "review":
+        assert observed["report"] == NOTE, observed
+    live = worker.read_trace(trace, worker.new_trace_state(built["sources"]))
+    assert live["agents"][record["id"]]["status"] == verdict, live["agents"]
+    assert live["tracker"].files(record["id"]) == expected
+    # The two proof calls each use 11 input and 7 output tokens. A context handoff
+    # is a third billable model call, while the number of proof turns stays at two.
+    usage = {"input_tokens": 53, "cached_input_tokens": 8, "output_tokens": 26, "reasoning_tokens": 3} if compact else {
+        "input_tokens": 22, "cached_input_tokens": 0, "output_tokens": 14, "reasoning_tokens": 0}
+    assert live["run_end"] == record["usage"] == live["usage"] == live["agents"][record["id"]]["usage"] == usage
+    assert live["turns"] == record["turns"] == turns
+    preview = None
+    if compact:
+        replay = worker.new_trace_state(built["sources"])
+        for event in map(json.loads, trace.read_text().splitlines()):
+            worker.note_event(replay, event)
+            if event["event"] == "model_start" and event["turn"] == 2 and event["request_number"] > 2:
+                preview, = worker.progress_record(replay, None)["agents"]
+                break
+        assert preview and preview["stream_turn"] == 2 and preview["streaming"] == "reasoning", preview
+        assert preview["thinking"] == progress_note, preview
+        completed, = [r for r in live["pending"] if r["event"] == "model" and r["turn"] == 2]
+        assert completed["data"]["reasoning"] == progress_note, completed
+    comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,
+                  "probes": [e for e in live["pending"] if e["event"] == "tool" and e["data"].get("name") == "lean_check"]}
+    subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"], verdict],
+                   input=json.dumps(comparison), text=True, check=True)
+    if len(expected) > 1 and verdict == "verified":
+        # A file lost in transit must never become a partial verified project on Web.
+        dependency = built["files"][1]
+        file = winners[0] / dependency
+        file.parent.chmod(0o700)
+        file.unlink()
+        incomplete = harness_jobs.collect(run, log)
+        assert incomplete["status"] == "none" and not incomplete["files"], incomplete
+        assert dependency in incomplete["report"], incomplete
+    if workflow == "autoprove":
+        # The Web worker uses the captured attempt and its original template when it has to
+        # recheck a submitted proof. The model is idle and only the fresh verifier can publish.
+        assert record["id"] in live["submitted"], live["submitted"]
+        winners[0].parent.rename(base / "original-winner")
+        assert harness_jobs.collect(run, log)["status"] == "none"
+        artifacts = Path(live["agents"][record["id"]]["artifacts"])
+        restart_before_delivery(base.parents[2], controller, job_id, artifacts, observed["files"])
+        check_dir = base / ("recheck-" + record["id"])
+        receipt, = check_dir.glob("store/pool-*/attempts/reverification/result.json")
+        verified = json.loads(receipt.read_text())
+        schema = json.loads((controller / "harness/contracts/v1/reverification-result.schema.json").read_text())
+        Draft202012Validator(schema).validate(verified)
+        assert verified["status"] == "verified" and verified["detail"] is None, verified
+        assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == observed["files"]
+        assert (receipt.parent / "verification.txt").is_file()
+        assert turns == 2 and not server.errors
+        if export is not None:
+            export_recovery(base, check_dir, export / job_id, job, expected)
+    print(f"{job_id}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("controller", type=Path)
+    parser.add_argument("extension", type=Path)
+    parser.add_argument("--export-recovery", type=Path)
+    args = parser.parse_args()
+    controller, extension = args.controller.resolve(), args.extension.resolve()
+    worker.EUREKA = controller
+    worker.PACKAGES = Path(os.environ["HARNESS_PACKAGES"]).resolve()
+    sys.path.insert(0, str(controller / "harness/tests"))
+    from lifecycle import Model
+    schema = json.loads((controller / "harness/contracts/v1/attempt-result.schema.json").read_text())
+    Draft202012Validator.check_schema(schema)
+    contract = Draft202012Validator(schema)
+
+    with tempfile.TemporaryDirectory(prefix="eureka-cross-repo-") as directory, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.errors = []
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for workflow, source, candidate, verdict, web_status in (
+                ("autoprove", OPEN, PROOF, "verified", "verified"),
+                ("review", OPEN, OPEN, "reported", "reported"),
+                ("golf", LONG_PROOF, OPEN, "rejected", "none"),
+            ):
+                job = {"workflow": workflow, "lean": source, "theorems": ["demo"]}
+                check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
+                          {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
+            primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
+            basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
+            original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
+            project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
+                       "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
+            check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
+                      {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified",
+                      contract, args.export_recovery, compact=True)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+if __name__ == "__main__":
+    main()

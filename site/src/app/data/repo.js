@@ -33,29 +33,38 @@ export async function repo(pid, action, { method = "GET", body = null, query = n
 // service refuses it if someone else changed the same file since), and who owns the project.
 const heads = new Map();
 const owners = new Map();
+const latestRead = new Map();
 export const headOf = (pid) => heads.get(pid) ?? null;
-export function noteHead(pid, head) { if (head) heads.set(pid, head); }
+export function noteHead(pid, head) {
+    if (head) { latestRead.delete(pid); heads.set(pid, head); }
+}
 
 // A file object the workbench understands.
 export function asFile(pid, path, content, { owner = null, head = null } = {}) {
-    if (head) heads.set(pid, head);
     if (owner) owners.set(pid, owner);
     owner = owner ?? owners.get(pid) ?? null;
     return { id: repoId(pid, path), name: path, content, user_id: owner, is_public: false, environment: null, repo: { pid, path, head }, updated_at: null };
 }
 
-export async function repoTree(pid, ref) {
-    const out = await repo(pid, "tree", { query: { ref } });
-    if (!ref) { noteHead(pid, out.head); if (out.owner) owners.set(pid, out.owner); }
-    return out;
+async function readSnapshot(pid, action, query) {
+    if (query.ref) return repo(pid, action, { query });
+    const token = Symbol();
+    latestRead.set(pid, token);
+    try {
+        const out = await repo(pid, action, { query });
+        if (latestRead.get(pid) === token) {
+            noteHead(pid, out.head);
+            if (out.owner) owners.set(pid, out.owner);
+        }
+        return out;
+    } finally {
+        if (latestRead.get(pid) === token) latestRead.delete(pid);
+    }
 }
-export async function repoFiles(pid, ref) {
-    const out = await repo(pid, "files", { query: { ref } });
-    if (!ref) { noteHead(pid, out.head); if (out.owner) owners.set(pid, out.owner); }
-    return out;
-}
+export function repoTree(pid, ref) { return readSnapshot(pid, "tree", { ref }); }
+export function repoFiles(pid, ref) { return readSnapshot(pid, "files", { ref }); }
 export async function repoFile(pid, path, ref) {
-    const r = await repo(pid, "file", { query: { path, ref } });
+    const r = await readSnapshot(pid, "file", { path, ref });
     return asFile(pid, path, r.content, r);
 }
 export async function repoCommit(pid, changes, { message = "", base = undefined } = {}) {
@@ -63,15 +72,18 @@ export async function repoCommit(pid, changes, { message = "", base = undefined 
     noteHead(pid, out.head);
     return out;
 }
-export async function repoLog(pid, { path = null, limit = 100 } = {}) {
-    return (await repo(pid, "log", { query: { path, limit } })).commits;
+export async function repoHistory(pid, { path = null, limit = 100 } = {}) {
+    return repo(pid, "log", { query: { path, limit } });
+}
+export async function repoLog(pid, options) {
+    return (await repoHistory(pid, options)).commits;
 }
 // What one commit changed, or the difference between two.
 export async function repoDiff(pid, { from = null, to = null, parent = false } = {}) {
     return repo(pid, "diff", { query: { from, to, parent: parent ? 1 : null } });
 }
-export async function repoRestore(pid, commit) {
-    return repo(pid, "restore", { method: "POST", body: { commit } });
+export async function repoRestore(pid, commit, base) {
+    return repo(pid, "restore", { method: "POST", body: { commit, base } });
 }
 export async function repoInit(pid) {
     return repo(pid, "init", { method: "POST", body: {} });
@@ -121,6 +133,11 @@ export async function addLink(link) {
     const { data, error } = await db.from("project_links").insert(link).select("*").single();
     if (error) throw error;
     return data;
+}
+// Insert the links for one accepted review together.
+export async function addLinks(links) {
+    const { error } = await db.from("project_links").insert(links);
+    if (error) throw error;
 }
 export async function removeLink(id) {
     const { error } = await db.from("project_links").delete().eq("id", id);

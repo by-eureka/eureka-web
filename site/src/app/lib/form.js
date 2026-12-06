@@ -49,8 +49,9 @@ function defaultValue(input) {
 // Lists whose items are integers (`indices`) are marked in tools.json.
 function listOf(input, text) {
     const items = String(text).split(",").map((s) => s.trim()).filter(Boolean);
-    if (input.cli_list_type === "int") return items.map((s) => (/^-?\d+$/.test(s) ? Number(s) : s));
-    return items;
+    if (input.cli_list_type !== "int") return items;
+    if (!items.every(s => /^-?\d+$/.test(s) && Number.isSafeInteger(Number(s)))) return null;
+    return items.map(Number);
 }
 
 // Build the request body. Optional fields that are empty or still at their
@@ -81,7 +82,8 @@ export function toBody(tool, values, environment) {
             }
             case "list": {
                 const items = listOf(input, value ?? "");
-                if (!items.length) { if (required) problems.push(`${name} is required.`); }
+                if (!items) problems.push(`${name} must contain comma-separated safe integers.`);
+                else if (!items.length) { if (required) problems.push(`${name} is required.`); }
                 else if (!Array.isArray(input.default) || JSON.stringify(items) !== JSON.stringify(input.default)) body[name] = items;
                 break;
             }

@@ -26,5 +26,5 @@
         </div>
         <p class="text-xs text-zinc-500">Replace the key with one of yours: every call needs a key of a TACC account.</p>
     </div>
-    <CodeBlock {code} label={lang === "curl" ? "shell" : lang === "python" ? "python" : "shell · pip install axiom-axle"} tall />
+    <CodeBlock {code} label={lang === "python" ? "python" : lang === "cli" && !Object.hasOwn(body, "use_comparator") ? "shell · pip install axiom-axle" : "shell"} tall />
 </div>

@@ -2,10 +2,17 @@
 
     python3 -m unittest tests.test_project_git -v
 """
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Barrier, Event, Thread
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import project_git as pg  # noqa: E402
@@ -54,6 +61,34 @@ class Base(unittest.TestCase):
 
 
 class Git(Base):
+    def test_retry_after_the_first_commit_recovers_its_database_record_once(self):
+        row = {"id": PID, "repo_ready": False, "head": None}
+        self.tables["engine_projects"] = [row]
+        updates = []
+        def rest(path, method="GET", body=None, prefer=""):
+            if method != "PATCH":
+                return self.rest(path, method, body, prefer)
+            updates.append(path)
+            if len(updates) == 1:
+                raise OSError("database unavailable")
+            if "repo_ready=eq.false" in path and row["repo_ready"]:
+                return []
+            row.update(body)
+            return [row]
+        delivered = []
+        with patch.object(pg, "rest", rest), patch.object(pg, "after_main", [lambda _, head: delivered.append(head)]):
+            with self.assertRaisesRegex(OSError, "database unavailable"):
+                pg.init(PID, ALICE)
+            first = pg.rev(PID)
+            self.assertTrue(first)
+            self.assertIsNone(row["head"])
+            self.assertEqual(pg.init(PID, ALICE), first)
+            self.assertEqual(row["head"], first)
+            self.assertTrue(row["repo_ready"])
+            self.assertEqual(pg.init(PID, ALICE), first)
+            self.assertEqual(len(pg.log(PID)), 1)
+            self.assertEqual(delivered, [first])
+
     def test_commit_read_tree_and_log(self):
         self.assertEqual(pg.tree(PID), (None, []))
         first = self.start()
@@ -100,6 +135,24 @@ class Git(Base):
 
 
 class Saving(Base):
+    def test_filtered_history_pins_the_project_tip_and_restore_refuses_a_later_writer(self):
+        self.tables["engine_projects"] = [{"id": PID, "user_id": ALICE["id"]}]
+        target = self.start()
+        base = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "main v2"}]})["head"]
+        history = pg.dispatch("GET", PID, ["log"], ALICE, {}, {"path": "Demo/Basic.lean"})
+        self.assertEqual([entry["commit"] for entry in history["commits"]], [target])
+        current = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "main v3"}]})["head"]
+        with self.assertRaises(pg.Refused) as conflict:
+            pg.restore(PID, ALICE, {"commit": target, "base": base})
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(history["head"], base)
+        self.assertEqual(pg.rev(PID), current)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), "main v3")
+        restored = pg.restore(PID, ALICE, {"commit": target, "base": current})
+        self.assertTrue(restored["changed"])
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean", current), "main v3")
+
     def test_save_restores_and_conflicts(self):
         first = self.start()
         result = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "content": "v2"}]})
@@ -124,6 +177,314 @@ class Saving(Base):
         out = pg.add_source(PID, ALICE, {"name": "my paper (v2).tex", "text": "\\section{One}"})
         self.assertEqual(out["path"], "sources/my_paper__v2_.tex")
         self.assertEqual(pg.read(PID, out["path"]), "\\section{One}")
+
+
+class ProjectFileChanges(Base):
+    def test_create_and_rename_refuse_occupied_paths_without_a_partial_commit(self):
+        head = self.start()
+        collisions = [{"path": "Demo/Main.lean", "create": True, "content": "replacement"},
+                      {"path": "Demo/Basic.lean", "rename": "Demo/Main.lean"},
+                      {"path": "Demo/Basic.lean/Sub.lean", "create": True, "content": "new"},
+                      {"path": "Demo/Main.lean", "rename": "Demo/Basic.lean/Sub.lean"},
+                      {"path": "Demo", "create": True, "content": "would replace a directory"}]
+        for collision in collisions:
+            with self.subTest(collision=collision):
+                with self.assertRaises(pg.Refused) as error:
+                    pg.save(PID, ALICE, {"base": head, "changes": [{"path": "scratch.txt", "content": "temporary"}, collision]})
+                self.assertEqual(error.exception.status, 409)
+                self.assertEqual(pg.rev(PID), head)
+                self.assertIsNone(pg.read(PID, "scratch.txt"))
+                self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+
+    def test_only_one_concurrent_creator_can_claim_a_new_filename(self):
+        self.start()
+        barrier = Barrier(2)
+        def create(text):
+            barrier.wait(timeout=5)
+            try:
+                pg.save(PID, ALICE, {"changes": [{"path": "Result.lean", "create": True, "content": text}]})
+                return 200, text
+            except pg.Refused as error:
+                return error.status, text
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = dict(pool.map(create, ["first", "second"]))
+        self.assertEqual(set(outcomes), {200, 409})
+        self.assertEqual(pg.read(PID, "Result.lean"), outcomes[200])
+
+    def test_stale_save_checks_the_edited_path_beyond_the_tree_display_limit(self):
+        first = self.start()
+        path = "Demo/Main.lean"
+        next_head = pg.save(PID, ALICE, {"changes": [{"path": path, "content": "newer"}]})["head"]
+        with patch.object(pg, "MAX_PATHS", 1), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"base": first, "changes": [{"path": path, "content": "stale"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.rev(PID), next_head)
+        self.assertEqual(pg.read(PID, path), "newer")
+
+    def test_file_read_returns_the_revision_of_the_content_even_when_main_advances(self):
+        first = self.start()
+        read = pg.read
+        def advancing(pid, path, ref):
+            content = read(pid, path, ref)
+            pg.commit(pid, [{"path": path, "content": "newer"}], "Concurrent write", pg.ROBOT)
+            return content
+        with patch.object(pg, "HERE", Path(self.dir.name)), patch.object(pg, "project", return_value={"id": PID, "user_id": ALICE["id"]}), patch.object(pg, "read", side_effect=advancing):
+            result = pg.dispatch("GET", PID, ["file"], ALICE, {}, {"path": "Demo/Main.lean"})
+        self.assertEqual((result["content"], result["head"]), (B, first))
+        self.assertNotEqual(pg.rev(PID), first)
+
+    def test_a_writer_committing_between_the_conflict_check_and_index_creation_wins(self):
+        base = self.start()
+        commit = pg.commit
+        def race(*args, **kwargs):
+            commit(PID, [{"path": "Demo/Main.lean", "content": "newer"}], "Other writer", pg.ROBOT)
+            return commit(*args, **kwargs)
+        with patch.object(pg, "commit", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"base": base, "changes": [{"path": "Demo/Main.lean", "content": "stale"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), "newer")
+        self.assertEqual(len(pg.log(PID)), 2)
+
+    def test_first_commit_race_cannot_force_update_the_new_branch(self):
+        git = pg.git
+        raced = False
+        def race(repo, *args, **kwargs):
+            nonlocal raced
+            if args[0] == "update-ref" and not raced:
+                raced = True
+                pg.commit(PID, [{"path": "winner.txt", "content": "first"}], "Other writer", pg.ROBOT)
+            return git(repo, *args, **kwargs)
+        with patch.object(pg, "git", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"changes": [{"path": "other.txt", "content": "second"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "winner.txt"), "first")
+        self.assertIsNone(pg.read(PID, "other.txt"))
+
+    def test_two_writers_claiming_a_new_proof_branch_keep_the_winner(self):
+        base = self.start()
+        branch = "eureka/new-proof"
+        git = pg.git
+        def race(repo_path, *args, **kwargs):
+            if args[0] == "update-ref":
+                with patch.object(pg, "git", git):
+                    pg.commit(PID, [{"path": "Winner.lean", "content": "theorem winner : True := trivial"}],
+                              "Completed proof", pg.ROBOT, branch=branch, parent=base)
+            return git(repo_path, *args, **kwargs)
+        with patch.object(pg, "git", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.commit(PID, [], "Start the thread", pg.ROBOT, branch=branch, parent=base)
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "Winner.lean", branch), "theorem winner : True := trivial")
+        self.assertEqual(pg.rev(PID), base)
+
+    def test_listed_paths_and_file_contents_are_from_one_revision(self):
+        first = self.start()
+        files = pg.files
+        def advancing(pid, ref):
+            response = files(pid, ref)
+            pg.commit(pid, [{"path": "Later.lean", "content": "later"}], "Other writer", pg.ROBOT)
+            return response
+        with patch.object(pg, "HERE", Path(self.dir.name)), patch.object(pg, "project", return_value={"id": PID, "user_id": ALICE["id"]}), patch.object(pg, "files", side_effect=advancing):
+            result = pg.dispatch("GET", PID, ["files"], ALICE, {}, {})
+        self.assertEqual(result["head"], first)
+        self.assertEqual({f["path"] for f in result["paths"]}, {f["path"] for f in result["files"]})
+        self.assertNotIn("Later.lean", [f["path"] for f in result["paths"]])
+
+    def test_renaming_an_edited_file_creates_one_commit_and_preserves_old_history(self):
+        first = self.start()
+        renamed = "Demo/Renamed.lean"
+        result = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "rename": renamed},
+            {"path": renamed, "content": "updated"}]})
+        self.assertTrue(result["changed"])
+        self.assertEqual(pg.read(PID, renamed), "updated")
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean", first), A)
+        self.assertIsNone(pg.read(PID, "Demo/Basic.lean"))
+        self.assertEqual(len(pg.log(PID)), 2)
+
+
+class RepositoryRecovery(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(pg, "HERE", Path(self.dir.name)))
+        self.enterContext(patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        self.tables["engine_projects"] = [{"id": PID, "user_id": ALICE["id"], "is_public": False}]
+
+    def test_restoring_an_imported_version_reproduces_its_exact_tree_and_keeps_later_history(self):
+        self.start()
+        checkout = Path(self.dir.name) / "import"
+        subprocess.run(["git", "clone", "-q", str(pg.repo(PID)), checkout], check=True)
+        (checkout / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)))
+        (checkout / "large.md").write_text("notes" * 200)
+        script = checkout / "build.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        def local_git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args])
+        local_git("add", ".")
+        local_git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Imported assets")
+        local_git("push", "-q", "origin", "HEAD")
+        original = pg.rev(PID)
+        current = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "def replaced := 2"},
+                                                   {"path": "later.md", "content": "written later"}]})["head"]
+        def restore():
+            return pg.dispatch("POST", PID, ["restore"], ALICE, {"commit": original}, {})
+        with patch.multiple(pg, MAX_PATHS=3, MAX_TREE=60, MAX_FILE=50):
+            result = restore()
+            self.assertTrue(result["changed"])
+            head = result["head"]
+            def git(*args):
+                return pg.git(pg.repo(PID), *args)
+            self.assertEqual(git("rev-parse", head + "^{tree}"), git("rev-parse", original + "^{tree}"))
+            self.assertEqual(git("rev-parse", head + "^").decode().strip(), current)
+            self.assertEqual(git("show", head + ":diagram.png"), (checkout / "diagram.png").read_bytes())
+            self.assertTrue(git("ls-tree", head, "build.sh").startswith(b"100755"))
+            self.assertIsNone(pg.read(PID, "later.md", head))
+            self.assertEqual(pg.read(PID, "later.md", current), "written later")
+            self.assertEqual(restore(), {"head": head, "changed": False})
+        events = [row for row in self.tables["engine_project_events"] if row["type"] == "restored"]
+        self.assertEqual([row["payload"] for row in events], [{"commit": head, "to": original}])
+
+    def test_incremental_backup_restores_the_proof_written_by_a_separate_worker(self):
+        original = self.start()
+        main, _ = pg.commit(PID, [{"path": "notes.md", "content": "current"}], "More notes", pg.author_of(ALICE))
+        branch = "eureka/proof"
+        proof = B.replace("sorry", "trivial")
+        job = {"workflow": "autoprove", "request_id": RID, "spec": {"project": PID, "branch": branch, "commit": original}}
+        with patch.object(pg, "BACKUP_BUCKET", "fixture-backups"), patch.object(pg, "storage") as upload:
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+            # worker.py imports its own copy of project_git. Only the repositories are shared.
+            worker = """import json, sys
+import project_git as pg
+job, files = json.load(sys.stdin)
+pg.rest = lambda *args, **kwargs: []
+pg.auto_accept = lambda *args: False
+pg.job_done(job, "verified", files, "Verified the original statement.")
+"""
+            subprocess.run([sys.executable, "-c", worker], cwd=Path(pg.__file__).parent,
+                           env={**os.environ, "REPOS": str(pg.REPOS)}, check=True, timeout=20,
+                           input=json.dumps([job, [{"path": "Demo/Main.lean", "content": proof}]]), text=True)
+            candidate = pg.rev(PID, branch)
+            self.assertIsNotNone(candidate)
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+            self.assertEqual(upload.call_count, 2)
+        method, path, payload, headers = upload.call_args.args
+        self.assertEqual((method, path, headers["x-upsert"]), ("POST", f"object/fixture-backups/{PID}.bundle", "true"))
+        bundle = Path(self.dir.name) / "snapshot.bundle"
+        bundle.write_bytes(payload)
+        restored = Path(self.dir.name) / "restored.git"
+        subprocess.run(["git", "clone", "--mirror", "-q", str(bundle), str(restored)], check=True)
+        for ref, expected in [(pg.MAIN, main), (branch, candidate)]:
+            self.assertEqual(pg.git(restored, "rev-parse", ref).decode().strip(), expected)
+            self.assertEqual(pg.git(restored, "rev-parse", ref + "^").decode().strip(), original)
+            self.assertEqual(pg.git(restored, "ls-tree", "-r", ref), pg.git(pg.repo(PID), "ls-tree", "-r", ref))
+        self.assertEqual(pg.git(restored, "show", branch + ":Demo/Main.lean").decode(), proof)
+
+    def test_refs_created_during_upload_including_two_names_for_one_commit_are_backed_up_next_round(self):
+        initial = self.start()
+        bundle_heads = []
+        def upload(method, path, data, headers):
+            bundle = Path(self.dir.name) / "uploaded.bundle"
+            bundle.write_bytes(data)
+            bundle_heads.append(pg.git(pg.repo(PID), "bundle", "list-heads", str(bundle)).decode())
+            if len(bundle_heads) == 1:
+                pg.git(pg.repo(PID), "update-ref", "refs/heads/eureka/review", initial)
+                pg.git(pg.repo(PID), "update-ref", "refs/tags/proof", initial)
+        with patch.object(pg, "storage", side_effect=upload):
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+        for ref in ("refs/heads/eureka/review", "refs/tags/proof"):
+            self.assertNotIn(ref, bundle_heads[0])
+            self.assertIn(initial + " " + ref, bundle_heads[1])
+
+    def test_overlapping_uploads_finish_in_order_while_the_editor_can_still_commit(self):
+        import fcntl
+        original = self.start()
+        uploading, release, waiting = Event(), Event(), Event()
+        delivered = []
+        real_flock = fcntl.flock
+
+        def upload(method, path, data, headers):
+            if not uploading.is_set():
+                uploading.set()
+                self.assertTrue(release.wait(10), "First upload was never released")
+            bundle = Path(self.dir.name) / "completed.bundle"
+            bundle.write_bytes(data)
+            delivered.append(pg.git(pg.repo(PID), "bundle", "list-heads", str(bundle), "refs/heads/main"))
+
+        def observe_lock(file, mode):
+            if uploading.is_set():
+                waiting.set()
+            return real_flock(file, mode)
+
+        with patch.object(pg, "storage", side_effect=upload), patch.object(fcntl, "flock", side_effect=observe_lock), \
+             ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(pg.backup_round)
+            try:
+                self.assertTrue(uploading.wait(10), "First backup did not reach storage")
+                latest = pg.save(PID, ALICE, {"changes": [{"path": "note.md", "content": "edit during upload"}]})["head"]
+                second = pool.submit(pg.backup_round)
+                self.assertTrue(waiting.wait(10), "Second backup did not reach the active upload")
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=10), (1, 0))
+            self.assertEqual(second.result(timeout=10), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+        self.assertEqual(delivered, [(sha + " refs/heads/main\n").encode() for sha in (original, latest)])
+
+    def test_backup_and_fetch_commands_round_trip_the_bundle_and_report_upload_failure(self):
+        head = self.start()
+        objects = {}
+        class Storage(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                value = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.server.unavailable:
+                    self.send_error(503)
+                    return
+                objects[self.path] = value
+                self.send_response(200)
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path not in objects:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(objects[self.path])
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Storage) as server:
+            server.unavailable = True
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            try:
+                key = Path(self.dir.name) / "key"
+                key.write_text("local-test-storage")
+                bundle = Path(self.dir.name) / "from-storage.bundle"
+                env = {**os.environ, "SUPABASE_URL": f"http://127.0.0.1:{server.server_port}",
+                       "SUPABASE_SERVICE_KEY_FILE": str(key), "REPOS": str(pg.REPOS), "BACKUP_BUCKET": "test-backups"}
+                def run(*args):
+                    return subprocess.run([sys.executable, pg.__file__, *args], capture_output=True, text=True, env=env, timeout=15)
+                unavailable = run("backup")
+                self.assertEqual(unavailable.returncode, 1, unavailable.stderr)
+                self.assertIn("copied 0, failed 1", unavailable.stdout)
+                server.unavailable = False
+                copied = run("backup")
+                self.assertEqual(copied.returncode, 0, copied.stderr)
+                self.assertIn("copied 1, failed 0", copied.stdout)
+                fetched = run("fetch-backup", PID, bundle)
+                self.assertEqual(fetched.returncode, 0, fetched.stderr)
+                self.assertEqual(bundle.read_bytes(), objects[f"/storage/v1/object/test-backups/{PID}.bundle"])
+            finally:
+                server.shutdown()
+                thread.join()
+        restored = Path(self.dir.name) / "from-storage.git"
+        subprocess.run(["git", "clone", "--bare", "-q", bundle, restored], check=True)
+        self.assertEqual(pg.git(restored, "rev-parse", "main").decode().strip(), head)
 
 
 class Requests(Base):
@@ -185,6 +546,57 @@ class Requests(Base):
         self.assertEqual(pg.read(PID, "Demo/Main.lean"), B + "-- edited\n")     # the user's own edit survives
         self.assertIn("[checked by Lean]", pg.log(PID)[0]["subject"])
         self.assertEqual(request["accepted_commit"], done["head"])
+
+    def test_accept_preserves_a_newer_edit_to_a_reviewed_file(self):
+        self.ask()
+        job = self.tables["jobs"][0]
+        path = "Demo/Basic.lean"
+        candidate = A.replace("sorry", "trivial")
+        pg.job_done(job, "verified", [{"path": path, "content": candidate}], None)
+        review = pg.suggestion(PID, RID)
+        later = pg.save(PID, ALICE, {"changes": [{"path": path, "content": A + "-- saved later\n"}]})["head"]
+        with self.assertRaises(pg.Refused) as conflict:
+            pg.resolve(PID, ALICE, RID, "accept", {"files": {path: candidate}, "whole": True, "base": review["head"]})
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(pg.rev(PID), later)
+        self.assertEqual(self.tables["project_requests"][0]["status"], "suggested")
+        self.assertEqual(pg.read(PID, path), A + "-- saved later\n")
+        fresh = pg.suggestion(PID, RID)
+        self.assertTrue(fresh["files"][0]["moved"])
+        pg.resolve(PID, ALICE, RID, "accept", {"files": {path: candidate}, "base": fresh["head"], "whole": True})
+        self.assertEqual(pg.read(PID, path), candidate)
+
+    def test_partial_review_does_not_inherit_the_verified_result_when_a_file_is_missing(self):
+        self.ask()
+        job = self.tables["jobs"][0]
+        outputs = [{"path": name, "content": text.replace("sorry", "trivial")}
+                   for name, text in (("Demo/Basic.lean", A), ("Demo/Main.lean", B))]
+        pg.job_done(job, "verified", outputs, None)
+        review = pg.suggestion(PID, RID)
+        with patch.object(pg, "MAX_PATHS", 1):
+            self.assertEqual({f["path"] for f in pg.suggestion(PID, RID)["files"]}, {f["path"] for f in outputs})
+            pg.resolve(PID, ALICE, RID, "accept", {"files": {outputs[0]["path"]: outputs[0]["content"]},
+                                                   "whole": True, "base": review["head"]})
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+        entry = pg.log(PID)[0]
+        self.assertIn("(in part)", entry["subject"])
+        self.assertNotIn("[checked by Lean]", entry["subject"])
+        self.assertEqual(len(pg.git(pg.repo(PID), "rev-list", "--parents", "-1", entry["commit"]).split()), 2)
+        event = self.tables["engine_project_events"][-1]
+        self.assertFalse(event["payload"]["verified"])
+
+    def test_automatic_review_detects_a_changed_file_beyond_the_browser_listing(self):
+        self.ask()
+        self.tables["engine_projects"] = [{"id": PID, "auto_accept": True}]
+        job = self.tables["jobs"][0]
+        path = "Demo/Main.lean"
+        candidate = B.replace("sorry", "trivial")
+        saved = pg.save(PID, ALICE, {"changes": [{"path": path, "content": B + "-- collaborator\n"}]})["head"]
+        with patch.object(pg, "MAX_PATHS", 1):
+            pg.job_done(job, "verified", [{"path": path, "content": candidate}], None)
+        self.assertEqual(pg.rev(PID), saved)
+        self.assertEqual(pg.read(PID, path), B + "-- collaborator\n")
+        self.assertEqual(self.tables["project_requests"][0]["status"], "suggested")
 
     def test_follow_ups_build_on_the_thread_branch(self):
         row = self.ask()

@@ -1,14 +1,28 @@
 // Client-side checks that mirror worker.py (harness_jobs.py) and the jobs table, so
 // problems show up before submitting rather than as a failed job.
 
+// Lean identifiers: letters (any script), digits, _ ' ! ? and subscripts, with
+// dotted parts, or anything between « ».
+export const LEAN_IDENTIFIER = /^(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*)(?:\.(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*))*/u;
+
+// Only a check of a single name can establish whether that declaration exists.
+export function checkedDeclaration(command) {
+    if (typeof command !== "string") return null;
+    const prefix = /^\s*#check\s+@?/.exec(command);
+    if (!prefix) return null;
+    const operand = command.slice(prefix[0].length);
+    const name = LEAN_IDENTIFIER.exec(operand)?.[0];
+    if (!name) return null;
+    return /^\s*(?:--[^\n]*\s*)?$/u.test(operand.slice(name.length)) ? name : null;
+}
+
 // worker.py accepts only plain Lean identifiers as theorem names.
 export const NAME = /^[A-Za-z_][A-Za-z0-9_'.!?]*$/;
 export const MAX_FILE = 100_000; // jobs.lean length check
 export const MAX_NAMES = 200; // jobs.theorems cardinality check (schema-live.sql)
 
-// The theorems the prover will accept in a job, exactly as the harness finds them
-// (verify.rs declared_theorems): a line whose first word is `theorem` or `lemma` and whose second
-// word is the name, with `namespace X` / `end X` tracked. Not a Lean parser.
+// The worker scans theorem and lemma declarations before building the harness template.
+// It tracks namespaces and accepts a binder or colon immediately after the name.
 export function harnessTheorems(source) {
     const names = [];
     const spaces = [];
@@ -17,7 +31,10 @@ export function harnessTheorems(source) {
         const [first, second] = words;
         if (first === "namespace" && second) spaces.push(second);
         else if (first === "end" && second && spaces.at(-1) === second) spaces.pop();
-        else if ((first === "theorem" || first === "lemma") && second) names.push([...spaces, second].join("."));
+        else if ((first === "theorem" || first === "lemma") && second) {
+            const name = second.split(/[:({\[]/, 1)[0];
+            if (name) names.push([...spaces, name].join("."));
+        }
     }
     return [...new Set(names)];
 }
@@ -104,6 +121,14 @@ export function projectTheorems(files) {
     return [...new Set(files.flatMap((f) => harnessTheorems(f.content)))];
 }
 
+// PostgreSQL length(text) and Python len(str) count Unicode code points.
+export function characterCount(text) {
+    if (!/[\uD800-\uDBFF]/.test(text)) return text.length;
+    let count = 0;
+    for (const _ of text) count++;
+    return count;
+}
+
 // Problems that would make the job fail straight away, in the worker's words. `job`:
 // { workflow, files: [{path, content}], project (several files), names, prompt, paper: {arxiv, text} }.
 export function jobProblems({ workflow = "autoprove", files = [], project = false, names = [], prompt = "", paper = null }) {
@@ -114,18 +139,21 @@ export function jobProblems({ workflow = "autoprove", files = [], project = fals
     const drafting = w.group === "Formalize";
     if (!project) {
         if (!all.trim() && !drafting) out.push("Paste a Lean file.");
-        if (all.length > MAX_FILE) out.push(`The file is over ${MAX_FILE.toLocaleString()} characters.`);
+        if (characterCount(all) > MAX_FILE) out.push(`The file is over ${MAX_FILE.toLocaleString()} characters.`);
     } else {
         if (files.length > MAX_FILES) out.push(`A project has at most ${MAX_FILES} files.`);
         const seen = new Set();
+        let total = 0;
         for (const f of files) {
             if (!FILE_PATH.test(f.path)) out.push(`“${f.path || "(no name)"}” is not a usable file path: use letters, digits and underscores, end in .lean (like Demo/Basic.lean).`);
             else if (f.path.split("/")[0].replace(/\.lean$/, "") === "Proofs") out.push("The folder Proofs is reserved for the verifier; rename it.");
             if (seen.has(f.path.toLowerCase())) out.push(`Two files are named ${f.path}.`);
             seen.add(f.path.toLowerCase());
-            if (f.content.length > MAX_FILE) out.push(`${f.path} is over ${MAX_FILE.toLocaleString()} characters.`);
+            const size = characterCount(f.content);
+            total += size;
+            if (size > MAX_FILE) out.push(`${f.path} is over ${MAX_FILE.toLocaleString()} characters.`);
         }
-        if (all.length > MAX_PROJECT) out.push(`The project is over ${MAX_PROJECT.toLocaleString()} characters in all.`);
+        if (total > MAX_PROJECT) out.push(`The project is over ${MAX_PROJECT.toLocaleString()} characters in all.`);
         if (!all.trim() && !drafting) out.push("The project's files are empty.");
     }
     if (w.sorry === true && all.trim() && !hasSorry) out.push(project ? "No file has a sorry for Eureka to fill in." : "The file has no sorry for Eureka to fill in.");
@@ -144,11 +172,11 @@ export function jobProblems({ workflow = "autoprove", files = [], project = fals
             else out.push(`${n} is not declared as a theorem or lemma in ${project ? "the project" : "the file"}.`);
         }
     }
-    if (prompt.length > MAX_PROMPT) out.push(`The description is over ${MAX_PROMPT.toLocaleString()} characters; put a long source in the paper field instead.`);
+    if (characterCount(prompt) > MAX_PROMPT) out.push(`The description is over ${MAX_PROMPT.toLocaleString()} characters; put a long source in the paper field instead.`);
     const hasPaper = !!(paper && (paper.arxiv || (paper.text ?? "").trim()));
     if (w.source === "required" && !prompt.trim() && !hasPaper) out.push("Describe what to formalize, or give a paper.");
     if (paper?.arxivInput && !paper.arxiv) out.push("That does not look like an arXiv identifier (expected something like 2401.01234).");
-    if ((paper?.text ?? "").length > MAX_PAPER) out.push(`The paper's text is over ${MAX_PAPER.toLocaleString()} characters.`);
+    if (characterCount(paper?.text ?? "") > MAX_PAPER) out.push(`The paper's text is over ${MAX_PAPER.toLocaleString()} characters.`);
     return out;
 }
 
@@ -192,11 +220,13 @@ export function theoremsWithSorry(source) {
 
 // A usable project path from a file name someone uploaded or saved ("my lemmas.lean" -> "My_lemmas.lean").
 export function projectPath(name) {
+    if (typeof name === "string" && FILE_PATH.test(name) && name.split("/")[0].replace(/\.lean$/, "") !== "Proofs") return name;
     const parts = String(name ?? "").replace(/\.lean$/i, "").split("/").map((p) => p.replace(/[^A-Za-z0-9_]/g, "_")).filter(Boolean);
     if (!parts.length) parts.push("File");
     if (!/^[A-Za-z]/.test(parts[0])) parts[0] = "F" + parts[0];
     parts[0] = parts[0][0].toUpperCase() + parts[0].slice(1);
-    return parts.join("/") + ".lean";
+    if (parts[0] === "Proofs") parts[0] = "Project";
+    return parts.map(p => /^[0-9]/.test(p) ? "M" + p : p).join("/") + ".lean";
 }
 
 // Top-level modules the prover's runtime provides (Mathlib and what it brings along).
@@ -207,7 +237,7 @@ export const PROVIDED = new Set(["Mathlib", "Batteries", "Aesop", "Qq", "ProofWi
 // missing: [...]} when it imports something neither the project nor Mathlib provides; else null.
 export function fileProblem(path, text, projectPaths) {
     if (!path?.endsWith(".lean")) return null;
-    if (!FILE_PATH.test(path) || path.split("/")[0].replace(/\.lean$/, "") === "Proofs") return { kind: "name", suggestion: projectPath(path.replace(/^Proofs\//, "Project/")) };
+    if (!FILE_PATH.test(path) || path.split("/")[0].replace(/\.lean$/, "") === "Proofs") return { kind: "name", suggestion: projectPath(path) };
     const modules = new Set(projectPaths.filter((p) => FILE_PATH.test(p)).map(moduleOf));
     const missing = [];
     for (const line of (text ?? "").split("\n")) {

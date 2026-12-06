@@ -13,7 +13,7 @@
     import { describeEnvironment } from "../lib/environment.js";
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
-    import { projectTheorems, theoremsWithSorry, parseNames, jobProblems, arxivId, projectPath, moduleOf, workflowOf, WORKFLOWS, WORKFLOW, EXAMPLE, DRAFT_EXAMPLE, STARTER, MAX_NAMES, MAX_PAPER } from "../../lib/lean.js";
+    import { characterCount, projectTheorems, theoremsWithSorry, parseNames, jobProblems, arxivId, projectPath, moduleOf, workflowOf, WORKFLOWS, WORKFLOW, EXAMPLE, DRAFT_EXAMPLE, STARTER, MAX_NAMES, MAX_PAPER } from "../../lib/lean.js";
     import { listJobs, submitJob, jobFiles, jobTitle, jobElapsed, progressLine, cancelJob, stoppable, jobStatus, startError, sandboxLabel } from "../data/jobs.js";
     import { getProverStatus, watchProverStatus, getModelKey, getServiceSpend, usageLine, usd, tokens, providerLabel, getProverAccess, requestProverAccess } from "../data/prover.js";
     import { listProjects, projectFiles } from "../data/projects.js";
@@ -40,8 +40,10 @@
     let namesEdited = $state(false);
     let attempted = $state(false);
     let detecting = $state(false);
+    let detectionId = 0;
     let detected = $state(null); // from extract_decls: names of sorried theorems, or null
     let submit = $state({ state: "idle", message: "" }); // idle | sending | done | error
+    let sending = $state(false);
     let formOpen = $state(false); // the form for free-standing jobs; the workbench is the main way in
     const w = $derived(WORKFLOW[workflow]);
     const GROUPS = ["Prove", "Formalize", "Improve", "Understand"];
@@ -63,12 +65,17 @@
     // Ask Lean which theorems actually contain a sorry (extract_decls, is_sorry). One file only:
     // the engine does not know a project's other modules.
     async function detectWithLean() {
-        if (!current.content.trim() || detecting || project) return;
+        if (!current.content.trim() || project) return;
+        const requestId = ++detectionId;
+        const source = current.content, flow = workflow, initialNames = namesText, edited = namesEdited;
+        const stillCurrent = () => requestId === detectionId && !project && current.content === source
+            && workflow === flow && namesEdited === edited && (!edited || namesText === initialNames);
         detecting = true;
         try {
             // dependencies_only keeps elaboration (so is_sorry is real) and skips the expensive
             // pretty-printing; elaborate_proofs=false would report is_sorry=false for every theorem.
-            const result = await runTool("extract_decls", { content: current.content, environment: harnessEnv, dependencies_only: true });
+            const result = await runTool("extract_decls", { content: source, environment: harnessEnv, dependencies_only: true });
+            if (!stillCurrent()) return;
             const f = fatal(result);
             if (f) { toast(f.message, { tone: "amber" }); return; }
             const found = Object.entries(result.documents ?? {}).filter(([, d]) => (d.kind === "theorem" || d.kind === "lemma") && (w.sorry !== true || d.is_sorry)).map(([name]) => name);
@@ -76,12 +83,12 @@
             namesEdited = false;
             if (!found.length) toast(w.sorry === true ? "Lean found no theorem with a sorry in this file." : "Lean found no theorem in this file.", { tone: "amber" });
         } catch (error) {
-            toast(error.message || String(error), { tone: "rose" });
-        } finally { detecting = false; }
+            if (stillCurrent()) toast(error.message || String(error), { tone: "rose" });
+        } finally { if (requestId === detectionId) detecting = false; }
     }
 
     function pickWorkflow(id) {
-        workflow = id; attempted = false; namesEdited = false; submit = { state: "idle", message: "" };
+        workflow = id; attempted = false; detected = null; namesEdited = false; submit = { state: "idle", message: "" };
         if (WORKFLOW[id].group !== "Formalize") paperMode = "none";
     }
 
@@ -126,17 +133,29 @@
     // Saved projects (the Projects page) as a source of files.
     let projects = $state(null);
     let showProjects = $state(false);
+    let listError = $state("");
+    let listingProjects = false;
+    let loadingProject = $state("");
+    let projectRead = 0;
     async function toggleProjects() {
         showProjects = !showProjects;
-        if (showProjects && projects === null) {
-            try { projects = (await listProjects()).filter((p) => p.engine_project_files?.length); }
-            catch (e) { projects = []; toast(e.message || String(e), { tone: "rose" }); }
+        if (showProjects && projects === null && !listingProjects) {
+            listingProjects = true;
+            listError = "";
+            try { projects = (await listProjects()).filter((p) => p.repo_ready || p.engine_project_files?.length); }
+            catch (e) { listError = e.message || String(e); }
+            finally { listingProjects = false; }
         }
     }
     async function loadProject(p) {
         showProjects = false;
+        const read = ++projectRead;
+        const original = submission;
+        loadingProject = p.name;
         try {
             const rows = await projectFiles(p.id);
+            if (read !== projectRead) return;
+            if (submission !== original) { toast("Your draft changed while the project was opening.", { tone: "amber" }); return; }
             if (!rows.length) { toast("That project has no files.", { tone: "amber" }); return; }
             const next = [];
             for (const r of rows) {
@@ -144,9 +163,11 @@
                 while (next.some((f) => f.path.toLowerCase() === path.toLowerCase())) path = path.replace(/\.lean$/, "_.lean");
                 next.push({ path, content: r.content ?? "" });
             }
-            setFiles(next.length === 1 ? [{ path: "", content: next[0].content }] : next);
+            setFiles(next.length === 1 && !p.repo_ready ? [{ path: "", content: next[0].content }] : next);
             toast(`Loaded ${rows.length} file${rows.length === 1 ? "" : "s"} from ${p.name}. Check that the imports name these modules.`, { timeout: 5000 });
-        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        } catch (e) {
+            if (read === projectRead) toast(e.message || String(e), { tone: "rose" });
+        } finally { if (read === projectRead) loadingProject = ""; }
     }
     // A paper usually wants its declarations spread over modules: definitions, lemmas, results.
     function moduleSkeleton() {
@@ -163,22 +184,34 @@
         if (!file) return;
         if (/\.pdf$/i.test(file.name)) { toast("A PDF cannot be read here. Give the arXiv id, or upload the paper's .tex or text.", { tone: "amber", timeout: 6000 }); return; }
         const text = await file.text();
-        if (text.length > MAX_PAPER) { toast(`That file is over ${MAX_PAPER.toLocaleString()} characters.`, { tone: "amber" }); return; }
+        if (characterCount(text) > MAX_PAPER) { toast(`That file is over ${MAX_PAPER.toLocaleString()} characters.`, { tone: "amber" }); return; }
         paperText = text; paperName = file.name; paperMode = "text";
     }
 
+    const submission = $derived({
+        workflow, project, names, prompt, refute: w.names === "one" ? names[0] : null,
+        paper: paper && (paper.arxiv || paper.text?.trim()) ? paper : null,
+        files: files.map(f => ({ path: f.path, content: drafting && !f.content.trim() ? STARTER : f.content })),
+    });
+
     async function send(event) {
         event?.preventDefault?.();
+        if (sending || loadingProject || !approved) return;
         attempted = true;
         if (issues.length) return;
         if (preview) { submit = { state: "done", message: "Preview mode: nothing was sent." }; return; }
+        const sent = submission;
+        sending = true;
         submit = { state: "sending", message: "" };
         try {
-            // A drafting job may start from nothing: give the agent a file that imports Mathlib.
-            const sent = files.map((f) => ({ path: f.path, content: drafting && !f.content.trim() ? STARTER : f.content }));
-            await submitJob({ workflow, files: sent, project, names, prompt, paper: paper && (paper.arxiv || paper.text?.trim()) ? paper : null, refute: w.names === "one" ? names[0] : null });
+            await submitJob(sent);
         } catch (error) {
             submit = { state: "error", message: error.code === "42501" ? "Submissions aren't open for your account right now." : error.message || String(error) };
+            return;
+        } finally { sending = false; }
+        if (submission !== sent) {
+            submit = { state: "done", message: "Job queued. Your newer edits are still in the form." };
+            loadJobs();
             return;
         }
         submit = { state: "done", message: "Queued. You can leave this page; the result will be here when you come back." };
@@ -190,6 +223,8 @@
     let proverStatus = $state(null);
     let modelKey = $state(null);
     let keyLoaded = $state(false);
+    let keyReadError = $state("");
+    let keyRead = 0;
     let showKey = $state(new URLSearchParams(location.search).has("model")); // /app/prove?model opens the panel
     let spend = $state(null); // what this account has used of the service's key
     async function loadProverStatus() {
@@ -197,8 +232,17 @@
     }
     async function loadModelKey() {
         if (preview) { keyLoaded = true; return; }
-        try { modelKey = await getModelKey(); } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
-        keyLoaded = true;
+        const read = ++keyRead;
+        keyReadError = "";
+        try {
+            const next = await getModelKey();
+            if (read === keyRead) { modelKey = next; keyLoaded = true; }
+        } catch (e) {
+            if (read === keyRead) {
+                keyReadError = e.message || String(e);
+                toast(keyReadError, { tone: "rose" });
+            }
+        }
     }
     // A new or changed setting is tried by the worker within about half a minute: ask again
     // until its answer is in.
@@ -220,32 +264,34 @@
         try { jobs = await listJobs(50); jobsError = ""; } catch (e) { jobsError = e.message || String(e); jobs = jobs ?? []; }
         // A finished job also moved the key's counters.
         if (keyLoaded) loadModelKey();
-        try { spend = await getServiceSpend(); } catch { /* the bar just leaves the figure out */ }
+        try { spend = await getServiceSpend(); } catch { spend = null; }
     }
     async function stop(job) {
-        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
-        try { await cancelJob(job.id); toast(job.status === "queued" ? "Removed from the queue." : "Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); loadJobs(); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? A candidate already submitted can still be verified.")) return;
+        try {
+            if (await cancelJob(job.id)) toast("Stop requested.", { timeout: 4000 });
+            await loadJobs();
+        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
     }
     function elapsed(job) { const e = jobElapsed(job); return e == null ? "" : ms(e); }
     function toggle(id) { const s = new Set(open); s.has(id) ? s.delete(id) : s.add(id); open = s; }
 
     // Put files back in the form, for the same or the next workflow (a draft goes on to be
     // proved, a proof to be golfed).
-    function load(next, flow, { theorems = null, text = "" } = {}) {
+    function load(next, flow, { theorems = null, text = "", keepPaths = false } = {}) {
         workflow = flow;
-        setFiles(next.map((f) => ({ path: next.length > 1 ? f.path : "", content: f.content })));
+        setFiles(next.map((f) => ({ path: keepPaths || next.length > 1 ? f.path : "", content: f.content })));
         prompt = text; paperMode = "none"; attempted = false; submit = { state: "idle", message: "" };
         if (theorems) { namesText = theorems.join(", "); namesEdited = true; } else namesEdited = false;
         formOpen = true;
         window.scrollTo({ top: 0, behavior: "smooth" });
     }
     const results = (job) => (job.result_files?.length ? job.result_files : job.proof ? [{ path: "", content: job.proof }] : []);
-    function useAgain(job) { load(jobFiles(job), job.workflow ?? "autoprove", { theorems: job.theorems, text: job.spec?.prompt ?? "" }); if (job.spec?.paper?.arxiv) { paperMode = "arxiv"; arxivText = job.spec.paper.arxiv; } }
+    function useAgain(job) { load(jobFiles(job), job.workflow ?? "autoprove", { theorems: job.theorems, text: job.spec?.prompt ?? "", keepPaths: !!job.spec?.files?.length }); if (job.spec?.paper?.arxiv) { paperMode = "arxiv"; arxivText = job.spec.paper.arxiv; } }
     function proveDraft(job) { load(results(job), "autoprove"); toast("The draft is in the editor. Read the statements: they are what Lean will verify.", { timeout: 6000 }); }
     function improve(job, flow) { load(results(job), flow, { theorems: job.theorems }); }
-    function openInWorkbench(job) {
-        handoff.request = { tool: "check", body: { content: results(job)[0]?.content ?? job.lean, environment: harnessEnv } };
+    function openInWorkbench(content) {
+        handoff.request = { tool: "check", body: { content, environment: harnessEnv } };
         navigate(href("workbench"));
     }
     function verify(job) {
@@ -346,7 +392,16 @@
             <ProverStatus status={proverStatus} {modelKey} {keyLoaded} {now} {spend} onmanage={manageKey} />
         </div>
         {#if showKey}
-            <div class="mt-4"><ModelKey {modelKey} serviceModel={!!proverStatus?.serving} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+            {#if keyLoaded || preview}
+                <div class="mt-4"><ModelKey {modelKey} serviceModel={!!proverStatus?.serving} onchange={loadModelKey} onclose={() => (showKey = false)} /></div>
+            {:else if keyReadError}
+                <div class="mt-4">
+                    <p class="text-sm text-rose-300" role="alert">{keyReadError}</p>
+                    <button type="button" class={btn} onclick={loadModelKey}>Retry model settings</button>
+                </div>
+            {:else}
+                <p class="mt-4 text-sm text-zinc-400" role="status">Loading model settings…</p>
+            {/if}
         {/if}
         <p class="mt-4 rounded-lg border border-sky-400/20 bg-sky-400/[0.05] px-3 py-2 text-sm leading-6 text-zinc-300">The place to work with Eureka is now the <a href={href("workbench")} class={link}>workbench</a>: open a <a href={href("projects")} class={link}>project</a>, put the cursor on a declaration or select a passage of your paper, and press <span class="font-mono text-white">⌘I</span>. Results come back as suggestions in your files, with their history. This page is the record of every run on your account, with tokens and cost; free-standing jobs on a single file can still be started below.</p>
         {#if !approved && access !== undefined}
@@ -413,7 +468,7 @@
                                 <div class="mt-2 flex flex-wrap items-center gap-2">
                                     <label class="{btn} cursor-pointer">Upload .tex, .txt or .md<input type="file" accept=".tex,.txt,.md,.markdown,text/plain" class="sr-only" onchange={uploadPaper} /></label>
                                     {#if paperName}<span class="font-mono text-xs text-zinc-300">{paperName}</span>{/if}
-                                    <span class="text-xs text-zinc-500">{paperText.length.toLocaleString()} of {MAX_PAPER.toLocaleString()} characters</span>
+                                    <span class="text-xs text-zinc-500">{characterCount(paperText).toLocaleString()} of {MAX_PAPER.toLocaleString()} characters</span>
                                 </div>
                                 <textarea bind:value={paperText} rows="6" placeholder="Paste the text of the paper or notes here (TeX is fine)." aria-label="Text of the paper" class="mt-2 {textareaClass}"></textarea>
                             {/if}
@@ -430,11 +485,13 @@
                                 <label class="{small} cursor-pointer" title="Add .lean files from your computer">Upload<input type="file" accept=".lean" multiple class="sr-only" onchange={upload} /></label>
                                 <button type="button" onclick={toggleProjects} aria-expanded={showProjects} class={small} title="Use the files of one of your saved projects">From a project</button>
                                 <a href={href("workbench")} class={small}>Workbench</a>
+                                {#if loadingProject}<span role="status" class="text-xs text-zinc-400">Opening {loadingProject}…</span>{/if}
                                 {#if showProjects}
                                     <div class="absolute top-8 right-0 z-20 w-72 rounded-lg border border-white/10 bg-zinc-900 p-1 shadow-xl">
-                                        {#if projects === null}<p class="p-2 text-xs text-zinc-500">Loading…</p>
+                                        {#if listError}<p role="alert" class="p-2 text-xs text-rose-300">{listError}</p>
+                                        {:else if projects === null}<p class="p-2 text-xs text-zinc-500">Loading…</p>
                                         {:else if !projects.length}<p class="p-2 text-xs text-zinc-500">No saved project with files. <a href={href("projects")} class={link}>Projects</a></p>
-                                        {:else}{#each projects as p (p.id)}<button type="button" onclick={() => loadProject(p)} class="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-sm text-zinc-200 hover:bg-white/[0.07] {focus}"><span class="truncate">{p.name}</span><span class="text-xs text-zinc-500">{p.engine_project_files.length} file{p.engine_project_files.length === 1 ? "" : "s"}</span></button>{/each}{/if}
+                                        {:else}{#each projects as p (p.id)}<button type="button" onclick={() => loadProject(p)} class="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-sm text-zinc-200 hover:bg-white/[0.07] {focus}"><span class="truncate">{p.name}</span>{#if !p.repo_ready}<span class="text-xs text-zinc-500">{p.engine_project_files.length} file{p.engine_project_files.length === 1 ? "" : "s"}</span>{/if}</button>{/each}{/if}
                                     </div>
                                 {/if}
                             </div>
@@ -487,7 +544,7 @@
                     {/if}
 
                     <div class="flex flex-wrap items-center gap-3">
-                        <button type="submit" disabled={submit.state === "sending" || !approved} title={approved ? undefined : "Your TACC account is not approved for the prover yet"} class="{primary} disabled:cursor-wait">{submit.state === "sending" ? "Submitting…" : w.verb}</button>
+                        <button type="submit" disabled={sending || !!loadingProject || !approved} title={approved ? undefined : "Your TACC account is not approved for the prover yet"} class="{primary} disabled:cursor-wait">{sending ? "Submitting…" : w.verb}</button>
                         <p aria-live="polite" class="text-sm {submit.state === 'error' ? 'text-rose-300' : 'text-zinc-400'}">{submit.state === "done" || submit.state === "error" ? submit.message : ""}</p>
                     </div>
                 </form>
@@ -557,7 +614,7 @@
                                     {#if stoppable(job)}{#if job.cancel_requested_at}<span class="{small} cursor-default text-amber-300">stopping…</span>{:else}<button type="button" onclick={() => stop(job)} class="{small} text-rose-300 hover:text-rose-200">Stop</button>{/if}{/if}
                                     {#if job.status === "reported" && flow.group === "Formalize" && out.length}<button type="button" onclick={() => proveDraft(job)} class="{small} text-emerald-300 hover:text-emerald-200" title="Put the drafted Lean in the editor to have its sorries proved">Prove this draft</button>{/if}
                                     {#if job.status === "verified" && out.length && flow.id !== "disprove"}<button type="button" onclick={() => improve(job, "golf")} class={small} title="Shorten this verified proof">Golf</button><button type="button" onclick={() => improve(job, "refactor")} class={small} title="Restructure this verified proof">Refactor</button>{/if}
-                                    <button type="button" onclick={() => openInWorkbench(job)} class={small}>Open in workbench</button>
+                                    <button type="button" onclick={() => openInWorkbench(shown?.content ?? job.lean)} class={small}>Open in workbench</button>
                                     {#if job.proof && out.length === 1 && !job.spec?.files && flow.id !== "disprove"}<button type="button" onclick={() => verify(job)} class={small} title="Run verify_proof with the statement and this proof">Verify</button>{/if}
                                     <button type="button" onclick={() => useAgain(job)} class={small}>Edit and submit again</button>
                                 </div>

@@ -1,0 +1,66 @@
+name: Portal against Engine
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          path: web
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka-engine
+          ref: 4714f0d3f5b7baac97cf6b6eec85fefd38b0b1d6
+          path: engine
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Build the portal and install Chromium
+        working-directory: web/site
+        run: |
+          npm ci
+          npm run build
+          npx --no-install playwright install --with-deps chromium
+      - name: Install the local Supabase test runner
+        run: bash web/tests/integration/install-supabase-ci.sh
+      - name: Build the pinned Lean worker
+        working-directory: engine/lean
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y elan
+          elan toolchain install "$(cat lean-toolchain)"
+          lake build
+      - name: Run copied examples with curl, Python and the axle CLI against Lean
+        working-directory: engine
+        run: |
+          python3 -m venv "$RUNNER_TEMP/snippet-clients"
+          source "$RUNNER_TEMP/snippet-clients/bin/activate"
+          python -m pip install 'axiom-axle==1.9.1'
+          python -m tests.integration.core_gateway node ../web/tests/integration/snippet-clients.mjs tests/contracts/tool-results.json
+      - name: Exercise the provider and the portal
+        working-directory: engine
+        run: |
+          python3 -m unittest tests.integration.proof_contract -v
+          python3 -m tests.integration.core_gateway npm --prefix ../web/site run test:engine
+      - name: Sign in and verify proofs through the built workbench
+        working-directory: web
+        run: python3 tests/integration/signed_in.py ../engine
+      - name: Check the four Workbench menu examples with the matching Mathlib worker
+        run: |
+          engine="$GITHUB_WORKSPACE/engine"
+          version=$(sed 's/^leanprover\/lean4:v//' "$engine/lean/lean-toolchain")
+          revision=$(jq -er --arg name "lean-$version" '.environments[] | select(.name == $name) | .mathlib.rev' "$engine/environments.json")
+          cd "$(mktemp -d "$RUNNER_TEMP/workbench-mathlib.XXXXXX")"
+          python3 "$engine/docker/prepare-project.py" --lean-version "$version" --mathlib-rev "$revision"
+          LEAN_PATH="$(cat .engine-lean-path)" LEAN_SYSROOT="$(lean --print-prefix)" \
+            node "$GITHUB_WORKSPACE/web/tests/integration/workbench-examples.mjs" "$engine/lean/.lake/build/bin/engine-worker"

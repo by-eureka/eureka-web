@@ -1,0 +1,122 @@
+// Run the workbench's examples with curl and the installed axiom-axle package.
+// The Engine test fixture supplies a loopback gateway backed by a compiled Lean worker.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { toBody, fromBody } from "../../site/src/app/lib/form.js";
+import { curlSnippet, pythonSnippet, cliSnippet, KEY_PLACEHOLDER } from "../../site/src/app/lib/snippets.js";
+
+const run = promisify(execFile);
+const gateway = new URL(process.env.EUREKA_ENGINE_URL);
+assert.equal(gateway.hostname, "127.0.0.1");
+const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
+assert.ok(environment);
+const contract = JSON.parse(await readFile(process.argv[2], "utf8"));
+const catalog = await (await fetch(new URL("/v1/tools", gateway))).json();
+assert.deepEqual(Object.keys(catalog).sort(), Object.keys(contract.tools).sort());
+const key = "local-snippet-fixture";
+let calls = [];
+
+// Record the exact request on its way to the worker. A successful Lean result alone
+// cannot distinguish a dropped option or an extra newline in the reader's proof.
+const proxy = createServer(async (req, res) => {
+    try {
+        if (req.method !== "POST" || !req.url.startsWith("/api/v1/") || !Object.hasOwn(catalog, req.url.slice("/api/v1/".length))) {
+            res.writeHead(404).end();
+            return;
+        }
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = Buffer.concat(chunks);
+        const upstream = await fetch(new URL(req.url, gateway), {
+            method: "POST", body,
+            headers: { authorization: req.headers.authorization || "", "content-type": "application/json" },
+        });
+        const raw = await upstream.text();
+        calls.push({ method: req.method, path: req.url, key: req.headers.authorization,
+            body: JSON.parse(body), result: JSON.parse(raw), status: upstream.status });
+        res.writeHead(upstream.status, { "content-type": "application/json" }).end(raw);
+    } catch (error) {
+        res.writeHead(500).end(String(error));
+    }
+});
+await new Promise(resolve => proxy.listen(0, "127.0.0.1", resolve));
+const origin = "http://127.0.0.1:" + proxy.address().port;
+const root = await mkdtemp(join(tmpdir(), "eureka-snippets-"));
+const languages = [
+    ["curl", curlSnippet, "sh"], ["python", pythonSnippet, "python"], ["cli", cliSnippet, "sh"],
+];
+let count = 0;
+try {
+    const samples = Object.entries(contract.tools);
+    // Exercise the native verify-proof command and the Eureka comparator option separately.
+    const verify = contract.tools.verify_proof;
+    const { use_comparator, ...verifyArgs } = verify.args;
+    const { comparator, ...verifyExpected } = verify.expected;
+    assert.equal(use_comparator, true);
+    assert.ok(comparator);
+    samples.push(["verify_proof", { args: verifyArgs, expected: verifyExpected }]);
+    samples.push(["check", { args: { content: "theorem incomplete : False := by\n  exact True.intro\n" },
+        expected: { okay: false }, invalid: true }]);
+    for (const [tool, sample] of samples) {
+        const args = { environment, timeout_seconds: 30, ...sample.args };
+        if (!args.documents) args.content ??= contract.source;
+        const spec = catalog[tool];
+        const { body, problems } = toBody(spec, fromBody(spec, args), environment);
+        assert.deepEqual(problems, [], tool);
+        for (const [field, value] of Object.entries(args)) {
+            const effective = Object.hasOwn(body, field) ? body[field] : spec.inputs.find(i => i.name === field).default;
+            assert.deepEqual(effective, value, tool + "." + field);
+        }
+        for (const [language, generate, command] of languages) {
+            const label = language + " " + tool;
+            const cwd = await mkdtemp(join(root, "example-"));
+            const code = generate(origin, tool, body).replace(KEY_PLACEHOLDER, key);
+            calls = [];
+            const { stdout } = await run(command, ["-c", code], { cwd, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
+                env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PYTHONUTF8: "1" } });
+            assert.ok(stdout.trim(), label + " shows a result");
+            assert.equal(calls.length, 1, label);
+            const [call] = calls;
+            assert.deepEqual([call.method, call.path, call.key, call.status],
+                ["POST", "/api/v1/" + tool, "Bearer " + key, 200], label);
+            assert.deepEqual(call.body, body, label + " request");
+            const result = call.result;
+            assert.equal(result.info.environment, environment, label);
+            if (language === "python") {
+                assert.ok(stdout.includes(result.info.request_id), label + " prints the returned request ID");
+                if (body.use_comparator) assert.ok(stdout.includes(result.comparator.verdict), label + " prints the comparator verdict");
+            } else if (language === "cli" && spec.cli_output.mode === "lean_stdout") {
+                assert.equal(stdout, result.content, label + " prints the transformed Lean source");
+            } else {
+                assert.deepEqual(JSON.parse(stdout), result, label + " prints the complete worker response");
+            }
+            if (language === "cli" && spec.cli_output.mode === "multiple_files") {
+                const output = join(cwd, spec.cli_output.output_dir_default);
+                const files = await readdir(output);
+                assert.deepEqual(files.sort(), Object.keys(result.documents).map(name => name + ".lean").sort(), label);
+                for (const name of files) {
+                    const declaration = result.documents[name.slice(0, -".lean".length)];
+                    assert.equal(await readFile(join(output, name), "utf8"), declaration.content, label + " " + name);
+                }
+            }
+            assert.deepEqual(result.tool_messages.errors, [], label);
+            if (sample.invalid) assert.ok(result.lean_messages.errors.length, label);
+            else assert.deepEqual(result.lean_messages.errors, [], label);
+            if (sample.contains) assert.ok(result.content.includes(sample.contains), label);
+            if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, label);
+            const entries = await readdir(cwd);
+            assert.ok(!entries.some(name => name.endsWith(".lean")), label + " leaves no input files in the current directory");
+            count++;
+        }
+    }
+    console.log("Passed " + count + " generated examples against " + Object.keys(catalog).length + " compiled Engine tools");
+} finally {
+    proxy.closeAllConnections();
+    await new Promise(resolve => proxy.close(resolve));
+    await rm(root, { recursive: true, force: true });
+}

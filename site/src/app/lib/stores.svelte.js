@@ -106,8 +106,8 @@ async function fetchCatalog() {
 export const sessionRuns = $state({ list: [] });
 let runSeq = 0;
 
-export function rememberRun({ tool, body, result, error, startedAt, durationMs }) {
-    const entry = { id: ++runSeq, tool, body, result, error, startedAt, durationMs, environment: body?.environment };
+export function rememberRun({ tool, body, source = null, result, error, startedAt, durationMs }) {
+    const entry = { id: ++runSeq, tool, body, source, result, error, startedAt, durationMs, environment: body?.environment };
     sessionRuns.list.unshift(entry);
     if (sessionRuns.list.length > 50) sessionRuns.list.length = 50;
     return entry;

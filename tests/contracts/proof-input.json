@@ -1,0 +1,15 @@
+{
+  "project": [
+    {
+      "path": "Algebra/Pair.lean",
+      "content": "namespace Demo\ntheorem left: True := by sorry\nnamespace Inner\ntheorem right(n : Nat) : n = n := by sorry\nend Inner\nend Demo\n",
+      "names": ["Demo.left", "Demo.Inner.right"]
+    },
+    {
+      "path": "Main.lean",
+      "content": "import Algebra.Pair\ntheorem ident{α : Type}(x : α) : x = x := by sorry\ntheorem clean[Inhabited Nat] : True := by sorry\n",
+      "names": ["ident", "clean"]
+    }
+  ],
+  "limits": { "file": 100000, "project": 1000000, "prompt": 20000, "paper": 1500000 }
+}

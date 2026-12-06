@@ -3,7 +3,7 @@
     // dialog and toasts. Routes are loaded on demand (dynamic imports) so the
     // first paint of any page stays light; the editor loads only with the
     // workbench.
-    import { onMount } from "svelte";
+    import { onMount, tick } from "svelte";
     import TopBar from "./components/TopBar.svelte";
     import Toasts from "./components/Toasts.svelte";
     import CommandPalette from "./components/CommandPalette.svelte";
@@ -47,15 +47,22 @@
     let palette = $state(false);
     let shortcuts = $state(false);
     const loaded = new Map();
+    let latestNavigation;
 
     async function show(r) {
+        latestNavigation = r;
+        loadError = "";
         const name = r.name === "notfound" ? "workbench" : r.name;
         const loader = loaders[name];
         if (!loaded.has(name)) {
             loading = true;
             try { loaded.set(name, (await loader()).default); }
-            catch (error) { loadError = error.message || String(error); loading = false; return; }
+            catch (error) {
+                if (latestNavigation === r) { loadError = error.message || String(error); loading = false; }
+                return;
+            }
         }
+        if (latestNavigation !== r) return;
         Route = loaded.get(name);
         loading = false;
         document.title = `${TITLES[name] ?? "Lean tools"} · by eureka`;
@@ -75,9 +82,17 @@
     $effect(() => {
         if (!auth.session) return;
         const back = takeReturnTo();
-        if (back && back !== location.pathname + location.search) navigate(back, { replace: true });
+        if (back && back !== location.pathname + location.search + location.hash) navigate(back, { replace: true });
         else if (route.name === "signin") navigate(href("workbench"), { replace: true });
     });
+
+    async function togglePalette() {
+        if (shortcuts) {
+            shortcuts = false;
+            await tick(); // Let the shortcut dialog return focus to its opener first.
+        }
+        palette = !palette;
+    }
 
     onMount(() => {
         startAuth();
@@ -85,7 +100,7 @@
         const stop = start((r) => { route = r; show(r); });
         const onKey = (event) => {
             const mod = event.ctrlKey || event.metaKey;
-            if (mod && (event.key === "k" || event.key === "K")) { event.preventDefault(); palette = !palette; return; }
+            if (mod && (event.key === "k" || event.key === "K")) { event.preventDefault(); togglePalette(); return; }
             if (palette || shortcuts) return;
             const inField = /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable || event.target.closest?.(".cm-editor");
             if (!inField && event.key === "?" && !mod) { event.preventDefault(); shortcuts = true; }

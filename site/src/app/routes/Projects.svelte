@@ -5,9 +5,9 @@
     import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
-    import { onMount } from "svelte";
+    import { onMount, untrack } from "svelte";
     import { db } from "../../lib/supabase.js";
-    import { startRepository, listProjects, createProject, updateProject, deleteProject, setProjectFiles, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
+    import { startRepository, listProjects, createProject, updateProject, deleteProject, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
     import { listFileNames } from "../data/files.js";
     import { myMemberships } from "../data/collab.js";
     import { href, navigate } from "../lib/router.js";
@@ -18,31 +18,38 @@
     let memberships = $state(new Map()); // project id -> my role, for projects shared with me
     let summaries = $state(new Map());
     let counts = $state(new Map()); // project id -> number of files
-    let refreshedAt = $state(null);
     const mine = $derived((projects ?? []).filter((p) => p.user_id === auth.session?.user?.id));
     const shared = $derived((projects ?? []).filter((p) => p.user_id !== auth.session?.user?.id && memberships.has(p.id)));
     let error = $state("");
     let editing = $state(null); // {id?, name, description, environment, fileIds}
     let allFiles = $state([]);
     let analyzing = $state(null); // {id, progress}
-    let started = false;
+    let saving = $state(false);
+    let formError = $state("");
+    let loadVersion = 0, editorVersion = 0, analysisVersion = 0;
+    const account = $derived(auth.session?.user?.id);
 
     async function load() {
+        const version = ++loadVersion, user = account;
         try {
             const [all, roles] = await Promise.all([listProjects(), myMemberships()]);
-            memberships = roles;
-            // RLS also returns public projects of strangers; keep mine and the ones shared with me.
-            const visible = all.filter((p) => p.user_id === auth.session?.user?.id || roles.has(p.id));
-            const ids = visible.map((p) => p.id);
-            // Files and snapshots are read in their own queries (RLS does the scoping), the
-            // same way for owned and shared projects.
+            if (version !== loadVersion) return;
+            const visible = all.filter(p => p.user_id === user || roles.has(p.id));
+            const ids = visible.map(p => p.id);
             const [s, c] = await Promise.all([latestSummaries(ids), fileCounts(ids)]);
-            summaries = s; counts = c; projects = visible;
-            refreshedAt = Date.now();
+            if (version !== loadVersion) return;
+            memberships = roles; summaries = s; counts = c; projects = visible;
             error = "";
-        } catch (e) { error = e.message || String(e); projects = projects ?? []; }
+        } catch (e) {
+            if (version === loadVersion) error = e.message || String(e);
+        }
     }
-    $effect(() => { if (auth.session && !started) { started = true; load(); loadCatalog(); } });
+    $effect(() => {
+        const user = account;
+        projects = null; error = ""; editing = null; saving = false; analyzing = null;
+        if (user) untrack(() => { load(); loadCatalog(); });
+        return () => { loadVersion++; editorVersion++; analysisVersion++; };
+    });
     // Collaborators' changes (files attached, analyses, invitations) have no realtime
     // channel for files and snapshots, so the list refreshes when the tab comes back
     // into view, every 30 s while visible, and when my memberships change.
@@ -56,27 +63,61 @@
     });
 
     async function openEditor(p = null) {
-        try { allFiles = await listFileNames(); } catch (e) { toast(e.message, { tone: "rose" }); }
-        editing = p
-            ? { id: p.id, previousName: p.name, name: p.name, description: p.description, environment: p.environment ?? prefs.environment, fileIds: [...(p.engine_project_files ?? [])].sort((a, b) => a.position - b.position).map((f) => f.file_id) }
-            : { name: "", description: "", environment: prefs.environment, fileIds: [] };
+        const version = ++editorVersion;
+        formError = "";
+        if (p) {
+            editing = { id: p.id, previousName: p.name, name: p.name, description: p.description, environment: p.environment ?? prefs.environment };
+            return;
+        }
+        try {
+            const files = await listFileNames();
+            if (version !== editorVersion) return;
+            allFiles = files;
+        } catch (e) {
+            if (version !== editorVersion) return;
+            allFiles = [];
+            toast(e.message, { tone: "rose" });
+        }
+        editing = { requestId: crypto.randomUUID(), name: "", description: "", environment: prefs.environment, fileIds: [] };
+    }
+    function closeEditor() {
+        if (saving) return;
+        editorVersion++;
+        editing = null;
+    }
+    function resumeSetup(project) {
+        editorVersion++;
+        formError = "";
+        editing = { project };
     }
     async function submit(event) {
         event.preventDefault();
-        const name = editing.name.trim();
-        if (!name) return;
+        const draft = editing;
+        if (!draft || saving || (!draft.project && !draft.name.trim())) return;
+        saving = true; formError = "";
+        const version = editorVersion;
         try {
-            let p;
-            if (editing.id) p = await updateProject(editing.id, { name, description: editing.description, environment: editing.environment }, { previousName: editing.previousName });
-            else p = await createProject({ name, description: editing.description, environment: editing.environment }, { init: false });
-            const created = !editing.id;
-            // The files of a project live in its repository; the picker only seeds a new one.
-            if (created) { await setProjectFiles(p.id, editing.fileIds, new Map(allFiles.map((f) => [f.id, f.name]))); await startRepository(p); }
+            if (!draft.project) {
+                const details = { name: draft.name.trim(), description: draft.description, environment: draft.environment };
+                if (draft.id) await updateProject(draft.id, details, { previousName: draft.previousName });
+                else draft.project = await createProject(details, { id: draft.requestId, fileIds: [...draft.fileIds], init: false });
+            }
+            if (version !== editorVersion) return;
+            if (draft.project) await startRepository(draft.project);
+            if (version !== editorVersion) return;
             editing = null;
-            await load();
-            if (created) toast("Project created. Open it in the workbench to work in it.", { tone: "emerald", timeout: 6000, action: { label: "Open", run: () => navigate(`${href("workbench")}?project=${p.id}`) } });
+            if (draft.project) toast("Project ready. Open it in the workbench.", { tone: "emerald", timeout: 6000,
+                action: { label: "Open", run: () => navigate(href("workbench") + "?project=" + draft.project.id) } });
             else toast("Saved", { tone: "emerald", timeout: 1500 });
-        } catch (e) { toast(e.message, { tone: "rose" }); }
+            void load();
+        } catch (e) {
+            if (version === editorVersion) {
+                formError = e.message || String(e);
+                if (draft.project) void load();
+            }
+        } finally {
+            if (version === editorVersion) saving = false;
+        }
     }
     async function remove(p) {
         if (!confirm(`Delete project “${p.name}”? Its snapshots are deleted too; the files stay.`)) return;
@@ -84,16 +125,23 @@
     }
     async function analyze(p) {
         if (analyzing) return;
-        analyzing = { id: p.id, progress: { index: 0, total: 0, file: "", step: "loading files" } };
+        const version = ++analysisVersion;
+        const progress = value => { if (version === analysisVersion) analyzing = { id: p.id, progress: value }; };
+        progress({ index: 0, total: 0, file: "", step: "loading files" });
         try {
             const files = await projectFiles(p.id);
+            if (version !== analysisVersion) return;
             if (!files.length) { toast("Add files to the project first.", { tone: "amber" }); return; }
-            const env = p.environment && catalog.environments?.some((e) => e.name === p.environment) ? p.environment : prefs.environment;
-            await analyzeProject(p, files, env, (progress) => (analyzing = { id: p.id, progress }));
+            const env = p.environment && catalog.environments?.some(e => e.name === p.environment) ? p.environment : prefs.environment;
+            await analyzeProject(p, files, env, progress);
+            if (version !== analysisVersion) return;
             toast("Snapshot taken", { tone: "emerald" });
-            await load();
-        } catch (e) { toast(`Analysis failed: ${e.message}`, { tone: "rose" }); }
-        finally { analyzing = null; }
+            void load();
+        } catch (e) {
+            if (version === analysisVersion) toast(`Analysis failed: ${e.message}`, { tone: "rose" });
+        } finally {
+            if (version === analysisVersion) analyzing = null;
+        }
     }
     function moveFile(i, d) {
         const ids = [...editing.fileIds];
@@ -130,7 +178,8 @@
                 <thead class="bg-white/[0.03]"><tr><th class={th}>Project</th><th class="{th} text-right">Files</th><th class="{th} w-64">Progress</th><th class={th}>Last snapshot</th><th class={th}>{owned ? "Sharing" : "Your role"}</th><th class={th}><span class="sr-only">Actions</span></th></tr></thead>
                 <tbody class="divide-y divide-white/5">
                     {#each list as p (p.id)}
-                        {@const s = summaries.get(p.id)?.summary}
+                        {@const snapshot = summaries.get(p.id)}
+                        {@const s = snapshot?.summary}
                         {@const busy = analyzing?.id === p.id}
                         {@const myRole = owned ? "owner" : memberships.get(p.id)}
                         <tr class="cursor-pointer hover:bg-white/[0.04]" onclick={(e) => { if (!e.target.closest("button, a")) navigate(href("project", { id: p.id })); }}>
@@ -148,11 +197,12 @@
                                     <span class="text-xs text-sky-300">{analyzing.progress.step}{analyzing.progress.total ? ` · ${analyzing.progress.index + 1}/${analyzing.progress.total} ${analyzing.progress.file}` : ""}</span>
                                 {:else}<span class="text-xs text-zinc-500">not analysed</span>{/if}
                             </td>
-                            <td class="{td} py-2 text-xs text-zinc-400" title={s?.taken_at ? when(s.taken_at) : ""}>{s?.taken_at ? ago(s.taken_at) : "—"}</td>
+                            <td class="{td} py-2 text-xs text-zinc-400" title={snapshot?.created_at ? when(snapshot.created_at) : ""}>{snapshot?.created_at ? ago(snapshot.created_at) : "—"}</td>
                             <td class="{td} py-2">{#if !owned}<span class={badge(myRole === "editor" ? "sky" : "zinc")}>{myRole}</span>{:else if p.is_public}<a href={href("project_public", { id: p.id })} class={badge("sky")}>public</a>{:else}<span class={badge("zinc")}>private</span>{/if}</td>
                             <td class="{td} py-2 text-right whitespace-nowrap">
                                 {#if myRole === "owner" || myRole === "editor"}<button type="button" onclick={() => analyze(p)} disabled={!!analyzing} class={small}>{busy ? "Analysing…" : "Analyze now"}</button>{/if}
-                                {#if owned}<button type="button" onclick={() => openEditor(p)} class={small} title="Add files to the project">+ file</button>
+                                {#if owned}<a href={href("project", { id: p.id }) + "?view=files"} class={small} title="Add files to the project">+ file</a>
+                                {#if !p.repo_ready}<button type="button" onclick={() => resumeSetup(p)} class={small}>Set up Git</button>{/if}
                                 <button type="button" onclick={() => openEditor(p)} class={small}>Edit</button>
                                 <button type="button" onclick={() => remove(p)} class="{small} hover:text-rose-300">Delete</button>{/if}
                             </td>
@@ -172,30 +222,42 @@
 </div>
 
 {#if editing}
-    <Modal title={editing.id ? "Edit project" : "New project"} onclose={() => (editing = null)}>
+    <Modal title={editing.project ? "Set up Git" : editing.id ? "Edit project" : "New project"} onclose={closeEditor}>
         <form onsubmit={submit} class="space-y-4">
-            <div><label for="p-name" class="block text-sm text-zinc-300">Name</label><input id="p-name" type="text" bind:value={editing.name} class="mt-1 {inputClass}" maxlength="200" required /></div>
-            <div><label for="p-desc" class="block text-sm text-zinc-300">Description <span class="text-zinc-500">(optional)</span></label><textarea id="p-desc" bind:value={editing.description} rows="2" class="mt-1 {textareaClass} font-sans"></textarea></div>
-            <div><label for="p-env" class="block text-sm text-zinc-300">Environment for analysis</label><select id="p-env" bind:value={editing.environment} class="mt-1 {selectClass} font-mono text-xs">{#each catalog.environments ?? [] as e}<option value={e.name}>{e.name}</option>{/each}</select></div>
-            {#if !editing.id}<p class="rounded-md bg-white/[0.03] p-2 text-xs leading-5 text-zinc-400">A project is kept as a git repository on Eureka's server. Every save, and every suggestion of Eureka's that you accept, is a version you can look at and restore. It is private to you and the people you invite unless you make it public.</p>{/if}
-            <fieldset class={editing.id ? "hidden" : ""}>
-                <legend class="text-sm text-zinc-300">Start from saved files <span class="text-zinc-500">({plural(editing.fileIds.length, "chosen file")}, in order)</span></legend>
-                {#if !allFiles.length}
-                    <p class="mt-1 text-xs text-zinc-500">No saved files yet. Save some from the workbench first.</p>
-                {:else}
-                    <ul class="mt-1 max-h-48 divide-y divide-white/5 overflow-auto rounded-md border border-white/10">
-                        {#each [...editing.fileIds.map((id) => allFiles.find((f) => f.id === id)).filter(Boolean), ...allFiles.filter((f) => !editing.fileIds.includes(f.id))] as f (f.id)}
-                            {@const i = editing.fileIds.indexOf(f.id)}
-                            <li class="flex items-center gap-2 px-2 py-1 text-sm">
-                                <input type="checkbox" id="pick-{f.id}" class={checkbox} checked={i >= 0} onchange={() => (editing.fileIds = i >= 0 ? editing.fileIds.filter((x) => x !== f.id) : [...editing.fileIds, f.id])} aria-label="Include {f.name}" />
-                                <label for="pick-{f.id}" class="min-w-0 flex-1 cursor-pointer truncate font-mono text-xs text-zinc-200">{f.name}</label>
-                                {#if i >= 0}<button type="button" onclick={() => moveFile(i, -1)} class={small} aria-label="Move up">↑</button><button type="button" onclick={() => moveFile(i, 1)} class={small} aria-label="Move down">↓</button>{/if}
-                            </li>
-                        {/each}
-                    </ul>
-                {/if}
-            </fieldset>
-            <div class="flex justify-end gap-2"><button type="button" onclick={() => (editing = null)} class={btn}>Cancel</button><button type="submit" class={primary} disabled={!editing.name.trim()}>{editing.id ? "Save" : "Create"}</button></div>
+            {#if editing.project}
+                <p class="text-sm text-zinc-300">Finish Git setup for {editing.project.name}. The project and its selected files are saved.</p>
+            {:else}
+                <fieldset disabled={saving} class="space-y-4">
+                    <div><label for="p-name" class="block text-sm text-zinc-300">Name</label><input id="p-name" type="text" bind:value={editing.name} class="mt-1 {inputClass}" maxlength="200" required /></div>
+                    <div><label for="p-desc" class="block text-sm text-zinc-300">Description <span class="text-zinc-500">(optional)</span></label><textarea id="p-desc" bind:value={editing.description} rows="2" class="mt-1 {textareaClass} font-sans"></textarea></div>
+                    <div><label for="p-env" class="block text-sm text-zinc-300">Environment for analysis</label><select id="p-env" bind:value={editing.environment} class="mt-1 {selectClass} font-mono text-xs">{#each catalog.environments ?? [] as e}<option value={e.name}>{e.name}</option>{/each}</select></div>
+                    {#if !editing.id}
+                        <p class="rounded-md bg-white/[0.03] p-2 text-xs leading-5 text-zinc-400">Selected files become the first Git version of this project. The project is private to you and the people you invite unless you make it public.</p>
+                        <fieldset>
+                            <legend class="text-sm text-zinc-300">Start from saved files <span class="text-zinc-500">({plural(editing.fileIds.length, "chosen file")}, in order)</span></legend>
+                            {#if !allFiles.length}
+                                <p class="mt-1 text-xs text-zinc-500">No saved files yet. Save some from the workbench first.</p>
+                            {:else}
+                                <ul class="mt-1 max-h-48 divide-y divide-white/5 overflow-auto rounded-md border border-white/10">
+                                    {#each [...editing.fileIds.map((id) => allFiles.find((f) => f.id === id)).filter(Boolean), ...allFiles.filter((f) => !editing.fileIds.includes(f.id))] as f (f.id)}
+                                        {@const i = editing.fileIds.indexOf(f.id)}
+                                        <li class="flex items-center gap-2 px-2 py-1 text-sm">
+                                            <input type="checkbox" id="pick-{f.id}" class={checkbox} checked={i >= 0} onchange={() => (editing.fileIds = i >= 0 ? editing.fileIds.filter((x) => x !== f.id) : [...editing.fileIds, f.id])} aria-label="Include {f.name}" />
+                                            <label for="pick-{f.id}" class="min-w-0 flex-1 cursor-pointer truncate font-mono text-xs text-zinc-200">{f.name}</label>
+                                            {#if i >= 0}
+                                                <button type="button" onclick={() => moveFile(i, -1)} class={small} aria-label="Move up">↑</button>
+                                                <button type="button" onclick={() => moveFile(i, 1)} class={small} aria-label="Move down">↓</button>
+                                            {/if}
+                                        </li>
+                                    {/each}
+                                </ul>
+                            {/if}
+                        </fieldset>
+                    {/if}
+                </fieldset>
+            {/if}
+            {#if formError}<p role="alert" class="text-sm text-rose-300">{formError}</p>{/if}
+            <div class="flex justify-end gap-2"><button type="button" onclick={closeEditor} class={btn} disabled={saving}>Cancel</button><button type="submit" class={primary} disabled={saving || (!editing.project && !editing.name.trim())}>{editing.project ? (formError ? "Retry Git setup" : "Set up Git") : editing.id ? "Save" : "Create"}</button></div>
         </form>
     </Modal>
 {/if}

@@ -12,10 +12,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-os.environ.setdefault("BASE_URL", "http://vista.example:1/v1")
-os.environ.setdefault("API_KEY_FILE", "/nonexistent")
-os.environ.setdefault("LITELLM_MODEL", "vista-model")
-os.environ.setdefault("SHARED_MODEL", "lab/shared-model")
 import worker  # noqa: E402
 
 KEY = {"user_id": "u1", "api_key": "sk-x", "base_url": "https://gateway.example/v1", "model": "lab/model-a", "spend_limit_usd": "5", "spent_usd": "1", "use_when": "offline"}
@@ -193,6 +189,33 @@ class BuildCaches(unittest.TestCase):
         self.assertEqual(worker.evict_build_caches(self.now), [])
         self.assertEqual(self.left(), ["a", "b"])
 
+    def test_one_unreadable_project_does_not_prevent_eviction_of_another(self):
+        self.cache("unavailable", 10, 2)
+        self.cache("stale", 10, 40)
+        iterdir = Path.iterdir
+        def list_files(folder):
+            if folder.name == "unavailable":
+                raise OSError("mount unavailable")
+            return iterdir(folder)
+        with patch.object(Path, "iterdir", list_files):
+            self.assertEqual(worker.evict_build_caches(self.now), ["stale"])
+        self.assertEqual(self.left(), ["unavailable"])
+
+    def test_warm_pool_activity_refresh_is_best_effort(self):
+        warm = Path(self.dir.name) / "warm"
+        with patch.object(worker, "WARM_DIR", warm):
+            worker.touch_activity()
+            stamp = warm / "activity"
+            self.assertTrue(stamp.is_file())
+            os.utime(stamp, (1, 1))
+            worker.touch_activity()
+            self.assertGreater(stamp.stat().st_mtime, 1)
+            stamp.unlink()
+            warm.rmdir()
+            warm.write_text("unavailable")
+            worker.touch_activity()
+            self.assertEqual(warm.read_text(), "unavailable")
+
     def test_least_recently_used_go_first_when_over_the_size(self):
         self.cache("old", 1000, 9); self.cache("mid", 1000, 5); self.cache("new", 1000, 1)
         self.assertEqual(worker.evict_build_caches(self.now), ["old"])
@@ -332,16 +355,47 @@ class Live(unittest.TestCase):
 
 
 class Alive(unittest.TestCase):
-    def test_grace_for_a_pid_that_has_not_exec_d_yet(self):
-        import time
-        me = os.getpid()  # a python process, not a harness
-        self.assertFalse(worker.alive(me))
-        self.assertTrue(worker.alive(me, time.time()))                       # just launched: still allowed
-        self.assertFalse(worker.alive(me, time.time() - worker.EXEC_GRACE - 1))  # too old to be the launch shell
-        self.assertFalse(worker.alive(2 ** 22 - 1, time.time()))             # no such process
+    def test_grace_for_the_launch_shell_and_exit_of_the_harness(self):
+        started = 1000
+        with patch.object(worker.time, "time", return_value=started + 2), patch.object(Path, "read_bytes") as cmdline:
+            cmdline.return_value = b"/bin/sh\0run.sh\0"
+            self.assertFalse(worker.alive(123))
+            self.assertTrue(worker.alive(123, started))
+            self.assertFalse(worker.alive(123, started - worker.EXEC_GRACE))
+            cmdline.return_value = b"/opt/eureka/harness\0--store\0/run/store\0"
+            self.assertTrue(worker.alive(123, started - worker.EXEC_GRACE))
+            cmdline.side_effect = FileNotFoundError()
+            self.assertFalse(worker.alive(123, started))
+
+
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "Linux process command lines")
+    def test_self_pid_only_matches_during_the_launch_grace_period(self):
+        self.assertFalse(worker.alive(os.getpid()))
+        self.assertTrue(worker.alive(os.getpid(), time.time()))
+        self.assertFalse(worker.alive(os.getpid(), time.time() - worker.EXEC_GRACE - 1))
 
 
 class Summaries(unittest.TestCase):
+    def test_lean_batch_retains_shortened_diagnostics_and_raw_replies_without_verdicts(self):
+        rows = [{"command": "#check Nat", "messages": [], "success": True},
+                {"command": "#check missing", "preview": "unknown declaration", "success": False, "truncated": True},
+                {"command": "#check old", "raw": "older provider output"}]
+        summary = worker.tool_summary("lean_check", "{}", json.dumps(rows))
+        self.assertEqual((summary["total"], summary["succeeded"], summary["failed"], summary["unreported"]), (3, 1, 1, 1))
+        self.assertTrue(summary["commands"][1]["truncated"])
+        self.assertEqual(summary["commands"][1]["preview"], "unknown declaration")
+        self.assertIsNone(summary["commands"][2]["success"])
+        self.assertEqual(summary["commands"][2]["preview"], "older provider output")
+
+    def test_legacy_probe_details_cannot_turn_an_unreported_verdict_into_a_failure(self):
+        results = [{"command": "#check A", "success": "unknown", "messages": "old diagnostic"},
+                   {"command": "#check B", "success": False, "messages": ["old text", {"severity": "error", "message": "unknown B"}]}]
+        summary = worker.tool_summary("lean_check", "{}", json.dumps(results))
+        self.assertEqual((summary["failed"], summary["unreported"]), (1, 1))
+        self.assertIsNone(summary["commands"][0]["success"])
+        self.assertEqual(summary["commands"][1]["errors"], ["unknown B"])
+
     def test_lean_check(self):
         out = json.dumps([{"command": "#check foo", "success": True, "messages": []},
                           {"command": "#check bar", "success": False, "messages": [{"severity": "error", "text": "unknown identifier 'bar'"}]}])
@@ -406,6 +460,7 @@ class Gateway(unittest.TestCase):
     """VISTA: the deployment's own port first, then the LiteLLM gateway with a Tapis token."""
 
     def setUp(self):
+        self.enterContext(patch.multiple(worker, BASE_URL="https://vista.example/v1", LITELLM_MODEL="vista-model"))
         self.saved = (worker.probe_models, worker.gateway_token, worker.TAPIS_SERVICE_USER, worker.API_KEY_FILE)
         self.completion = worker.probe_completion
         worker.probe_completion = lambda base, key, model: (True, "")
@@ -413,6 +468,7 @@ class Gateway(unittest.TestCase):
         key = tempfile.NamedTemporaryFile("w", delete=False)
         key.write("k")
         key.close()
+        self.addCleanup(Path(key.name).unlink, missing_ok=True)
         worker.API_KEY_FILE = key.name
         self.calls = []
 

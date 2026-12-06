@@ -19,7 +19,7 @@
     let host;
     let ready = $state(false);
     let failed = $state("");
-    let handle = null;
+    let handle = $state.raw(null);
     let lastPushed = value;
 
     onMount(() => {
@@ -45,6 +45,8 @@
                 // Tabs: swap another document's state into the view and sync `value`.
                 handle.swap = (state, scrollTop = 0) => {
                     handle.setState(state);
+                    handle.setReadOnly(readOnly);
+                    handle.setWrap(prefs.wrap);
                     handle.setScroll(scrollTop);
                     lastPushed = handle.getDoc();
                     value = lastPushed;
@@ -75,7 +77,7 @@
         <textarea class="sr-only" aria-label="Lean source (loading editor)" readonly>{value}</textarea>
     {:else if failed}
         <div class="p-3 text-sm text-rose-300" role="alert">The editor could not load: {failed}</div>
-        <textarea class="block h-64 w-full bg-transparent p-3 font-mono text-sm text-zinc-100" bind:value aria-label="Lean source"></textarea>
+        <textarea class="block h-64 w-full bg-transparent p-3 font-mono text-sm text-zinc-100" bind:value readonly={readOnly} aria-label="Lean source"></textarea>
     {/if}
     <div bind:this={host} class="h-full min-h-0 {ready ? '' : 'invisible'}"></div>
 </div>

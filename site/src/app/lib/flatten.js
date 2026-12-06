@@ -16,26 +16,45 @@ function split(text) {
         if (m) imports.push(m[1]);
         else if (lines[i].trim() !== "" && !/^\s*--/.test(lines[i]) && !/^\s*module\s*$/.test(lines[i])) break;
     }
-    return { imports, body: lines.slice(i).join("\n") };
+    return { imports, body: lines.slice(i).join("\n"), firstBodyLine: i + 1 };
 }
 
-// `modules`: Map of module name -> text for the project's Lean files. Returns the text to
-// send, and the local modules it inlined (empty when the file imports none).
-export function flattenImports(text, modules) {
+// Keep the file's own body intact so Lean diagnostics still point into the editor.
+// On a cycle, keep the source and return the import path for the Problems panel.
+export function flattenImports(text, modules, ownModule) {
     const own = split(text);
-    if (!modules?.size || !own.imports.some((m) => modules.has(m))) return { content: text, inlined: [] };
-    const external = [];
+    if (!own.imports.some(name => modules?.has(name))) return { content: text, inlined: [] };
+    const external = new Set();
     const order = [];
-    const seen = new Set();
-    const visit = (name) => {
-        if (seen.has(name)) return;
-        seen.add(name);
-        const part = split(modules.get(name));
-        for (const m of part.imports) { if (modules.has(m)) visit(m); else if (!external.includes(m)) external.push(m); }
-        order.push([name, part.body]);
-    };
-    for (const m of own.imports) { if (modules.has(m)) visit(m); else if (!external.includes(m)) external.push(m); }
-    const head = external.map((m) => `import ${m}`).join("\n");
+    const complete = new Set();
+    const path = ownModule ? [ownModule] : [];
+
+    function visit(imports) {
+        for (const name of imports) {
+            if (!modules.has(name)) {
+                external.add(name);
+                continue;
+            }
+            if (complete.has(name)) continue;
+            const start = path.indexOf(name);
+            if (start !== -1) return `Circular project import: ${[...path.slice(start), name].join(" → ")}.`;
+            const part = split(modules.get(name));
+            path.push(name);
+            const problem = visit(part.imports);
+            if (problem) return problem;
+            path.pop();
+            complete.add(name);
+            order.push([name, part.body]);
+        }
+    }
+
+    const problem = visit(own.imports);
+    if (problem) return { content: text, inlined: [], problem };
+    const head = [...external].map((m) => `import ${m}`).join("\n");
     const deps = order.map(([name, body]) => `-- ── ${name} (from the project) ──\n${body.trim()}\n`).join("\n");
-    return { content: `${head}\n\n${deps}\n${own.body}`, inlined: order.map(([name]) => name) };
+    const prefix = `${head}\n\n${deps}\n`;
+    return {
+        content: prefix + own.body, inlined: order.map(([name]) => name),
+        firstBodyLine: own.firstBodyLine, lineOffset: prefix.split("\n").length - own.firstBodyLine,
+    };
 }

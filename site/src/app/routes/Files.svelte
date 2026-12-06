@@ -39,7 +39,7 @@
         try { await deleteFile(f.id); files = files.filter((x) => x.id !== f.id); toast("Deleted", { tone: "emerald", timeout: 1500 }); } catch (e) { toast(e.message, { tone: "rose" }); }
     }
     async function togglePublic(f) {
-        try { const updated = await saveFile(f.id, { is_public: !f.is_public }, f.content); files = files.map((x) => (x.id === f.id ? { ...x, is_public: updated.is_public } : x)); toast(updated.is_public ? "Public: anyone with the link can read it" : "Private again", { timeout: 2000 }); } catch (e) { toast(e.message, { tone: "rose" }); }
+        try { const updated = await saveFile(f.id, { is_public: !f.is_public }, f.content); files = files.map((x) => (x.id === f.id ? { ...x, is_public: updated.is_public } : x)); toast(updated.is_public ? "Signed-in TACC users can read this file" : "Private again", { timeout: 2000 }); } catch (e) { toast(e.message, { tone: "rose" }); }
     }
     async function copyLink(f) { toast((await copyText(location.origin + href("file", { id: f.id }))) ? "Link copied" : "Could not copy", { timeout: 1500 }); }
 </script>
@@ -48,7 +48,7 @@
     <div class="flex flex-wrap items-end justify-between gap-3">
         <div>
             <h1 class="text-lg font-semibold text-white">Files</h1>
-            <p class="mt-0.5 text-sm text-zinc-500">Lean files saved from the workbench. Every save keeps a version; public files are readable by anyone with the link.</p>
+            <p class="mt-0.5 text-sm text-zinc-500">Lean files saved from the workbench. Every save keeps a version. Signed-in TACC users can read public files.</p>
         </div>
         {#if auth.session}
             <div class="flex items-center gap-2">

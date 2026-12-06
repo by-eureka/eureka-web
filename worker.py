@@ -87,8 +87,11 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
   VERIFY_SHIM    auto (default): use verify-shim/ when the host's bwrap cannot run; 1; 0
 """
 
+import http.client
 import ipaddress
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -101,6 +104,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -310,11 +314,8 @@ def harness_env(base: Path) -> dict:
 
 # via: "direct" (BASE_URL) or "litellm" (the gateway, with a Tapis token)
 vista = {"online": None, "via": "", "detail": "not checked yet", "checked": 0.0, "published": 0.0}
-shared = {"ok": None, "detail": "not checked yet", "checked": 0.0, "spent": 0.0, "spent_checked": 0.0,
-          "by_user": {}, "by_user_checked": 0.0}
+shared = {"ok": None, "detail": "not checked yet", "checked": 0.0}
 retrieval = {"on": False, "detail": "not checked yet", "checked": 0.0}
-live_cost: dict[str, float] = {}   # running jobs on the service's key -> estimated cost so far
-live_users: dict[tuple, float] = {}  # the same, keyed (user id, job id)
 backend = {"active": None, "pods": None, "pods_detail": "not checked yet", "local": None, "local_detail": "",
            "checked": 0.0, "probing": False, "pods_failures": 0}
 local_jobs: set[str] = set()  # jobs whose sandboxes are containers on this server
@@ -368,26 +369,35 @@ def probe_vista() -> tuple[bool, str, str]:
     return (True, "litellm", "") if online else (False, "", detail + f"; gateway: {gateway}")
 
 
-answers: dict[str, tuple[float, bool, str]] = {}
+# Keep one five-minute answer per kind of probe. A new endpoint, model or key is checked immediately.
+answers: dict[str, tuple[tuple, float, tuple[bool, str]]] = {}
+
+
+def cached_probe(kind, url, model, key, probe):
+    identity = (url.rstrip("/"), model, hashlib.sha256(key.encode()).digest())
+    cached = answers.get(kind)
+    if cached and cached[0] == identity and time.time() - cached[1] < 300:
+        return cached[2]
+    result = probe()
+    answers[kind] = (identity, time.time(), result)
+    return result
 
 
 def probe_completion(base_url: str, key: str, model: str) -> tuple[bool, str]:
     """Does the model itself answer (one token)? Asked at most every five minutes."""
-    cached = answers.get(model)
-    if cached and time.time() - cached[0] < 300:
-        return cached[1], cached[2]
-    try:
-        request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", headers={
-            "Authorization": "Bearer " + key, "Content-Type": "application/json"}, data=json.dumps({
-                "model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}).encode())
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
-    except urllib.error.HTTPError as error:
-        result = (False, f"the model is listed but does not answer (HTTP {error.code})")
-    except Exception as error:
-        result = (False, f"the model does not answer ({type(error).__name__})")
-    answers[model] = (time.time(), *result)
-    return result
+    def check():
+        try:
+            request = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", headers={
+                "Authorization": "Bearer " + key, "Content-Type": "application/json"}, data=json.dumps({
+                    "model": model, "messages": [{"role": "user", "content": "ok"}], "max_tokens": 1}).encode())
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = (response.status == 200, "" if response.status == 200 else f"HTTP {response.status}")
+        except urllib.error.HTTPError as error:
+            result = (False, f"the model is listed but does not answer (HTTP {error.code})")
+        except Exception as error:
+            result = (False, f"the model does not answer ({type(error).__name__})")
+        return result
+    return cached_probe("completion", base_url, model, key, check)
 
 
 def safe_endpoint(url: str) -> str | None:
@@ -416,8 +426,14 @@ def probe_responses(base_url: str, key: str, model: str) -> tuple[bool, str]:
             data=json.dumps({"model": model, "input": "Reply with the word ok.", "max_output_tokens": 64}).encode())
         with urllib.request.urlopen(request, timeout=60) as response:
             body = json.loads(response.read() or b"{}")
-        if isinstance(body, dict) and body.get("error"):
-            return False, str((body["error"] or {}).get("message") or body["error"])[:300]
+        if not isinstance(body, dict):
+            return False, "the gateway returned an invalid Responses object"
+        error = body.get("error")
+        if error:
+            message = error.get("message") if isinstance(error, dict) else None
+            return False, str(message or error)[:300]
+        if body.get("status") in ("failed", "cancelled") or not isinstance(body.get("output"), list):
+            return False, "the gateway did not return a model response"
         return True, ""
     except urllib.error.HTTPError as error:
         try:
@@ -447,11 +463,16 @@ def listed_price(base_url: str, model: str) -> dict | None:
             with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "eureka-prover"}), timeout=30) as response:
                 table = {}
                 for entry in json.loads(response.read()).get("data", []):
-                    cost = entry.get("pricing") or {}
+                    if not isinstance(entry, dict) or not isinstance(entry.get("pricing"), dict):
+                        continue
+                    cost = entry["pricing"]
                     try:
-                        table[entry["id"]] = {"input": float(cost["prompt"]) * 1e6, "output": float(cost["completion"]) * 1e6,
-                                              "cached": float(cost.get("input_cache_read") or cost["prompt"]) * 1e6}
-                    except (KeyError, TypeError, ValueError):
+                        cache_rate = cost.get("input_cache_read")
+                        rates = {"input": float(cost["prompt"]) * 1e6, "output": float(cost["completion"]) * 1e6,
+                                 "cached": float(cost["prompt"] if cache_rate is None else cache_rate) * 1e6}
+                        if all(math.isfinite(rate) and rate >= 0 for rate in rates.values()):
+                            table[entry["id"]] = rates
+                    except (KeyError, TypeError, ValueError, OverflowError):
                         continue
             cached = (time.time(), table)
             price_lists[url] = cached
@@ -481,8 +502,17 @@ def shared_price() -> dict | None:
                      "price_output": env.get("SHARED_PRICE_OUTPUT"), "price_cached": env.get("SHARED_PRICE_CACHED")})
 
 
-def job_price(job: dict) -> dict | None:
-    """The price a job's tokens are counted at (None: unknown, or VISTA, which costs nothing here)."""
+def job_price(job: dict, base: Path) -> dict | None:
+    """Use the launch price, including an unknown price. Older runs use the current setting."""
+    if "price" in job:
+        return job["price"]
+    try:
+        price = json.loads((base / "meta.json").read_text())["price"]
+        if price is None or (isinstance(price, dict) and isinstance(price.get("note"), str)
+                             and all(isinstance(price.get(k), (int, float)) for k in ("input", "cached", "output"))):
+            return price
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     if job.get("provider") == SHARED:
         return shared_price()
     if job.get("provider") == OWN:
@@ -497,7 +527,7 @@ def check_new_keys() -> None:
     """Try each new or changed model setting once (one short request to its gateway) and write
     down whether it answered, so the person sees it on the site within a moment."""
     try:
-        rows = rest("model_keys", "GET", "?checked_at=is.null&select=user_id,api_key,base_url,model&limit=5")
+        rows = rest("model_keys", "GET", "?checked_at=is.null&select=user_id,api_key,base_url,model,updated_at&limit=5")
     except Exception as error:
         print("reading unchecked model keys failed:", error, flush=True)
         return
@@ -507,7 +537,8 @@ def check_new_keys() -> None:
             ok, detail = probe_responses(row["base_url"], row["api_key"], row["model"])
             problem = None if ok else detail
         try:
-            rest("model_keys", "PATCH", f"?user_id=eq.{row['user_id']}&checked_at=is.null",
+            version = urllib.parse.quote(row["updated_at"], safe="")
+            rest("model_keys", "PATCH", f"?user_id=eq.{row['user_id']}&checked_at=is.null&updated_at=eq.{version}",
                  {"checked_at": now(), "check_error": problem}, prefer="return=minimal")
         except Exception as error:
             print("recording a key check failed:", error, flush=True)
@@ -524,34 +555,27 @@ def today_start() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00+00:00")
 
 
-def shared_spent() -> float:
+def shared_model_spend(filters: dict) -> float | None:
+    try:
+        return float(rest("rpc/shared_model_spend", "POST", "", filters))
+    except (OSError, http.client.HTTPException, ValueError, TypeError) as error:
+        print("reading shared model usage failed:", error, flush=True)
+        return None
+
+
+def shared_spent() -> float | None:
     """Estimated spend on the service's key today (UTC): finished jobs plus running ones."""
-    if time.time() - shared["spent_checked"] >= 60:
-        try:
-            rows = api("GET", f"?provider=eq.{SHARED}&started_at=gte.{today_start().replace('+', '%2B')}"
-                              "&status=neq.running&select=cost_usd")
-            shared.update(spent=sum(float(r.get("cost_usd") or 0) for r in rows), spent_checked=time.time())
-        except Exception as error:
-            print("reading today's spend failed:", error, flush=True)
-    return shared["spent"] + sum(live_cost.values())
+    return shared_model_spend({"since": today_start()})
 
 
-def user_spent(user_id: str) -> float:
+def user_spent(user_id: str, excluding_job: str | None = None) -> float | None:
     """What an account has used of the service's key in all: finished jobs plus running ones."""
-    if time.time() - shared["by_user_checked"] >= 30:
-        try:
-            rows = api("GET", f"?provider=eq.{SHARED}&status=neq.running&cost_usd=not.is.null&select=user_id,cost_usd")
-            totals: dict[str, float] = {}
-            for r in rows:
-                totals[r["user_id"]] = totals.get(r["user_id"], 0.0) + float(r["cost_usd"] or 0)
-            shared.update(by_user=totals, by_user_checked=time.time())
-        except Exception as error:
-            print("reading accounts' spend failed:", error, flush=True)
-    return shared["by_user"].get(user_id, 0.0) + sum(cost for (uid, _), cost in live_users.items() if uid == user_id)
+    return shared_model_spend({"account_id": user_id, "excluding_job": excluding_job})
 
 
 def has_credit(user_id: str) -> bool:
-    return user_spent(user_id) < SHARED_USER_LIMIT
+    spent = user_spent(user_id)
+    return spent is not None and spent < SHARED_USER_LIMIT
 
 
 def probe_retrieval() -> tuple[bool, str]:
@@ -571,7 +595,8 @@ def probe_retrieval() -> tuple[bool, str]:
 
 
 def shared_usable() -> bool:
-    return bool(shared["ok"]) and shared_spent() < SHARED_DAILY_LIMIT
+    spent = shared_spent() if shared["ok"] else None
+    return spent is not None and spent < SHARED_DAILY_LIMIT
 
 
 def probe_shared() -> tuple[bool, str]:
@@ -583,22 +608,21 @@ def probe_shared() -> tuple[bool, str]:
         return False, "SHARED_MODEL is not set"
     if not shared_price():
         return False, "no price is known for the shared model (set SHARED_PRICE_INPUT and SHARED_PRICE_OUTPUT), so its limits cannot be kept"
-    cached = answers.get("shared")
-    if cached and time.time() - cached[0] < 300:
-        return cached[1], cached[2]
-    ok, detail = probe_responses(SHARED_BASE_URL, key, SHARED_MODEL)
-    answers["shared"] = (time.time(), ok, "" if ok else f"the shared model does not answer: {detail}")
-    return answers["shared"][1], answers["shared"][2]
+    def check():
+        ok, detail = probe_responses(SHARED_BASE_URL, key, SHARED_MODEL)
+        return ok, "" if ok else f"the shared model does not answer: {detail}"
+    return cached_probe("shared", SHARED_BASE_URL, SHARED_MODEL, key, check)
 
 
 def serving() -> tuple[str, str]:
     """(serving, detail) for the status bar: whose credentials a new job without a key of
     its own would use right now."""
     spent = shared_spent() if shared["ok"] else 0.0
-    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account; ${spent:.2f} used by everyone today"
+    today = "today's usage is unavailable" if spent is None else f"${spent:.2f} used by everyone today"
+    budget = (f"${SHARED_USER_LIMIT:.2f} of model use per account; {today}"
               + (f" of ${SHARED_DAILY_LIMIT:.0f}" if SHARED_DAILY_LIMIT != float("inf") else ""))
     key = f"the model Eureka provides ({SHARED_MODEL})"
-    if SERVE_WITH == "shared" and shared["ok"]:
+    if SERVE_WITH == "shared" and shared["ok"] and spent is not None:
         if spent < SHARED_DAILY_LIMIT:
             return SHARED, f"{key}; {budget}"
         if not vista["online"]:
@@ -606,10 +630,10 @@ def serving() -> tuple[str, str]:
     if vista["online"]:
         return "vista", f"{LITELLM_MODEL if vista['via'] == 'litellm' else VISTA_MODEL} on VISTA" + \
             (" through TACC's gateway" if vista["via"] == "litellm" else "")
-    if shared["ok"] and spent < SHARED_DAILY_LIMIT:
+    if shared["ok"] and spent is not None and spent < SHARED_DAILY_LIMIT:
         return SHARED, f"VISTA is not answering; {key}; {budget}"
     if shared_key():
-        reason = shared["detail"] or ("today's budget is used" if shared["ok"] else "")
+        reason = today if spent is None else shared["detail"] or ("today's budget is used" if shared["ok"] else "")
         return "", f"the model Eureka provides is not usable right now ({reason or vista['detail']}); jobs run on your own model key"
     return "", "Eureka provides no model of its own; jobs run on the model, gateway and key you choose"
 
@@ -699,7 +723,7 @@ def probe_local() -> tuple[bool, str]:
 
 
 def backend_probe_thread() -> None:
-    before = backend["active"]
+    before = (backend["active"], backend_detail(), retrieval["on"], retrieval["detail"])
     try:
         pods_ok, pods_detail = steady_pods(*probe_pods())
         local_ok, local_detail = probe_local()
@@ -711,20 +735,20 @@ def backend_probe_thread() -> None:
             detail += " (for agents in pods the tools run on this server)"
         if on != retrieval["on"] or retrieval["checked"] == 0:
             print("search tools:", "on" if on else f"off ({detail})", flush=True)
-            before = None   # publish
         retrieval.update(on=on, detail=detail, checked=time.time())
     finally:
         backend.update(checked=time.time(), probing=False)
-    if backend["active"] != before:
+    if (backend["active"], backend_detail(), retrieval["on"], retrieval["detail"]) != before:
         print("sandboxes:", backend_detail(), flush=True)
         publish_status()
 
 
 def backend_available() -> str | None:
     """Where a new job's sandboxes go: 'tapis', 'local' (if a slot is free), or None (wait)."""
-    if backend["active"] == "local" and len(local_jobs) >= LOCAL_JOBS:
+    active = backend["active"]
+    if active == "local" and len(local_jobs) >= LOCAL_JOBS:
         return None
-    return backend["active"]
+    return active
 
 
 def backend_detail() -> str:
@@ -743,14 +767,14 @@ def refresh_status() -> None:
     changed = False
     if time.time() - vista["checked"] >= STATUS_EVERY:
         online, via, detail = probe_vista()
-        if online != vista["online"] or via != vista["via"]:
+        if (online, via, detail) != (vista["online"], vista["via"], vista["detail"]):
             changed = True
             if BASE_URL:
                 print("vista", f"online ({via})" if online else f"offline: {detail}", flush=True)
         vista.update(online=online, via=via, detail=detail, checked=time.time())
     if time.time() - shared["checked"] >= STATUS_EVERY:
         ok, detail = probe_shared()
-        if ok != shared["ok"]:
+        if (ok, detail) != (shared["ok"], shared["detail"]):
             changed = True
             print("the model the service provides:", "answers" if ok else detail, flush=True)
         shared.update(ok=ok, detail=detail, checked=time.time())
@@ -762,22 +786,28 @@ def refresh_status() -> None:
         threading.Thread(target=backend_probe_thread, daemon=True).start()
 
 
+status_write = threading.Lock()
+
+
 def publish_status() -> None:
-    try:
-        serve, detail = serving()
-        on_vista = serve == "vista"
-        rest("prover_status", "POST", "", {
-            "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
-            "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
-            "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
-            "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else SHARED_BASE_URL if serve == SHARED else "") or ""),
-            "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else SHARED_MODEL if serve == SHARED else "",
-            "vista_via": vista["via"], "fallback_model": "", "worker_alive_at": now(),
-            "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
-        }, prefer="resolution=merge-duplicates,return=minimal")
-        vista["published"] = time.time()
-    except Exception as error:
-        print("publishing prover status failed:", error, flush=True)
+    # The model poll and the sandbox probe can publish at the same time.
+    with status_write:
+        try:
+            serve, detail = serving()
+            on_vista = serve == "vista"
+            rest("prover_status", "POST", "", {
+                "id": 1, "vista_online": bool(vista["online"]), "checked_at": now(), "detail": vista["detail"],
+                "pool_online": backend["active"] is not None, "pool": backend["active"] or "", "pool_detail": backend_detail(),
+                "retrieval": retrieval["on"], "retrieval_detail": retrieval["detail"], "user_credit_usd": SHARED_USER_LIMIT,
+                "endpoint": re.sub(r"^https?://([^/:]+).*$", r"\1", ((LITELLM_URL if vista["via"] == "litellm" else BASE_URL) if on_vista else SHARED_BASE_URL if serve == SHARED else "") or ""),
+                "model": (LITELLM_MODEL if vista["via"] == "litellm" else VISTA_MODEL) if on_vista else SHARED_MODEL if serve == SHARED else "",
+                "vista_via": vista["via"], "fallback_model": "", "worker_alive_at": now(),
+                "serving": serve, "serving_detail": detail, "harness": HARNESS, "lean": LEAN,
+            }, prefer="resolution=merge-duplicates,return=minimal")
+            vista["published"] = time.time()
+        except Exception as error:
+            vista["published"] = 0
+            print("publishing prover status failed:", error, flush=True)
 
 
 # -- Users' own keys and routing -----------------------------------------------------------
@@ -868,17 +898,29 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
             results = json.loads(output or "[]")
             commands = []
             for r in results if isinstance(results, list) else []:
-                msgs = r.get("messages") or []
-                errors = [str(m.get("text") or m.get("message") or "")[:400] for m in msgs if m.get("severity") == "error"]
-                commands.append({"command": str(r.get("command", ""))[:300], "success": bool(r.get("success")), "errors": errors[:3]})
-            return {"commands": commands[:40], "succeeded": sum(c["success"] for c in commands), "total": len(commands)}
+                msgs = r.get("messages")
+                errors = [str(m.get("text") or m.get("message") or "")[:400] for m in (msgs if isinstance(msgs, list) else [])
+                          if isinstance(m, dict) and m.get("severity") == "error"]
+                verdict = r.get("success")
+                command = {"command": str(r.get("command", ""))[:300], "success": verdict if isinstance(verdict, bool) else None,
+                           "truncated": r.get("truncated") is True, "errors": errors[:3]}
+                preview = r.get("preview", r.get("raw"))
+                if isinstance(preview, str):
+                    command["preview"] = preview[:400]
+                commands.append(command)
+            passed = sum(c["success"] is True for c in commands)
+            failed = sum(c["success"] is False for c in commands)
+            return {"commands": commands[:40], "succeeded": passed, "failed": failed,
+                    "unreported": len(commands) - passed - failed, "total": len(commands)}
         if name == "lean_sync":
             r = json.loads(output or "{}")
             counts = (r.get("diagnostics") or {}).get("counts") or {}
+            if type(counts.get("error")) is not int or counts["error"] < 0:
+                return None
             diags = [{"line": (d.get("range") or {}).get("start", {}).get("line"), "severity": d.get("severity"),
                       "message": str(d.get("message", ""))[:400]}
                      for d in ((r.get("readiness") or {}).get("blocking_diagnostics") or [])]
-            return {"errors": counts.get("error", 0), "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
+            return {"errors": counts["error"], "warnings": counts.get("warning", 0), "total": counts.get("total", 0),
                     "path": r.get("path") or json.loads(arguments or "{}").get("path"), "diagnostics": diags[:20]}
         if name == "shell":
             m = re.search(r"--- exit status: (\d+) ---", output or "")
@@ -898,20 +940,41 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
     return None
 
 
-def turn_reasoning(agent: dict, turn) -> str | None:
-    """The model's reasoning for a completed turn, from the saved response-NNNN.json."""
+def request_number(event: dict) -> int | None:
+    """Compaction can issue more model requests than there are proof turns."""
+    number = event.get("request_number")
+    if isinstance(number, int) and number > 0:
+        return number
+    artifact = event.get("response") or event.get("request")
+    if isinstance(artifact, str):
+        match = re.fullmatch(r"(?:request|response)-(\d{1,12})\.json", Path(artifact).name)
+        if match:
+            return int(match[1])
+    turn = event.get("turn")
+    return turn if isinstance(turn, int) and turn > 0 else None
+
+
+def turn_reasoning(agent: dict, number: int | None) -> str | None:
+    """Provider-visible reasoning and summaries in the completed request's response."""
+    if not agent or not agent.get("artifacts") or not number:
+        return None
     try:
-        if not agent or not agent.get("artifacts") or not turn:
-            return None
-        path = Path(agent["artifacts"]) / f"response-{int(turn):04d}.json"
-        if not path.is_file():
-            return None
-        items = json.load(path.open()).get("items") or []
-        texts = [c.get("text", "") for it in items if it.get("type") == "reasoning" for c in (it.get("content") or []) if isinstance(c, dict)]
-        text = "\n".join(t for t in texts if t)
-        return text or None
+        with (Path(agent["artifacts"]) / f"response-{number:04}.json").open() as response:
+            data = json.load(response)
     except (OSError, ValueError):
         return None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return None
+    texts = []
+    for item in data["items"]:
+        if not isinstance(item, dict) or item.get("type") != "reasoning":
+            continue
+        for field in ("content", "summary"):
+            parts = item.get(field)
+            if isinstance(parts, list):
+                texts.extend(part["text"] for part in parts if isinstance(part, dict)
+                             and isinstance(part.get("text"), str) and part["text"])
+    return "\n".join(texts) or None
 
 
 def note_event(state: dict, event: dict) -> None:
@@ -928,8 +991,8 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(label=event.get("label") or attempt, role=event.get("role") or "", artifacts=event.get("artifacts"),
                      phase="starting sandbox", since=ts)
     elif kind == "model_start" and agent:
-        agent.update(phase="thinking", since=ts, tool=None, turns=max(agent["turns"], int(event.get("turn") or 0)))
-    elif kind == "model" and agent:
+        agent.update(phase="thinking", since=ts, tool=None, request_number=request_number(event), turns=max(agent["turns"], int(event.get("turn") or 0)))
+    elif kind in ("model", "compaction_model") and agent:
         for k in USAGE_KEYS:
             agent["usage"][k] += int((event.get("usage") or {}).get(k, 0))
         agent.update(phase="deciding", since=ts)
@@ -940,7 +1003,7 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(phase="tool", tool=name, since=ts)
         state["tools"][name] = state["tools"].get(name, 0) + 1
     elif kind == "tool" and agent:
-        agent.update(phase="thinking", tool=None, since=ts)
+        agent.update(phase="thinking", tool=None, since=ts, request_number=None)
         if event.get("name") in EDITS and not event.get("error"):
             changed = state["tracker"].edit(attempt, event["name"], event.get("arguments") or "")
             event["_changed"] = changed
@@ -982,7 +1045,9 @@ def read_trace(path: Path, state: dict) -> dict:
                 event = json.loads(line)
             except ValueError:
                 continue
-            kind = event.get("event")
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                continue
+            kind = event["event"]
             note_event(state, event)
             changed = event.pop("_changed", None)
             if kind not in EVENT_SKIP:
@@ -998,12 +1063,13 @@ def read_trace(path: Path, state: dict) -> dict:
                 elif kind == "tool_start" and name in EDITS:
                     row["data"]["summary"] = tool_summary(name, event.get("arguments") or "", "")
                 elif kind == "model":
-                    reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), event.get("turn"))
+                    reasoning = turn_reasoning(state["agents"].get(event.get("attempt")), request_number(event))
                     if reasoning:
                         row["data"]["reasoning"] = reasoning[:20000] + (f"\n… [{len(reasoning)} chars in all]" if len(reasoning) > 20000 else "")
                 state["pending"].append(row)
             if kind == "model":
                 state["turns"] += 1
+            if kind in ("model", "compaction_model"):
                 for k in USAGE_KEYS:
                     state["usage"][k] += int((event.get("usage") or {}).get(k, 0))
             elif kind == "attempt_end":
@@ -1026,68 +1092,82 @@ def usage_record(state: dict, price: dict | None) -> dict:
     return record
 
 
+def activity_tail(path: Path) -> tuple[int, list[bytes]]:
+    """Read the last 64 KiB and discard any line cut by the size limit."""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        offset = max(0, size - 65536)
+        stream.seek(max(0, offset - 1))
+        data = stream.read(size - stream.tell())
+    if offset:
+        data = data.partition(b"\n")[2]
+    return size, data.splitlines()
+
+
 def stream_activity(agent: dict) -> dict:
-    """What the model has streamed so far in the current turn: the newest stream-NNNN.jsonl in
-    the attempt's artifacts (bytes, and whether the last delta was reasoning or output text)."""
-    out = {}
+    number = agent.get("request_number")
+    if not agent.get("artifacts") or not number:
+        return {}
     try:
-        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
-        if not arts or not arts.is_dir():
-            return out
-        streams = sorted(arts.glob("stream-*.jsonl"))
-        if not streams:
-            return out
-        latest = streams[-1]
-        size = latest.stat().st_size
-        out = {"stream_bytes": size, "stream_turn": int(latest.stem.split("-")[-1])}
-        with latest.open("rb") as f:
-            f.seek(max(size - 65536, 0))
-            tail = f.read().decode("utf-8", "replace")
-        lines = tail.splitlines()[1:] if size > 65536 else tail.splitlines()
-        text, last_type = [], ""
-        for line in lines:
-            try:
-                data = json.loads(json.loads(line).get("data") or "{}")
-            except (ValueError, AttributeError):
-                continue
-            kind = data.get("type", "")
-            if kind.endswith(".delta"):
-                last_type = kind
-            if kind == "response.reasoning_text.delta":
-                text.append(data.get("delta", ""))
-            elif kind == "response.output_text.delta":
-                text.append(data.get("delta", ""))
-        if "reasoning_text" in last_type:
-            out["streaming"] = "reasoning"
-        elif "output_text" in last_type:
-            out["streaming"] = "answer"
-        elif "function_call_arguments" in last_type:
-            out["streaming"] = "tool call"
-        joined = "".join(text)
-        if joined:
-            out["thinking"] = joined[-1500:]
+        size, lines = activity_tail(Path(agent["artifacts"]) / f"stream-{number:04}.jsonl")
     except OSError:
-        pass
+        return {}
+    out = {"stream_bytes": size, "stream_turn": agent["turns"]}
+    text = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            data = row.get("data") if isinstance(row, dict) else None
+            if isinstance(data, str):
+                data = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        kind, delta = data.get("type"), data.get("delta")
+        if kind in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.output_text.delta"):
+            if isinstance(delta, str):
+                text.append(delta)
+                out["streaming"] = "answer" if kind == "response.output_text.delta" else "reasoning"
+        elif kind == "response.function_call_arguments.delta":
+            out["streaming"] = "tool call"
+    if text:
+        out["thinking"] = "".join(text)[-1500:]
     return out
 
 
 def sandbox_activity(agent: dict) -> dict:
-    """An agent's TACC pod, from the state the harness keeps beside its artifacts: the pod's
-    id, and while it starts, what Tapis says it is doing."""
-    out = {}
+    """Show the latest pod startup step until the harness records the ready time."""
+    if not agent.get("artifacts"):
+        return {}
+    state = Path(agent["artifacts"]) / "tapis"
     try:
-        state = Path(agent["artifacts"]) / "tapis" if agent.get("artifacts") else None
-        if not state or not state.is_dir():
-            return out
-        out["pod"] = json.loads((state / "pod.json").read_text()).get("id")
-        if (state / "runtime.json").is_file():
-            out["pod_ready_s"] = json.loads((state / "runtime.json").read_text()).get("ready_seconds")
-        elif (state / "startup.jsonl").is_file():
-            last = (state / "startup.jsonl").read_text().strip().splitlines()[-1]
-            step = json.loads(last)
-            out["pod_status"] = " · ".join(str(x) for x in (step.get("status"), step.get("phase"), step.get("message")) if x)[:200]
-    except (OSError, ValueError, IndexError):
+        pod = json.loads((state / "pod.json").read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(pod, dict) or not pod.get("id"):
+        return {}
+    out = {"pod": pod["id"]}
+    try:
+        runtime = json.loads((state / "runtime.json").read_bytes())
+        if isinstance(runtime, dict) and runtime.get("ready_seconds") is not None:
+            return {**out, "pod_ready_s": runtime["ready_seconds"]}
+    except (OSError, ValueError):
         pass
+    try:
+        _, lines = activity_tail(state / "startup.jsonl")
+    except OSError:
+        return out
+    for line in reversed(lines):
+        try:
+            step = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(step, dict):
+            detail = " · ".join(str(step[k]) for k in ("status", "phase", "message") if step.get(k))
+            if detail:
+                out["pod_status"] = detail[:200]
+                break
     return out
 
 
@@ -1146,13 +1226,40 @@ def push_events(job: dict, state: dict) -> None:
 NOT_APPROVED = "Error: this account is not a TACC account approved for the prover; ask for access on the Prove page"
 
 
-def claim(online: bool, keys: dict) -> dict | None:
-    # Jobs stopped from the site before they started.
+def queued_candidates():
+    """Scan oldest first up to the initial queue boundary, even as other workers claim rows."""
+    pending = "?status=eq.queued&cancel_requested_at=is.null"
+    last = api("GET", pending + "&select=id,created_at&order=created_at.desc,id.desc&limit=1")
+    if not last:
+        return
+    end = last[0]
+    date, job_id = end["created_at"], end["id"]
+    upper = f"or(created_at.lt.{date},and(created_at.eq.{date},id.lte.{job_id}))"
+    bounds = [upper]
+    while True:
+        query = urllib.parse.urlencode({"select": "id,user_id,created_at", "order": "created_at.asc,id.asc",
+                                        "limit": 25, "and": "(" + ",".join(bounds) + ")"})
+        rows = api("GET", pending + "&" + query)
+        if not rows:
+            return
+        yield from rows
+        tail = rows[-1]
+        if tail["id"] == end["id"]:
+            return
+        date, job_id = tail["created_at"], tail["id"]
+        bounds = [upper, f"or(created_at.gt.{date},and(created_at.eq.{date},id.gt.{job_id}))"]
+
+
+def claim(online: bool, keys: dict | None = None, *, has_slot: bool = True) -> dict | None:
+    # A queued cancellation can finish even when every sandbox is busy or offline.
     api("PATCH", "?status=eq.queued&cancel_requested_at=not.is.null",
         {"status": "cancelled", "finished_at": now(), "log": "stopped by you before it started"})
-    queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=25")
+    if not has_slot or not backend_available():
+        return None
+    if keys is None:
+        keys = usable_keys()
     service = shared_usable()
-    for job in queued:
+    for job in queued_candidates():
         # The database lets only an approved TACC account queue a job (may_submit()); a row that
         # got here another way is refused, not run.
         try:
@@ -1160,34 +1267,58 @@ def claim(online: bool, keys: dict) -> dict | None:
         except Exception as error:   # Supabase unreachable: leave the job queued for the next pass
             print("could not check prover access for job", job["id"], error, flush=True)
             continue
+        pending = f"?id=eq.{job['id']}&status=eq.queued&cancel_requested_at=is.null"
         if not approved:
-            api("PATCH", f"?id=eq.{job['id']}&status=eq.queued",
+            api("PATCH", pending,
                 {"status": "failed", "finished_at": now(), "log": NOT_APPROVED})
             continue
         route = route_for(job, online, keys, service and has_credit(job["user_id"]))
         if route is None:
             continue
         # Conditional update: if another worker took it first, nothing is returned.
-        taken = api("PATCH", f"?id=eq.{job['id']}&status=eq.queued&cancel_requested_at=is.null",
-                    {"status": "running", "started_at": now()})
+        pool = backend_available()
+        if not pool:
+            return None
+        taken = api("PATCH", pending, {"status": "running", "started_at": now(), "pool": pool})
         if not taken:
             continue
         taken[0]["route"] = route
-        taken[0]["pool"] = backend["active"]
-        if taken[0]["pool"] == "local":
+        if pool == "local":
             local_jobs.add(taken[0]["id"])
         return taken[0]
     return None
 
 
+class DeliveryRefused(Exception):
+    """PostgREST refused the saved result. Leave it available for recovery."""
+
+
 def finish(job: dict, status: str, log: str, proof: str | None = None, usage: dict | None = None,
-           report: str | None = None, files: list | None = None) -> None:
+           report: str | None = None, files: list | None = None, model_error: str | None = None) -> None:
     body = {"status": status, "finished_at": now(), "log": log[-20000:], "proof": proof,
             "report": report[:60000] if report else None, "result_files": files or None, "harness": f"{HARNESS} · {LEAN}".strip(" ·")}
     if usage is not None:
         body["usage"] = usage
         body["cost_usd"] = usage.get("cost_usd")
-    api("PATCH", f"?id=eq.{job['id']}", body)
+    if job.get("provider") == OWN and usage is not None:
+        # Retry the identical result if the database was unavailable or its acknowledgement was lost.
+        delivery = {"job_id": job["id"], "delivery_id": str(uuid.uuid4()), "result": body, "model_error": model_error}
+        delay = 2
+        while True:
+            try:
+                written = rest("rpc/finish_personal_job", "POST", "", delivery)
+                break
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
+                if isinstance(error, urllib.error.HTTPError) and 400 <= error.code < 500 and error.code not in (408, 409, 429):
+                    raise DeliveryRefused(f"database returned HTTP {error.code}") from error
+                print("job", job["id"], "retrying result and usage delivery:", error, flush=True)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+        if not written:
+            return
+    else:
+        if not api("PATCH", f"?id=eq.{job['id']}&status=eq.running", body):
+            return
     if job.get("request_id"):
         # The work goes to the request's branch in the project's repository, to be accepted there.
         try:
@@ -1198,13 +1329,6 @@ def finish(job: dict, status: str, log: str, proof: str | None = None, usage: di
 
 def tail(path: Path) -> str:
     return path.read_text(errors="replace")[-20000:] if path.exists() else ""
-
-
-def key_file_for(base: Path, secret: str) -> Path:
-    path = base / ".model-key"
-    path.touch(mode=0o600)
-    path.write_text(secret)
-    return path
 
 
 def run(job: dict) -> None:
@@ -1224,38 +1348,34 @@ def run(job: dict) -> None:
         rest("project_requests", "PATCH", f"?id=eq.{job['request_id']}", {"status": "running"}, prefer="return=minimal")
     env = harness_env(base)
     env.update(LOGPROBS="false", MAX_TURNS=MAX_TURNS)
-    key_file = None
+    launch_secret = None
     if provider == OWN:
         # The person's gateway is checked again now: what its name resolves to can change.
         endpoint_error = safe_endpoint(key.get("base_url") or "")
         if endpoint_error or not key.get("model"):
             local_jobs.discard(job["id"])
             return finish(job, "failed", f"Error: your model setting cannot be used ({endpoint_error or 'no model is set'}); change it under Use your own key")
-        # The key goes to the harness through a file only it can read, removed as soon as
-        # the run has started (run.sh reads it before backgrounding the harness).
-        key_file = key_file_for(base, key["api_key"])
+        launch_secret = key["api_key"]
         model = key["model"]
-        env.update(BASE_URL=key["base_url"].rstrip("/"), API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=key["base_url"].rstrip("/"), MODEL=model)
         job["price"] = price_of(key)
     elif provider == SHARED:
-        secret = shared_key()
-        if not secret:
+        launch_secret = shared_key()
+        if not launch_secret:
             local_jobs.discard(job["id"])
             return finish(job, "failed", "Error: the service's model key is not available right now; submit again later")
-        key_file = key_file_for(base, secret)
         model = SHARED_MODEL
-        env.update(BASE_URL=SHARED_BASE_URL, API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=SHARED_BASE_URL, MODEL=model)
         job["price"] = shared_price()
     elif vista["via"] == "litellm":
         # Through the gateway: a Tapis access token that outlives the run, handed over the same
         # way (the harness sends it as `Authorization: Bearer`, which the gateway accepts).
-        token = gateway_token(JOB_TIMEOUT + 900)
-        if not token:
+        launch_secret = gateway_token(JOB_TIMEOUT + 900)
+        if not launch_secret:
             local_jobs.discard(job["id"])
             return finish(job, "failed", "Error: VISTA's gateway needs a Tapis token and none could be refreshed")
-        key_file = key_file_for(base, token)
         model = LITELLM_MODEL
-        env.update(BASE_URL=LITELLM_URL, API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=LITELLM_URL, MODEL=model)
     else:
         model = VISTA_MODEL
         env.update(BASE_URL=BASE_URL, API_KEY_FILE=API_KEY_FILE, MODEL=model)
@@ -1276,13 +1396,19 @@ def run(job: dict) -> None:
         args += ["--tapis-backend", str(EUREKA / "scripts/tapis-pod.py"), "--cpus", POD_CPUS, "--memory-mib", POD_MEMORY_MIB]
     (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": job.get("workflow"),
                                                 "provider": provider, "model": model, "pool": job.get("pool"),
-                                                "paper": built["paper"]}) + "\n")
+                                                "paper": built["paper"], "price": job.get("price")}) + "\n")
     api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"), "retrieval": job["retrieval"],
                                         "harness": f"{HARNESS} · {LEAN}".strip(" ·")})
+    key_file = base / ".model-key"
     try:
+        # run.sh reads the key before it backgrounds the harness.
+        if launch_secret is not None:
+            key_file.touch(mode=0o600)
+            key_file.write_text(launch_secret)
+            env["API_KEY_FILE"] = str(key_file)
         start = subprocess.run([EUREKA / "scripts/run.sh", problem, out, *args], capture_output=True, text=True, env=env)
     finally:
-        if key_file:
+        if launch_secret is not None:
             key_file.unlink(missing_ok=True)
     if start.returncode:
         local_jobs.discard(job["id"])
@@ -1308,20 +1434,31 @@ def sources_of(base: Path) -> dict:
         return {}
 
 
-def wait(job: dict, out: Path) -> None:
+def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
     """Wait for the harness run in `out` to exit, then write back its result and usage."""
     pid = int((out / "pid").read_text())
     provider, model = job.get("provider") or "vista", job.get("model")
     metered = provider == OWN
     on_service = provider == SHARED
-    # What its tokens cost (a job picked up after a restart asks again).
-    price = job["price"] if "price" in job else job_price(job)
+    price = job_price(job, out.parent)
     note = f" ({price['note']})" if price else ""
     started = datetime.fromisoformat(job["started_at"]).timestamp() if job.get("started_at") else time.time()
     launched = (out / "pid").stat().st_mtime
     deadline = started + JOB_TIMEOUT
     trace = new_trace_state(sources_of(out.parent))
-    stopped = ""
+    stop_record = out.parent / "stop.json"
+    cancelled = bool(job.get("cancel_requested_at"))
+    stopped = "stopped by you" if cancelled else ""
+    try:
+        saved_stop = json.loads(stop_record.read_text())
+        if not (isinstance(saved_stop, dict) and isinstance(saved_stop.get("reason"), str)
+                and isinstance(saved_stop.get("cancelled"), bool)):
+            raise ValueError("invalid stop record")
+        stopped, cancelled = saved_stop["reason"], saved_stop["cancelled"]
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        print("job", job["id"], "could not read stop reason:", error, flush=True)
     budget_checked = 0.0
     last_progress = None
 
@@ -1338,30 +1475,29 @@ def wait(job: dict, out: Path) -> None:
             print("job", job["id"], "live update failed:", error, flush=True)
 
     cancel_checked = 0.0
-    cancelled = False
-    before = user_spent(job["user_id"]) if on_service else 0.0
+    other_jobs = 0.0
     try:
         while alive(pid, launched):
             read_trace(out / "trace.jsonl", trace)
             publish()
             spent = cost_usd(trace["usage"], price)
             if on_service:
-                live_cost[job["id"]] = spent
-                live_users[(job["user_id"], job["id"])] = spent
-            if time.time() - cancel_checked >= 10:
+                observed = user_spent(job["user_id"], excluding_job=job["id"])
+                if observed is not None:
+                    other_jobs = observed
+            if not stopped and time.time() - cancel_checked >= 10:
                 cancel_checked = time.time()
                 try:
                     row = api("GET", f"?id=eq.{job['id']}&select=cancel_requested_at")
                     if row and row[0].get("cancel_requested_at"):
-                        cancelled = True
-                        stopped = "stopped by you"
+                        stopped, cancelled = "stopped by you", True
                 except Exception as error:
                     print("job", job["id"], "cancel check failed:", error, flush=True)
-            if cancelled:
+            if stopped:
                 pass
             elif time.time() > deadline:
                 stopped = f"stopped after {JOB_TIMEOUT // 60} minutes"
-            elif on_service and before + spent >= SHARED_USER_LIMIT:
+            elif on_service and round(other_jobs + spent, 6) >= SHARED_USER_LIMIT:
                 stopped = (f"stopped: your account has used the ${SHARED_USER_LIMIT:.2f} of model use this service "
                            f"provides{note}; add a model key of your own to continue")
             elif on_service and spent >= SHARED_JOB_LIMIT:
@@ -1379,6 +1515,10 @@ def wait(job: dict, out: Path) -> None:
                 elif row and float(row["spent_usd"]) + spent >= float(row["spend_limit_usd"]):
                     stopped = f"stopped: your spend limit of ${float(row['spend_limit_usd']):.2f} was reached{note}"
             if stopped:
+                try:
+                    write_private(stop_record, json.dumps({"reason": stopped, "cancelled": cancelled}))
+                except OSError as error:
+                    print("job", job["id"], "could not save stop reason:", error, flush=True)
                 print("job", job["id"], stopped, flush=True)
                 subprocess.run([EUREKA / "scripts/stop.sh", out], capture_output=True)
                 while alive(pid, launched):
@@ -1394,78 +1534,110 @@ def wait(job: dict, out: Path) -> None:
         log = full_log[-20000:]
         if stopped:
             log = (log + "\n" + stopped).strip()
-        if result["status"] == "none" and stopped and trace["submitted"]:
-            files = reverify(job, out, trace)
+        if result["status"] == "none" and trace["submitted"] and (stopped or resuming):
+            files = reverify(job, out, trace, start=bool(stopped))
             if files:
                 result = {"status": "verified", "files": files, "report": result["report"]}
                 log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
         files = result["files"]
-        if result["status"] == "verified":
-            finish(job, "verified", log, files[0]["content"], usage=usage, report=result["report"], files=files)
-        elif result["status"] == "reported" and not cancelled:
-            finish(job, "reported", log, usage=usage, report=result["report"], files=files)
-        else:
-            finish(job, "cancelled" if cancelled else "failed", log, usage=usage, report=result["report"], files=files)
-        if metered:
-            error = None
-            if result["status"] == "none":
-                # What stopped the run, for the key panel: a model error ("model request failed ...
-                # 401") or a startup failure before any model call.
-                failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
-                if failed:
-                    error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
-            account(job, provider, usage, error)
+        error = None
+        if metered and result["status"] == "none":
+            failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
+            if failed:
+                error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
+        status = result["status"]
+        if status != "verified" and (status != "reported" or cancelled):
+            status = "cancelled" if cancelled else "failed"
+        proof = files[0]["content"] if status == "verified" else None
+        finish(job, status, log, proof, usage=usage, report=result["report"], files=files, model_error=error)
     finally:
         dropped = evict_build_caches()
         if dropped:
             print("compiled-module caches dropped:", ", ".join(dropped), flush=True)
-        if on_service:
-            # Count it in today's spend straight away (the cached sum is up to a minute old).
-            done = live_cost.pop(job["id"], 0.0)
-            shared["spent"] += done
-            live_users.pop((job["user_id"], job["id"]), None)
-            shared["by_user"][job["user_id"]] = shared["by_user"].get(job["user_id"], 0.0) + done
-
-
-def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
-    """Add a finished job's tokens and cost to the user's key counters."""
-    try:
-        rest("rpc/model_key_add_usage", "POST", "", {
-            "uid": job["user_id"], "prov": provider, "input": usage["input_tokens"],
-            "cached": usage["cached_input_tokens"], "output": usage["output_tokens"],
-            "reasoning": usage["reasoning_tokens"], "cost": usage.get("cost_usd", 0), "error": error,
-        }, prefer="return=minimal")
-    except Exception as err:
-        print("job", job["id"], "usage accounting failed:", err, flush=True)
 
 
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
 
 
-def reverify(job: dict, out: Path, trace: dict) -> list | None:
-    """A candidate that was submitted but whose verification the harness did not finish (stopped
-    by the user, or out of time) is re-checked with the harness's own reverify.sh against the
-    run's trusted template. Returns the verified files, or None."""
-    pools = sorted((out / "store").glob("pool-*"))
-    if not pools:
-        return None
-    for attempt in sorted(trace["submitted"]):
-        agent = trace["agents"].get(attempt) or {}
-        arts = Path(agent["artifacts"]) if agent.get("artifacts") else None
-        candidate = next((p for p in (arts / "candidate", arts / "candidate.lean") if p.exists()), None) if arts else None
-        recheck = out.parent / f"recheck-{attempt}"
-        if not candidate or recheck.exists():
-            continue
-        print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
-        try:
-            subprocess.run([EUREKA / "scripts/reverify.sh", pools[0] / "source", candidate, recheck],
-                           capture_output=True, text=True, timeout=2400, env=harness_env(out.parent))
-        except subprocess.TimeoutExpired:
-            print("job", job["id"], "re-verification timed out", flush=True)
-            continue
-        result = harness_jobs.collect(recheck, "")
+def saved_recheck(recheck: Path) -> tuple[list | None, bool]:
+    """Find a fully published project or a conclusive rejection among previous checks."""
+    rejected = False
+    for folder in (recheck, *sorted(recheck.glob("retry-*"))):
+        result = harness_jobs.collect(folder, "")
         if result["status"] == "verified":
-            return result["files"]
+            return result["files"], False
+        for receipt in folder.glob("store/pool-*/attempts/reverification/result.json"):
+            try:
+                record = json.loads(receipt.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, dict) and record.get("status") == "rejected":
+                rejected = True
+    return None, rejected
+
+
+def legacy_verifier_running(folder: Path) -> bool:
+    """Find an existing Linux reverify.sh or its controller from before verifier locks."""
+    script = os.fsencode(EUREKA / "scripts/reverify.sh")
+    destination = os.fsencode(folder)
+    store = os.fsencode(folder / "store")
+    for proc in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            args = proc.read_bytes().rstrip(b"\0").split(b"\0")
+        except OSError:
+            continue
+        if script in args and args[-1] == destination:
+            return True
+        if os.path.basename(args[0]) == b"harness" and (b"--store", store) in zip(args, args[1:]):
+            return True
+    return False
+
+
+def reverify(job: dict, out: Path, trace: dict, *, start: bool = True) -> list | None:
+    """Deliver a published recheck, or independently verify a stopped run's submitted files."""
+    import fcntl  # The verifier runs on a Unix host.
+
+    attempts = {attempt: out.parent / f"recheck-{attempt}" for attempt in sorted(trace["submitted"])}
+    for folder in attempts.values():
+        if folder.is_dir():
+            files, _ = saved_recheck(folder)
+            if files:
+                return files
+    pools = sorted((out / "store").glob("pool-*"))
+    for attempt, recheck in attempts.items():
+        lock = recheck.parent / (recheck.name + ".lock")
+        if not start and not lock.exists() and not recheck.exists() and not legacy_verifier_running(recheck):
+            continue
+        with lock.open("a") as guard:
+            # The script inherits this open file description, so a replacement worker waits
+            # even if the parent dies while Lean is still running.
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            # A verifier launched by an older worker did not inherit this lock.
+            while legacy_verifier_running(recheck):
+                time.sleep(1)
+            files, rejected = saved_recheck(recheck)
+            if files:
+                return files
+            if not start or not pools or rejected:
+                continue
+            agent = trace["agents"].get(attempt) or {}
+            if not agent.get("artifacts"):
+                continue
+            artifacts = Path(agent["artifacts"])
+            candidate = next((p for p in (artifacts / "candidate", artifacts / "candidate.lean") if p.exists()), None)
+            if candidate is None:
+                continue
+            target = recheck / ("retry-" + uuid.uuid4().hex) if recheck.exists() else recheck
+            print("job", job["id"], f"re-verifying the candidate {attempt} submitted before the stop", flush=True)
+            try:
+                subprocess.run([EUREKA / "scripts/reverify.sh", pools[0] / "source", candidate, target],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2400,
+                               env=harness_env(out.parent), pass_fds=(guard.fileno(),))
+            except subprocess.TimeoutExpired:
+                print("job", job["id"], "re-verification timed out", flush=True)
+            result = harness_jobs.collect(target, "")
+            if result["status"] == "verified":
+                return result["files"]
     return None
 
 
@@ -1487,19 +1659,23 @@ def resume(job: dict) -> None:
     attempts = sorted((HERE / "runs" / job["id"]).glob("*/run/pid"))
     if not attempts:
         # Claimed, but the harness never started: run it again.
-        api("PATCH", f"?id=eq.{job['id']}", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
+        api("PATCH", f"?id=eq.{job['id']}&status=eq.running", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
+        local_jobs.discard(job["id"])
         print("job", job["id"], "requeued (never started)", flush=True)
         return
     print("job", job["id"], "resumed", flush=True)
     if job.get("pool") == "local":
         local_jobs.add(job["id"])
-    wait(job, attempts[-1].parent)
+    wait(job, attempts[-1].parent, resuming=True)
 
 
 def guarded(action, job: dict) -> None:
     """Run one job in its own thread, recording a crash as a failed job."""
     try:
         action(job)
+    except DeliveryRefused as error:
+        local_jobs.discard(job["id"])
+        print("job", job["id"], "result remains on disk; correct the database and restart the worker:", error, flush=True)
     except Exception as error:
         local_jobs.discard(job["id"])
         print("job", job["id"], "crashed:", repr(error), flush=True)
@@ -1541,17 +1717,19 @@ def main() -> None:
             print("listing running jobs failed:", error, flush=True)
             time.sleep(POLL)
     for job in left_running:
+        # Count restored local slots before the first poll, even if their threads start later.
+        if job.get("pool") == "local":
+            local_jobs.add(job["id"])
         start(resume, job)
     while True:
         for id in [id for id, thread in active.items() if not thread.is_alive()]:
             del active[id]
         job = None
         refresh_status()
-        if len(active) < MAX_JOBS and backend_available():
-            try:
-                job = claim(bool(vista["online"]), usable_keys())
-            except Exception as error:  # network blips shouldn't kill the worker
-                print("poll failed:", error, flush=True)
+        try:
+            job = claim(bool(vista["online"]), has_slot=len(active) < MAX_JOBS)
+        except Exception as error:  # network blips shouldn't kill the worker
+            print("poll failed:", error, flush=True)
         if not job:
             time.sleep(POLL)
             continue

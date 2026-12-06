@@ -16,9 +16,52 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - run: python3 -m unittest discover -s tests
-      - run: node --test tests/*.test.mjs
+      - name: Measure Python unit coverage
+        env:
+          PYTHONPATH: tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/coverage-env"
+          py="$RUNNER_TEMP/coverage-env/bin/python"
+          "$py" -m pip install coverage==7.13.4
+          unit_modules=()
+          for path in tests/test_*.py; do
+            # The next step runs Git operations against actual repositories.
+            if [[ "$path" != tests/test_project_git.py ]]; then
+              module=${path##*/}
+              unit_modules+=("${module%.py}")
+            fi
+          done
+          "$py" -m coverage run -m unittest "${unit_modules[@]}"
+          "$py" -m coverage report --fail-under=100
+          "$py" -m coverage json -o python-unit.json
+      - name: Measure project operations against real temporary Git repositories
+        env:
+          PYTHONPATH: tests
+          COVERAGE_FILE: ${{ runner.temp }}/project-git.coverage
+        run: |
+          py="$RUNNER_TEMP/coverage-env/bin/python"
+          "$py" -m coverage run -m unittest test_project_git
+          "$py" -m coverage report --include=project_git.py --fail-under=66
+          "$py" -m coverage json --include=project_git.py -o project-git-integration.json
       - working-directory: site
         run: |
           npm ci
+          npm run test:unit
+          npx --no-install c8 check-coverage --per-file --include=src/app/lib/environment.js --lines=100 --functions=100
+          npx --no-install c8 check-coverage --include=src/app/lib/flatten.js --include=src/app/lib/format.js --include=src/app/lib/router.js --include=src/app/lib/form.js --include=src/app/lib/snippets.js --include=src/lib/engine.js --per-file --100
+          npx --no-install c8 check-coverage --include=src/app/lib/auth.js --include=src/app/data/jobs.js --include=src/app/data/job-history.js --include=src/app/data/files.js --include=src/app/data/repo.js --include=src/app/data/prover.js --include=src/app/data/projects.js --include=src/app/data/explorer.js --include=src/app/data/collab.js --include=src/app/data/runs.js --per-file --100
+          npx --no-install c8 check-coverage --include=src/lib/lean.js --include=src/lib/markdown.js --include=src/app/editor/completion.js --include=src/app/editor/abbreviations.js --include=src/app/editor/palette.js --include=src/app/editor/theme.js --include=src/app/editor/lean.js --include=src/app/editor/diagnostics.js --include=src/app/lib/tex.js --per-file --100
+          npx --no-install c8 check-coverage --include=src/app/lib/blueprint.js --include=src/app/lib/messages.js --include=src/app/lib/trust.js --include=src/app/lib/examples.js --per-file --100
           npm run build
+          npx --no-install playwright install --with-deps chromium
+          npm run test:components
+          npm run test:browser
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portal-unit-coverage
+          path: |
+            python-unit.json
+            project-git-integration.json
+            site/coverage/*/coverage-summary.json
+            site/coverage/*/lcov.info
+          if-no-files-found: error

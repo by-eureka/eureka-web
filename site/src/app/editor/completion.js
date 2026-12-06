@@ -35,7 +35,7 @@ function fromDocument(state) {
     if (text.length < 200000) {
         for (const m of text.matchAll(IDENT_ALL)) {
             const w = m[0];
-            if (w.length < 3 || seen.has(w) || /^\d/.test(w)) continue;
+            if (w.length < 3 || seen.has(w)) continue;
             seen.add(w);
             out.push({ label: w, type: "text" });
         }
@@ -43,9 +43,9 @@ function fromDocument(state) {
     return out;
 }
 
-function leanCompletions(context) {
+export function leanCompletions(context) {
     const word = context.matchBefore(WORD);
-    if (!word || (word.from === word.to && !context.explicit)) return null;
+    if (!word) return null;
     if (context.state.doc.sliceString(word.from - 1, word.from) === "\\") return null; // an abbreviation
     if (word.to - word.from < 2 && !context.explicit) return null;
     const typed = context.state.doc.sliceString(word.from, word.to);

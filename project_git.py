@@ -21,7 +21,7 @@ may do: owner and editor write, viewer and (for public projects) anyone read.
   POST /repo/<id>/init                 create the repository (from the project's saved files)
   POST /repo/<id>/commit               {message, base, changes: [{path, content} | {path, delete} |
                                         {path, rename}]}: one commit on main
-  POST /repo/<id>/restore              {commit}: a new commit that puts that version back
+  POST /repo/<id>/restore              {commit, base?}: restore that tree if the reviewed tip still matches
   POST /repo/<id>/sources              {arxiv} or {name, text}: add an informal source
   POST /repo/<id>/requests             {workflow, scope, prompt, theorems, parent_id}: ask Eureka
   GET  /repo/<id>/requests/<rid>       its suggestion: [{path, before, after}] against main now
@@ -47,6 +47,8 @@ Settings (environment):
   SUPABASE_URL, SUPABASE_SERVICE_KEY_FILE   as worker.py
 """
 
+import argparse
+import hashlib
 import json
 import os
 import re
@@ -199,48 +201,78 @@ def files(pid: str, ref: str = MAIN, only=None) -> tuple[str | None, list[dict]]
     return commit, out
 
 
+def require_new_path(repo_path: Path, name: str, index_env: dict) -> None:
+    parts = name.split("/")
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts))]
+    tracked = git(repo_path, "ls-files", "-z", "--", name, *prefixes, env=index_env)
+    for entry in tracked.decode(errors="replace").split("\0"):
+        if entry == name or entry.startswith(name + "/"):
+            raise Refused(f"{name} already exists", 409)
+        if entry in prefixes:
+            raise Refused(f"{entry} is a file and cannot contain {name}", 409)
+
+
 def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str], branch: str = MAIN,
-           parent: str | None = None, extra_parent: str | None = None) -> tuple[str | None, bool]:
+           parent: str | None = None, extra_parent: str | None = None, *, tree_from: str | None = None,
+           expected_head: str | None = None) -> tuple[str | None, bool]:
     """One commit on `branch` (created from `parent` when it does not exist yet).
     changes: {path, content} writes, {path, delete: true} removes, {path, rename: new} moves.
+    Set create on a write to require a free destination. expected_head pins the branch tip,
+    with an empty string denoting a new branch.
+    tree_from selects a saved tree for restoration while the current branch tip remains the parent.
     Returns (the branch's commit, whether anything changed)."""
     path = repo(pid)
     tip = rev(pid, branch)
+    if expected_head is not None and expected_head != (tip or ""):
+        raise Refused("the project changed while saving; try the save again", 409)
     base = tip or parent
     with tempfile.TemporaryDirectory() as scratch:
         env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
-        if base:
-            git(path, "read-tree", base, env=env)
+        source = tree_from or base
+        if source:
+            git(path, "read-tree", source, env=env)
         for change in changes:
             name = check_path(change.get("path"))
             if change.get("rename"):
                 target = check_path(change["rename"])
-                listed = git(path, "ls-files", "-s", "--", name, env=env).decode().strip()
-                if not listed:
+                listed = git(path, "ls-files", "-s", "-z", "--", name, env=env)
+                meta, _, filename = listed.partition(b"\t")
+                if filename != name.encode() + b"\0":
                     raise Refused(f"{name} does not exist")
-                mode, blob = listed.split()[0], listed.split()[1]
+                if name == target:
+                    continue
+                mode, blob, _ = meta.decode().split()
                 git(path, "update-index", "--index-info", data=f"0 {'0' * 40}\t{name}\n".encode(), env=env)
+                require_new_path(path, target, env)
                 git(path, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{target}", env=env)
             elif change.get("delete"):
                 git(path, "update-index", "--index-info", data=f"0 {'0' * 40}\t{name}\n".encode(), env=env)
             else:
+                if change.get("create"):
+                    require_new_path(path, name, env)
                 content = change.get("content")
                 if not isinstance(content, str) or len(content.encode()) > MAX_FILE:
                     raise Refused(f"{name} is missing its text or is over {MAX_FILE:,} bytes")
                 blob = git(path, "hash-object", "-w", "--stdin", data=content.encode()).decode().strip()
                 git(path, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", env=env)
         new_tree = git(path, "write-tree", env=env).decode().strip()
-    if base and git(path, "rev-parse", base + "^{tree}").decode().strip() == new_tree and not extra_parent:
-        if not tip:   # the branch starts where its parent is
-            git(path, "update-ref", f"refs/heads/{branch}", base)
-        return base, False
-    stamp = {"GIT_AUTHOR_NAME": author[0] or "Someone", "GIT_AUTHOR_EMAIL": author[1] or "unknown@by-eureka.org",
-             "GIT_COMMITTER_NAME": ROBOT[0], "GIT_COMMITTER_EMAIL": ROBOT[1]}
-    parents = [x for p in (base, extra_parent) if p for x in ("-p", p)]
-    sha = git(path, "commit-tree", new_tree, *parents, "-m", message.strip()[:5000] or "Update", env=stamp).decode().strip()
-    git(path, "update-ref", f"refs/heads/{branch}", sha, *([tip] if tip else []))
-    changed_repos.add(pid)
-    return sha, True
+    unchanged = bool(base and git(path, "rev-parse", base + "^{tree}").decode().strip() == new_tree and not extra_parent)
+    if unchanged:
+        if tip:
+            return tip, False
+        sha = base  # A new thread may point directly to its starting commit.
+    else:
+        stamp = {"GIT_AUTHOR_NAME": author[0] or "Someone", "GIT_AUTHOR_EMAIL": author[1] or "unknown@by-eureka.org",
+                 "GIT_COMMITTER_NAME": ROBOT[0], "GIT_COMMITTER_EMAIL": ROBOT[1]}
+        parents = [x for p in (base, extra_parent) if p for x in ("-p", p)]
+        sha = git(path, "commit-tree", new_tree, *parents, "-m", message.strip()[:5000] or "Update", env=stamp).decode().strip()
+    try:
+        git(path, "update-ref", f"refs/heads/{branch}", sha, tip or "")
+    except RuntimeError:
+        if rev(pid, branch) != tip:
+            raise Refused("the project changed while saving; try the save again", 409)
+        raise
+    return sha, not unchanged
 
 
 def log(pid: str, ref: str = MAIN, path: str | None = None, limit: int = 100) -> list[dict]:
@@ -275,17 +307,19 @@ def _names(text: str) -> list[dict]:
 def diff(pid: str, old: str | None, new: str | None) -> list[dict]:
     """Files that differ between two commits, with both texts ({path, before, after}; None =
     absent). Either side may be None (an empty tree)."""
-    a = {e["path"]: e for e in tree(pid, old)[1]} if old else {}
-    b = {e["path"]: e for e in tree(pid, new)[1]} if new else {}
+    if old and new:
+        names = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", old, new)
+    elif old or new:
+        names = git(repo(pid), "ls-tree", "-r", "--name-only", "-z", old or new)
+    else:
+        return []
     out = []
-    for path in sorted(set(a) | set(b)):
-        if a.get(path, {}).get("blob") == b.get(path, {}).get("blob"):
-            continue
+    for path in sorted(names.decode(errors="replace").split("\0")[:-1]):
         if not is_text(path):
             out.append({"path": path, "before": None, "after": None, "binary": True})
             continue
-        out.append({"path": path, "before": read(pid, path, old) if path in a else None,
-                    "after": read(pid, path, new) if path in b else None})
+        out.append({"path": path, "before": read(pid, path, old) if old else None,
+                    "after": read(pid, path, new) if new else None})
     return out
 
 
@@ -370,10 +404,21 @@ def event(pid: str, user: dict, kind: str, payload: dict) -> None:
         print("event not recorded:", kind, error, flush=True)
 
 
+def record_head(pid: str, head: str | None, *, pending_only: bool = False) -> bool:
+    """On an initialization retry, update only a project still waiting for its first head."""
+    path = f"engine_projects?id=eq.{pid}" + ("&repo_ready=eq.false" if pending_only else "")
+    rows = rest(path, "PATCH", {"head": head, "repo_ready": True,
+                                "updated_at": datetime.now(timezone.utc).isoformat()},
+                prefer="return=representation" if pending_only else "return=minimal")
+    return not pending_only or bool(rows)
+
+
 def moved(pid: str, head: str | None) -> None:
-    """Record main's new commit on the project row (live updates) and pass it on (GitHub, backup)."""
-    rest(f"engine_projects?id=eq.{pid}", "PATCH", {"head": head, "repo_ready": True,
-                                                   "updated_at": datetime.now(timezone.utc).isoformat()}, prefer="return=minimal")
+    record_head(pid, head)
+    notify_main(pid, head)
+
+
+def notify_main(pid: str, head: str | None) -> None:
     for hook in after_main:
         try:
             hook(pid, head)
@@ -395,21 +440,23 @@ def init(pid: str, user: dict) -> str | None:
     with lock(pid):
         create(pid)
         head = rev(pid)
-        if head:
-            return head
-        rows = rest(f"engine_project_files?project_id=eq.{pid}&select=position,engine_files(name,content)&order=position")
-        changes, taken = [], set()
-        for row in rows:
-            file = row.get("engine_files") or {}
-            path = harness_jobs_path(file.get("name") or "File")
-            while path.lower() in taken:
-                path = path.removesuffix(".lean") + "_.lean"
-            taken.add(path.lower())
-            changes.append({"path": path, "content": file.get("content") or ""})
-        if not changes:
-            changes = [{"path": "Main.lean", "content": "import Mathlib\n"}]
-        head, _ = commit(pid, changes, "Start the project", author_of(user))
-    moved(pid, head)
+        existing = bool(head)
+        if not existing:
+            rows = rest(f"engine_project_files?project_id=eq.{pid}&select=position,engine_files(name,content)&order=position")
+            changes, taken = [], set()
+            for row in rows:
+                file = row.get("engine_files") or {}
+                path = harness_jobs_path(file.get("name") or "File")
+                while path.lower() in taken:
+                    path = path.removesuffix(".lean") + "_.lean"
+                taken.add(path.lower())
+                changes.append({"path": path, "content": file.get("content") or ""})
+            if not changes:
+                changes = [{"path": "Main.lean", "content": "import Mathlib\n"}]
+            head, _ = commit(pid, changes, "Start the project", author_of(user))
+        updated = record_head(pid, head, pending_only=existing)
+    if updated:
+        notify_main(pid, head)
     return head
 
 
@@ -423,22 +470,31 @@ def harness_jobs_path(name: str) -> str:
     return "/".join(parts) + ".lean"
 
 
+def require_unchanged(pid: str, base: str | None, head: str | None, paths) -> None:
+    if base is None or base == head:
+        return
+    if not isinstance(base, str) or not SHA.fullmatch(base) or not head or not rev(pid, base):
+        raise Refused("the saved revision is no longer available", 409)
+    modified = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", base, head, "--", *sorted(paths))
+    clash = sorted(path.decode(errors="replace") for path in modified.split(b"\0") if path)
+    if clash:
+        raise Refused("changed by someone else since you opened it: " + ", ".join(clash), 409)
+
+
 def save(pid: str, user: dict, body: dict) -> dict:
     changes = body.get("changes")
     if not isinstance(changes, list) or not changes or len(changes) > 200:
         raise Refused("nothing to commit")
+    if not all(isinstance(change, dict) for change in changes):
+        raise Refused("each change must specify a file path")
     with lock(pid):
         head = rev(pid)
         base = body.get("base")
-        if base and head and base != head and SHA.match(str(base)):
-            # Someone committed since this page loaded: refuse only if the same files moved.
-            theirs = {f["path"] for f in diff(pid, base, head)}
-            clash = sorted(theirs & {c.get("path") for c in changes} | theirs & {c.get("rename") for c in changes if c.get("rename")})
-            if clash:
-                raise Refused("changed by someone else since you opened it: " + ", ".join(clash), 409)
-        paths = [c.get("path") for c in changes]
+        paths = [check_path(c.get("path")) for c in changes]
+        affected = set(paths) | {check_path(c["rename"]) for c in changes if c.get("rename")}
+        require_unchanged(pid, base, head, affected)
         message = (body.get("message") or "").strip() or ("Edit " + ", ".join(paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else ""))
-        sha, changed = commit(pid, changes, message, author_of(user))
+        sha, changed = commit(pid, changes, message, author_of(user), expected_head=head or "")
     if changed:
         moved(pid, sha)
         event(pid, user, "commit", {"commit": sha, "message": message, "files": paths[:20]})
@@ -450,19 +506,12 @@ def restore(pid: str, user: dict, body: dict) -> dict:
     if not target:
         raise Refused("no such version", 404)
     with lock(pid):
-        head = rev(pid)
-        now_files = {e["path"] for e in tree(pid, head)[1]}
-        then = files_raw(pid, target)
-        changes = [{"path": p, "content": c} for p, c in then.items()] + [{"path": p, "delete": True} for p in now_files - set(then)]
-        sha, changed = commit(pid, changes, f"Restore the version of {target[:10]}", author_of(user))
+        sha, changed = commit(pid, [], f"Restore the version of {target[:10]}", author_of(user),
+                              tree_from=target, expected_head=body.get("base"))
     if changed:
         moved(pid, sha)
         event(pid, user, "restored", {"commit": sha, "to": target})
     return {"head": sha, "changed": changed}
-
-
-def files_raw(pid: str, ref: str) -> dict[str, str]:
-    return {f["path"]: f["content"] for f in files(pid, ref)[1]}
 
 
 def add_source(pid: str, user: dict, body: dict) -> dict:
@@ -495,6 +544,27 @@ def thread_branch(request: dict) -> str:
     return "eureka/" + (request.get("parent_id") or request["id"])[:13]
 
 
+def check_passage(pid: str, revision: str, source: dict) -> None:
+    """Compare a workbench selection with the immutable Git revision the worker will use."""
+    start, end = source.get("start"), source.get("end")
+    path, quote = source.get("path"), source.get("quote")
+    if (type(start) is not int or type(end) is not int or not 0 <= start < end
+            or not isinstance(path, str) or not path.startswith(SOURCES) or not isinstance(quote, str) or not quote):
+        raise Refused("Select a passage from a project source.")
+    contents = read(pid, path, revision)
+    # DOM offsets count UTF-16 code units, including both units of a supplementary character.
+    encoded = contents.encode("utf-16-le") if contents is not None else b""
+    if end <= len(encoded) // 2:
+        try:
+            passage = encoded[start * 2:end * 2].decode("utf-16-le")
+        except UnicodeDecodeError:
+            pass
+        else:
+            if passage == quote or passage.strip() == quote:
+                return
+    raise Refused("The selected passage changed. Reload the sources and select it again.", 409)
+
+
 def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     """Queue a workflow on the project as it stands on main (or, for a follow-up, on the
     thread's branch): a row of project_requests and the job the worker runs."""
@@ -522,6 +592,9 @@ def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     root = (parent.get("parent_id") or parent["id"]) if parent else None
     branch = parent["branch"] if parent and parent.get("branch") else None
     start = (rev(pid, branch) if branch else None) or head
+    source = scope.get("source") if isinstance(scope.get("source"), dict) else None
+    if source and ("start" in source or "end" in source):
+        check_passage(pid, start, source)
     modules = lean_files(pid, start)
     problem = preflight(pid, start, modules, scope.get("path"))
     if problem:
@@ -536,7 +609,6 @@ def ask(pid: str, proj: dict, user: dict, body: dict) -> dict:
     spec = {"project": pid, "commit": start, "branch": branch, "prompt": compose_prompt(workflow, scope, prompt), "primary": primary}
     if workflow == "disprove" and theorems:
         spec["refute"] = theorems[0]
-    source = scope.get("source") if isinstance(scope.get("source"), dict) else None
     if source and isinstance(source.get("path"), str) and source["path"].startswith(SOURCES):
         spec["source"] = source["path"]
     job = rest("jobs", "POST", {"user_id": user["id"], "workflow": workflow, "theorems": theorems, "spec": spec,
@@ -599,8 +671,10 @@ def compose_prompt(workflow: str, scope: dict, prompt: str) -> str:
     lines = []
     if kind == "declaration" and name:
         lines.append(f"This request is about the declaration `{name}` in {path}. Leave the rest of the project as it is unless the task needs otherwise.")
-    elif kind == "selection" and path:
-        where = f"lines {scope.get('from_line')}-{scope.get('to_line')}" if scope.get("to_line") != scope.get("from_line") else f"line {scope.get('from_line')}"
+    elif kind == "selection" and path and scope.get("from_line") is not None:
+        first = scope["from_line"]
+        last = scope.get("to_line") or first
+        where = f"line {first}" if first == last else f"lines {first}-{last}"
         lines.append(f"This request is about {where} (1-based) of {path}" + (f":\n{str(scope.get('quote'))[:3000]}" if scope.get("quote") else "."))
         if workflow in harness_jobs.DRAFT:
             lines.append("Put what you draft at that place in the file; keep everything else in the file.")
@@ -689,10 +763,9 @@ def auto_accept(pid: str, rid: str, job: dict, spec: dict, sha: str, changed_pat
         if {f["path"] for f in diff(pid, row["base_commit"], head)} & set(changed_paths):
             return False
         changes = [{"path": p, "content": read(pid, p, sha)} for p in changed_paths]
-        new, changed = commit(pid, changes, f"Accept Eureka's {row['workflow']} automatically [checked by Lean]\n\nRequest {rid}",
-                              ROBOT, extra_parent=sha)
-    if changed:
-        moved(pid, new)
+        new, _ = commit(pid, changes, f"Accept Eureka's {row['workflow']} automatically [checked by Lean]\n\nRequest {rid}",
+                              ROBOT, extra_parent=sha, expected_head=head or "")
+    moved(pid, new)  # The verified result is a merge parent, even when the tree is identical.
     rest(f"project_requests?id=eq.{rid}", "PATCH", {"status": "accepted", "accepted_commit": new,
                                                     "resolved_at": datetime.now(timezone.utc).isoformat()}, prefer="return=minimal")
     event(pid, {"id": row["user_id"], "email": row["author_email"]}, "accepted",
@@ -718,10 +791,28 @@ def suggestion(pid: str, rid: str) -> dict:
         return {"request": row, "head": head, "files": []}
     out = []
     for change in diff(pid, row["base_commit"], row["result_commit"]):
+        if change.get("binary"):
+            out.append(change)
+            continue
         now = read(pid, change["path"], head) if head else None
         out.append({"path": change["path"], "base": change["before"], "after": change["after"], "before": now,
                     "moved": now != change["before"]})
     return {"request": row, "head": head, "files": out}
+
+
+def matches_suggestion(pid: str, row: dict, head: str | None, accepted: dict) -> bool:
+    """Whether the applied files and the files already in main reproduce the suggested changes."""
+    if not row.get("result_commit"):
+        return False
+    candidate = diff(pid, row["base_commit"], row["result_commit"])
+    if any(f.get("binary") for f in candidate) or accepted.keys() - {f["path"] for f in candidate}:
+        return False
+    for change in candidate:
+        path = change["path"]
+        content = accepted[path] if path in accepted else (read(pid, path, head) if head else None)
+        if content != change["after"]:
+            return False
+    return True
 
 
 def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
@@ -739,12 +830,14 @@ def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
     if not isinstance(accepted, dict) or not accepted:
         raise Refused("nothing was accepted")
     changes = [{"path": p, "delete": True} if c is None else {"path": p, "content": c} for p, c in accepted.items()]
-    whole = bool(body.get("whole"))
-    message = (f"Accept Eureka's {row['workflow']}" + ("" if whole else " (in part)")
-               + (" [checked by Lean]" if row.get("verified") and whole else "") + f"\n\nRequest {rid}")
     with lock(pid):
+        head = rev(pid)
+        require_unchanged(pid, body.get("base") or row.get("base_commit"), head, [check_path(p) for p in accepted])
+        whole = bool(body.get("whole")) and matches_suggestion(pid, row, head, accepted)
+        message = (f"Accept Eureka's {row['workflow']}" + ("" if whole else " (in part)")
+                   + (" [checked by Lean]" if row.get("verified") and whole else "") + f"\n\nRequest {rid}")
         sha, changed = commit(pid, changes, message, author_of(user),
-                              extra_parent=row.get("result_commit") if whole else None)
+                              extra_parent=row.get("result_commit") if whole else None, expected_head=head or "")
     if changed:
         moved(pid, sha)
     rest(f"project_requests?id=eq.{rid}", "PATCH", {"status": "accepted", "accepted_commit": sha, **stamp}, prefer="return=minimal")
@@ -755,9 +848,6 @@ def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
 
 # -- Backups ---------------------------------------------------------------------------------
 
-changed_repos: set[str] = set()   # repositories with commits not yet copied to Storage
-
-
 def storage(method: str, path: str, data: bytes | None = None, headers: dict | None = None) -> bytes:
     key = SERVICE_KEY_FILE.read_text().strip()
     request = urllib.request.Request(f"{SUPABASE}/storage/v1/{path}", data=data, method=method,
@@ -766,31 +856,57 @@ def storage(method: str, path: str, data: bytes | None = None, headers: dict | N
         return response.read()
 
 
-def backup(pid: str) -> int:
-    """Copy one repository (every branch, the whole history) to Storage; the bytes sent."""
-    if not BACKUP_BUCKET or not exists(pid) or not git(repo(pid), "for-each-ref", "--count=1").strip():
+def backup_signature(refs: bytes) -> bytes:
+    # Bind the receipt to the object store as well as the exact ref names and object IDs.
+    lines = sorted(refs.splitlines())
+    return hashlib.sha256(b"\0".join([SUPABASE.encode(), BACKUP_BUCKET.encode(), *lines])).hexdigest().encode()
+
+
+def backup(pid: str, *, force: bool = True) -> int:
+    """Upload a bundle of all refs. An incremental round skips an already uploaded snapshot."""
+    import fcntl  # The repository server and worker share a Unix filesystem.
+
+    if not BACKUP_BUCKET or not exists(pid):
         return 0
-    with tempfile.TemporaryDirectory() as scratch:
-        bundle = Path(scratch) / "repo.bundle"
-        git(repo(pid), "bundle", "create", str(bundle), "--all")
-        data = bundle.read_bytes()
-    storage("POST", f"object/{BACKUP_BUCKET}/{pid}.bundle", data, {"Content-Type": "application/octet-stream", "x-upsert": "true"})
-    return len(data)
+    path = repo(pid)
+    # Serialize uploaders across processes. Editors and proof workers can still commit during an upload.
+    with (path / "eureka-backup.receipt").open("a+b") as receipt:
+        fcntl.flock(receipt, fcntl.LOCK_EX)
+        refs = git(path, "for-each-ref", "--format=%(objectname) %(refname)")
+        if not refs:
+            return 0
+        head = git(path, "rev-parse", "--verify", "--quiet", "HEAD", check=False).strip()
+        if head:
+            refs += head + b" HEAD\n"
+        receipt.seek(0)
+        if not force and receipt.read() == backup_signature(refs):
+            return 0
+        with tempfile.TemporaryDirectory() as scratch:
+            bundle = Path(scratch) / "repo.bundle"
+            git(path, "bundle", "create", str(bundle), "--all")
+            # A writer may have moved a ref between the initial read and bundle creation.
+            bundled_refs = git(path, "bundle", "list-heads", str(bundle))
+            data = bundle.read_bytes()
+        # If Storage accepts the bytes and then disconnects, its previous receipt is no longer reliable.
+        receipt.seek(0)
+        receipt.truncate()
+        os.fsync(receipt.fileno())
+        storage("POST", f"object/{BACKUP_BUCKET}/{pid}.bundle", data,
+                {"Content-Type": "application/octet-stream", "x-upsert": "true"})
+        receipt.write(backup_signature(bundled_refs))
+        return len(data)
 
 
 def backup_round(everything: bool = False) -> tuple[int, int]:
-    """Copy the repositories that changed (or all of them); (copied, failed)."""
-    todo = sorted(p.name[:-4] for p in REPOS.glob("*.git")) if everything else sorted(changed_repos)
+    """Copy changed repositories, including branches written by the separate proof worker."""
     done = failed = 0
-    for pid in todo:
-        changed_repos.discard(pid)
+    for path in sorted(REPOS.glob("*.git")):
+        pid = path.name[:-4]
         try:
-            with lock(pid):
-                if backup(pid):
-                    done += 1
+            if backup(pid, force=everything):
+                done += 1
         except Exception as error:
             failed += 1
-            changed_repos.add(pid)   # again next round
             print("backup failed:", pid, type(error).__name__, str(error)[:200], flush=True)
     return done, failed
 
@@ -891,26 +1007,29 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
             if action in ("tree", "files"):
                 return {"head": None, "files": [], "paths": [], "role": role, "owner": proj["user_id"]}
             if action == "log":
-                return {"commits": []}
+                return {"head": None, "commits": []}
         ref = query.get("ref") or MAIN
         if action == "file":
-            text = read(pid, query.get("path") or "", ref)
+            head = rev(pid, ref)
+            text = read(pid, query.get("path") or "", head) if head else None
             if text is None:
                 raise Refused("no such file", 404)
-            return {"head": rev(pid, ref), "role": role, "owner": proj["user_id"], "path": query["path"], "content": text}
+            return {"head": head, "role": role, "owner": proj["user_id"], "path": query["path"], "content": text}
         if action == "tree":
             head, entries = tree(pid, ref)
             return {"head": head, "role": role, "owner": proj["user_id"], "files": [{"path": e["path"], "size": e["size"]} for e in entries]}
         if action == "files":
             head, entries = files(pid, ref)
-            listed = tree(pid, ref)[1]
+            listed = tree(pid, head)[1] if head else []
             return {"head": head, "role": role, "owner": proj["user_id"], "files": entries, "paths": [{"path": e["path"], "size": e["size"]} for e in listed]}
         if action == "log":
-            return {"commits": log(pid, ref, query.get("path") or None, int(query.get("limit") or 100))}
+            head = rev(pid, ref)
+            commits = log(pid, head, query.get("path") or None, int(query.get("limit") or 100)) if head else []
+            return {"head": head, "commits": commits}
         if action == "diff":
             old = rev(pid, query["from"]) if query.get("from") else None
             new = rev(pid, query.get("to") or MAIN)
-            if old is None and query.get("from"):
+            if (old is None and query.get("from")) or (new is None and query.get("to")):
                 raise Refused("no such version", 404)
             if query.get("parent") and new:   # what one commit changed
                 first = git(repo(pid), "rev-parse", "--verify", "--quiet", new + "^", check=False).decode().strip()
@@ -940,16 +1059,29 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
     raise Refused("not found", 404)
 
 
-def main() -> None:
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Serve Eureka project repositories or recover a project backup.")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("backup", help="Copy all project repositories to storage")
+    fetch = commands.add_parser("fetch-backup", help="Download a project's Git bundle")
+    fetch.add_argument("project_id")
+    fetch.add_argument("destination", type=Path)
+    args = parser.parse_args()
+    if args.command == "fetch-backup" and not ID.fullmatch(args.project_id):
+        parser.error("expected a project UUID")
+    if args.command and not BACKUP_BUCKET:
+        parser.error("set BACKUP_BUCKET to the project backup bucket")
+
     SERVICE_KEY_FILE.read_text()
     REPOS.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sys.argv[1:2] == ["backup"]:
-        print("copied %d, failed %d" % backup_round(everything=True))
-        return
-    if sys.argv[1:2] == ["fetch-backup"] and len(sys.argv) == 4:
-        Path(sys.argv[3]).write_bytes(storage("GET", f"object/{BACKUP_BUCKET}/{sys.argv[2]}.bundle"))
-        print("saved", sys.argv[3])
-        return
+    if args.command == "backup":
+        copied, failed = backup_round(everything=True)
+        print(f"copied {copied}, failed {failed}")
+        return 1 if failed else 0
+    if args.command == "fetch-backup":
+        args.destination.write_bytes(storage("GET", f"object/{BACKUP_BUCKET}/{args.project_id}.bundle"))
+        print("saved", args.destination)
+        return 0
     if BACKUP_BUCKET:
         threading.Thread(target=backup_loop, daemon=True).start()
     try:
@@ -957,7 +1089,9 @@ def main() -> None:
     except ImportError:
         pass
     print(f"project git on 127.0.0.1:{PORT}; repositories in {REPOS}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", PORT), Handler) as server:
+        server.serve_forever()
+    return 0
 
 
 if __name__ == "__main__":

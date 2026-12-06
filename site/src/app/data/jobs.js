@@ -43,7 +43,7 @@ export function jobTitle(job) {
 const BASE_COLUMNS = "id, created_at, lean, theorems, status, started_at, finished_at, proof, log, provider, model, usage, cost_usd, pool, retrieval, cancel_requested_at, workflow, report, result_files, harness, "
     + "spec_files:spec->files, spec_prompt:spec->>prompt, spec_refute:spec->>refute, paper_arxiv:spec->paper->>arxiv, paper_name:spec->paper->>name";
 const LIST_COLUMNS = BASE_COLUMNS + ", progress_agents:progress->agents, progress_tools:progress->tools, progress_turns:progress->turns";
-const JOB_COLUMNS = BASE_COLUMNS + ", progress";
+const JOB_COLUMNS = BASE_COLUMNS + ", user_id, progress";
 
 // A row as selected above, back in the table's shape (spec, progress).
 function shape(row) {
@@ -86,18 +86,30 @@ export async function getJob(id) {
 }
 
 // The harness trace of a job as the worker streamed it (schema-live.sql), in order.
-export async function listJobEvents(jobId) {
-    const { data, error } = await db.from("job_events").select("seq, ts, attempt, event, turn, data").eq("job_id", jobId).order("seq").limit(5000);
-    if (error) throw error;
-    return data ?? [];
+export async function listJobEvents(jobId, signal) {
+    // New events arrive through Realtime. Start with the newest stored row so a
+    // busy job cannot extend the read, then follow seq across server page limits.
+    const events = [];
+    let before;
+    for (;;) {
+        let query = db.from("job_events").select("seq, ts, attempt, event, turn, data")
+            .eq("job_id", jobId).order("seq", { ascending: false }).limit(1000);
+        if (before !== undefined) query = query.lt("seq", before);
+        if (signal) query = query.abortSignal(signal);
+        const { data, error } = await query;
+        if (error) throw error;
+        if (!data?.length) return events.reverse();
+        events.push(...data);
+        before = data.at(-1).seq;
+    }
 }
 
 // Live updates for one job: its row and new events. Returns the unsubscribe function.
-export function watchJob(jobId, { onJob, onEvent }) {
+export function watchJob(jobId, { onJob, onEvent, onReady }) {
     const channel = db.channel(`job-${jobId}`)
         .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` }, (p) => { const { spec, ...row } = p.new ?? {}; onJob?.(row); })
         .on("postgres_changes", { event: "INSERT", schema: "public", table: "job_events", filter: `job_id=eq.${jobId}` }, (p) => onEvent?.(p.new))
-        .subscribe();
+        .subscribe(status => { if (status === "SUBSCRIBED") onReady?.(); });
     return () => db.removeChannel(channel);
 }
 
@@ -126,7 +138,7 @@ export function phaseLabel(a) {
         case "tool": return `running ${a.tool ?? "a tool"}`;
         case "deciding": return "deciding the next step";
         case "attaching sandbox": return "attaching a sandbox to the Lean pool";
-        case "starting sandbox": return a.pod ? (a.pod_ready_s ? "its TACC pod is up; loading Lean and Mathlib in it (a few minutes on a fresh pod)" : `starting its TACC pod${a.pod_status ? ` (${a.pod_status})` : ""}`) : "starting its sandbox";
+        case "starting sandbox": return a.pod ? (a.pod_ready_s != null ? "its TACC pod is up; loading Lean and Mathlib in it (a few minutes on a fresh pod)" : `starting its TACC pod${a.pod_status ? ` (${a.pod_status})` : ""}`) : "starting its sandbox";
         case "handed back": return "handed its work back to the lead";
         case "reported": return "wrote its report";
         case "compacting": return "summarising a full context to continue";
@@ -141,8 +153,11 @@ export function phaseLabel(a) {
 
 // Ask the worker to stop a queued or running job (the only change a user may make to a job).
 export async function cancelJob(id) {
-    const { error } = await db.from("jobs").update({ cancel_requested_at: new Date().toISOString() }).eq("id", id);
+    const { data, error } = await db.from("jobs").update({ cancel_requested_at: new Date().toISOString() })
+        .eq("id", id).in("status", ["queued", "running"]).is("cancel_requested_at", null)
+        .select("cancel_requested_at").maybeSingle();
     if (error) throw error;
+    return data?.cancel_requested_at ?? null;
 }
 
 export const JOB_STATUS = {
