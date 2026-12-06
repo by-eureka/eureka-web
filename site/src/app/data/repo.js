@@ -33,8 +33,11 @@ export async function repo(pid, action, { method = "GET", body = null, query = n
 // service refuses it if someone else changed the same file since), and who owns the project.
 const heads = new Map();
 const owners = new Map();
+const latestRead = new Map();
 export const headOf = (pid) => heads.get(pid) ?? null;
-export function noteHead(pid, head) { if (head) heads.set(pid, head); }
+export function noteHead(pid, head) {
+    if (head) { latestRead.delete(pid); heads.set(pid, head); }
+}
 
 // A file object the workbench understands.
 export function asFile(pid, path, content, { owner = null, head = null } = {}) {
@@ -43,19 +46,25 @@ export function asFile(pid, path, content, { owner = null, head = null } = {}) {
     return { id: repoId(pid, path), name: path, content, user_id: owner, is_public: false, environment: null, repo: { pid, path, head }, updated_at: null };
 }
 
-export async function repoTree(pid, ref) {
-    const out = await repo(pid, "tree", { query: { ref } });
-    if (!ref) { noteHead(pid, out.head); if (out.owner) owners.set(pid, out.owner); }
-    return out;
+async function readSnapshot(pid, action, query) {
+    if (query.ref) return repo(pid, action, { query });
+    const token = Symbol();
+    latestRead.set(pid, token);
+    try {
+        const out = await repo(pid, action, { query });
+        if (latestRead.get(pid) === token) {
+            noteHead(pid, out.head);
+            if (out.owner) owners.set(pid, out.owner);
+        }
+        return out;
+    } finally {
+        if (latestRead.get(pid) === token) latestRead.delete(pid);
+    }
 }
-export async function repoFiles(pid, ref) {
-    const out = await repo(pid, "files", { query: { ref } });
-    if (!ref) { noteHead(pid, out.head); if (out.owner) owners.set(pid, out.owner); }
-    return out;
-}
+export function repoTree(pid, ref) { return readSnapshot(pid, "tree", { ref }); }
+export function repoFiles(pid, ref) { return readSnapshot(pid, "files", { ref }); }
 export async function repoFile(pid, path, ref) {
-    const r = await repo(pid, "file", { query: { path, ref } });
-    if (!ref) noteHead(pid, r.head);
+    const r = await readSnapshot(pid, "file", { path, ref });
     return asFile(pid, path, r.content, r);
 }
 export async function repoCommit(pid, changes, { message = "", base = undefined } = {}) {

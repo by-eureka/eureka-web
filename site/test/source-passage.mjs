@@ -17,6 +17,7 @@ export async function checkSourcePassage(page, origin, project, headers, destina
         if (await folder.getAttribute("aria-expanded") === "false") await folder.getByRole("button").first().click();
         const file = folder.getByRole("treeitem", { name: destination, exact: true });
         await file.getByRole("button", { name: destination, exact: true }).click();
+        await page.getByRole("tab", { name: destination, exact: true, selected: true }).waitFor();
         const editor = page.locator(".cm-content[contenteditable=true]").first();
         await editor.click();
         await editor.press("ControlOrMeta+Home");

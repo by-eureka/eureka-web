@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { setTimeout as delay } from "node:timers/promises";
 import { checkSourcePassage } from "./source-passage.mjs";
 
 export async function checkProjectReview(page, origin, fixture, environment) {
     const { project, request, base, path, after } = fixture;
     const repo = origin + "/repo/" + project;
+    const stopped = environment ? stoppedSubscription(page, project) : null;
     const endpoint = repo + "/requests/" + request;
     await page.goto(origin + "/app/");
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
@@ -52,6 +54,60 @@ export async function checkProjectReview(page, origin, fixture, environment) {
         console.log("Compiled Lean verified the accepted Git file against the original request");
     }
     assert.equal(await getFile("Other.lean"), "-- unrelated edit\n");
+    await checkThreadReply(page, repo, headers, snapshot.request, stopped);
     await checkSourcePassage(page, origin, project, headers, path);
     console.log("Passed worker suggestion delivery, stale review, reload and Git acceptance in signed-in Chromium");
+}
+
+function stoppedSubscription(page, project) {
+    // Observe the workbench's own subscription on the disposable Realtime service.
+    const result = Promise.withResolvers();
+    page.on("websocket", socket => {
+        if (!new URL(socket.url()).pathname.endsWith("/realtime/v1/websocket")) return;
+        socket.on("framereceived", ({ payload }) => {
+            if (typeof payload !== "string") return;
+            const frame = JSON.parse(payload);
+            const [, , topic, event, packet] = frame;
+            if (topic !== "realtime:project-" + project || event !== "postgres_changes") return;
+            const change = packet.data;
+            if (change.table === "project_requests" && change.record?.status === "cancelled") result.resolve(change.record.id);
+        });
+    });
+    return result.promise;
+}
+
+async function checkThreadReply(page, repo, headers, root, stopped) {
+    await page.getByRole("tab", { name: "Eureka", exact: true }).click();
+    const thread = page.getByRole("listitem").filter({ has: page.locator('a[href$="/' + root.job_id + '"]') });
+    const reply = thread.getByRole("textbox", { name: "Reply to this thread" });
+    const prompt = "Try a shorter proof in the same file.";
+    await reply.fill(prompt);
+    const posted = page.waitForResponse(r => r.request().method() === "POST" && r.url() === repo + "/requests");
+    await thread.getByRole("button", { name: "Send", exact: true }).click();
+    const response = await posted;
+    assert.equal(response.status(), 200);
+    const { id, job_id } = await response.json();
+    const endpoint = repo + "/requests/" + id;
+    await thread.getByText(prompt, { exact: true }).waitFor();
+    const stop = page.waitForResponse(r => r.url() === endpoint + "/cancel" && r.request().method() === "POST");
+    await thread.getByRole("button", { name: "Stop", exact: true }).click();
+    assert.equal((await stop).status(), 200);
+    await thread.getByText("Stopped", { exact: true }).waitFor({ timeout: 20000 });
+    await reply.waitFor();
+    const saved = await page.request.get(endpoint, { headers });
+    assert.equal(saved.status(), 200);
+    const { request } = await saved.json();
+    assert.ok(job_id);
+    assert.equal(request.job_id, job_id);
+    assert.equal(request.parent_id, root.id);
+    assert.equal(request.branch, root.branch);
+    assert.equal(request.base_commit, root.base_commit);
+    assert.deepEqual(request.scope, root.scope);
+    assert.equal(request.status, "cancelled");
+    if (stopped) {
+        assert.equal(await Promise.race([stopped, delay(15000, null, { ref: false })]), id,
+            "Expected the terminal request on the project's Realtime subscription");
+        console.log("Passed Realtime delivery of the cancelled project request");
+    }
+    console.log("Passed signed-in Git follow-up, worker cancellation and live thread readback");
 }

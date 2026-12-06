@@ -24,7 +24,7 @@ WEB = Path(__file__).resolve().parents[2]
 SITE = WEB / "site"
 SCHEMAS = ("schema", "schema-byok", "schema-live", "schema-workflows", "schema-models", "schema-engine",
            "schema-workbench", "schema-projects", "schema-collaboration", "schema-repos", "schema-tapis",
-           "schema-job-usage", "schema-project-file-edits", "schema-project-creation", "schema-lockdown")
+           "schema-job-usage", "schema-project-file-edits", "schema-project-creation", "schema-project-queue-results", "schema-lockdown")
 
 
 def ports(count):
@@ -153,10 +153,18 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
             else:
                 seed_run_history(settings)
             subprocess.run(["node", "test/portal-browser.mjs", mode], cwd=SITE, check=True, env=env)
-            review = subprocess.check_output([sys.executable, str(WEB / "tests/integration/project_review.py")],
-                                             env=repo_env, text=True)
-            subprocess.run(["node", "test/portal-browser.mjs", "--project-review"], cwd=SITE, check=True,
-                           env={**env, "EUREKA_TEST_REVIEW": review})
+            fixture = [sys.executable, str(WEB / "tests/integration/project_review.py")]
+            review = subprocess.check_output(fixture, env=repo_env, text=True)
+            ids = json.loads(review)
+            with subprocess.Popen([*fixture, "--finish-stopped-reply", ids["project"], ids["request"]], env=repo_env) as worker:
+                try:
+                    subprocess.run(["node", "test/portal-browser.mjs", "--project-review"], cwd=SITE, check=True,
+                                   env={**env, "EUREKA_TEST_REVIEW": review}, timeout=150)
+                    if worker.wait(timeout=10) != 0:
+                        raise RuntimeError("The queue worker did not finish the signed-in project reply")
+                finally:
+                    if worker.poll() is None:
+                        worker.terminate()
 
 
 if __name__ == "__main__":
@@ -170,5 +178,5 @@ if __name__ == "__main__":
     portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
-        with local_supabase(root, f"http://127.0.0.1:{portal_port}") as settings:
+        with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=core_gateway is not None) as settings:
             signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment)

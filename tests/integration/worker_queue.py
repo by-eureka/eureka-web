@@ -4,6 +4,7 @@ from multiprocessing import get_context
 import json
 import os
 import socket
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -144,6 +145,48 @@ class WorkerQueue(unittest.TestCase):
     def queue(self, name, number):
         return {"id": str(UUID(int=number)), "user_id": self.accounts[name], "created_at": "2026-01-02T13:00:00Z",
                 "lean": "example : True := trivial", "theorems": ["demo"]}
+
+    def test_prestart_worker_outcomes_reach_the_linked_project_thread(self):
+        w = self.worker
+        project, = w.rest("engine_projects", "POST", body={"name": "Queue results", "user_id": self.accounts["ready"]})
+        pid = project["id"]
+        self.addCleanup(w.rest, "engine_projects", "DELETE", "?id=eq." + pid)
+        before_upgrade = []
+        for number, account, outcome in [(81, "ready", "cancelled"), (82, "unapproved", "failed")]:
+            request, = w.rest("project_requests", "POST", body={"project_id": pid, "user_id": self.accounts[account],
+                              "workflow": "autoprove"})
+            job = {**self.queue(account, number), "request_id": request["id"], "project_id": pid}
+            if outcome == "cancelled":
+                job["cancel_requested_at"] = w.now()
+            w.api("POST", body=job)
+            query = "?id=eq." + request["id"]
+            w.rest("project_requests", "PATCH", query, {"job_id": job["id"]})
+            self.assertIsNone(w.claim(True, {}))
+            stored, = w.api("GET", "?id=eq." + job["id"])
+            self.assertEqual((stored["status"], stored["started_at"]), (outcome, None))
+            thread, = w.rest("project_requests", "GET", query)
+            self.assertEqual((thread["status"], thread["verified"], thread["result_commit"]), (outcome, False, None))
+            if outcome == "failed":
+                self.assertEqual(thread["report"], stored["log"])
+            before_upgrade.append((query, thread))
+        # Older installations already have terminal jobs whose project requests were never updated.
+        for query, _ in before_upgrade:
+            w.rest("project_requests", "PATCH", query, {"status": "queued", "report": None, "verified": None})
+
+        def apply_again(version):
+            directory = self.root / "supabase/migrations"
+            (directory / f"{version}_repair.sql").write_bytes((WEB / "schema-project-queue-results.sql").read_bytes())
+            subprocess.run(["supabase", "--workdir", str(self.root), "migration", "up"], check=True, stdout=subprocess.DEVNULL)
+
+        apply_again("20210101000000")
+        for query, original in before_upgrade:
+            repaired, = w.rest("project_requests", "GET", query)
+            self.assertEqual(repaired, original)
+        query, _ = before_upgrade[0]
+        w.rest("project_requests", "PATCH", query, {"status": "rejected"})
+        apply_again("20210101000001")
+        resolved, = w.rest("project_requests", "GET", query)
+        self.assertEqual(resolved["status"], "rejected")
 
     def test_ready_account_behind_a_page_of_waiting_jobs_is_dispatched_in_order(self):
         # Only the final two jobs have a model. Their timestamps tie and they arrived in reverse ID order.

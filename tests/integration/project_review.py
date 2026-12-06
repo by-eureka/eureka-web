@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -10,9 +11,26 @@ import project_git as projects
 import worker
 
 
+def finish_stopped_reply(pid, parent_id):
+    query = f"?project_id=eq.{pid}&status=eq.queued&cancel_requested_at=not.is.null&select=id,request_id"
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        for job in worker.api("GET", query):
+            if job.get("request_id") and projects.request_row(pid, job["request_id"])["parent_id"] == parent_id:
+                assert worker.claim(False, {}, has_slot=False) is None
+                saved, = worker.api("GET", f"?id=eq.{job['id']}")
+                assert saved["status"] == "cancelled" and saved["started_at"] is None
+                assert projects.request_row(pid, job["request_id"])["status"] == "cancelled"
+                return
+        time.sleep(0.25)
+    raise TimeoutError("The signed-in project did not cancel its follow-up")
+
+
 def main():
     if urlsplit(os.environ["SUPABASE_URL"]).hostname != "127.0.0.1":
         raise ValueError("Use the disposable project database")
+    if sys.argv[1:2] == ["--finish-stopped-reply"]:
+        return finish_stopped_reply(*sys.argv[2:])
     project, = projects.rest("engine_projects?name=eq.Proof%20pair&select=id,name,user_id")
     user = {"id": project["user_id"], "email": "proof-reader@example.test"}
     pid = project["id"]

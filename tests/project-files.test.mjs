@@ -221,3 +221,37 @@ test("a version-write failure is reported to the editor", async t => {
         : Response.json({ id: "file", content: "changed" }));
     await assert.rejects(saveFile("file", { content: "changed" }, "old"), { message: "version store unavailable" });
 });
+
+test("late live reads retain their own snapshot and leave the next save on the latest observed Git head", async t => {
+    const pid = "overlapping-reads", slow = Promise.withResolvers(), reading = Promise.withResolvers();
+    transport(t, async ({ path, body }) => {
+        if (path.endsWith("/files")) { reading.resolve(); return slow.promise; }
+        if (path.endsWith("/tree")) return Response.json({ head: "current", tree: [] });
+        assert.equal(body.base, "current");
+        return Response.json({ head: "saved" });
+    });
+    const older = repo.repoFiles(pid);
+    await reading.promise;
+    await repo.repoTree(pid);
+    slow.resolve(Response.json({ head: "previous", files: [] }));
+    assert.equal((await older).head, "previous");
+    assert.equal(repo.headOf(pid), "current");
+    await repo.repoCommit(pid, []);
+    assert.equal(repo.headOf(pid), "saved");
+});
+
+test("a late file read keeps its original content and cannot rewind a successful commit", async t => {
+    const pid = "committed-before-read", slow = Promise.withResolvers(), reading = Promise.withResolvers();
+    transport(t, async ({ path }) => {
+        if (path.endsWith("/file")) { reading.resolve(); return slow.promise; }
+        return Response.json({ head: "written" });
+    });
+    const opened = repo.repoFile(pid, "A.lean");
+    await reading.promise;
+    await repo.repoCommit(pid, [], { base: "original" });
+    slow.resolve(Response.json({ head: "original", content: "saved draft" }));
+    const file = await opened;
+    assert.equal(file.repo.head, "original");
+    assert.equal(file.content, "saved draft");
+    assert.equal(repo.headOf(pid), "written");
+});

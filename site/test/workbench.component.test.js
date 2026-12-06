@@ -6,7 +6,8 @@ import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
 import { createFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
-import { repoFiles, asFile } from "../src/app/data/repo.js";
+import { repoFiles, asFile, listRequests, watchProject } from "../src/app/data/repo.js";
+import { loadExplorer } from "../src/app/data/explorer.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
@@ -14,7 +15,8 @@ vi.mock(import("../src/app/data/projects.js"), async original => ({
 }));
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
-vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn() }));
+vi.mock(import("../src/app/data/explorer.js"), async original => ({ ...await original(), loadExplorer: vi.fn() }));
+vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 
@@ -43,6 +45,8 @@ beforeEach(async () => {
     projectFiles.mockResolvedValue(files);
     latestSnapshot.mockResolvedValue(null);
     listMembers.mockResolvedValue([]);
+    listRequests.mockResolvedValue([]);
+    watchProject.mockReturnValue(() => {});
     repoFiles.mockResolvedValue({ head: "head", files: files.map(f => ({ path: f.name, content: f.content })) });
     workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
     await expect.element(page.getByRole("tab", { name: "Helper.lean" })).toBeVisible();
@@ -645,4 +649,60 @@ test("a transformation sends the declaration target typed in its options", async
     await form.getByRole("button", { name: "Run theorem2lemma" }).click();
     await vi.waitFor(() => expect(runTool).toHaveBeenCalledOnce());
     expect(runTool.mock.calls[0].slice(0, 2)).toEqual(["theorem2lemma", { content: helper, environment: project.environment, target: "helper" }]);
+});
+
+test("two project head notifications apply the newest Git snapshot to the open editor", async () => {
+    await page.getByRole("tab", { name: "Eureka", exact: true }).click();
+    await vi.waitFor(() => expect(watchProject).toHaveBeenCalledWith(project.id, expect.any(Object)));
+    const { onProject } = watchProject.mock.calls.at(-1)[1];
+    const slow = Promise.withResolvers();
+    const content = helper + "\n-- verified update";
+    const snapshot = (head, saved) => ({ head, files: [{ path: "Helper.lean", content: saved }, { path: "Main.lean", content: main }] });
+    repoFiles.mockReturnValueOnce(slow.promise).mockResolvedValueOnce(snapshot("newest", content));
+    onProject({ head: "earlier" });
+    onProject({ head: "newest" });
+    await vi.waitFor(() => expect(editorText()).toBe(content));
+    slow.resolve(snapshot("earlier", helper + "\n-- old update"));
+    await tick();
+    expect(editorText()).toBe(content);
+
+    const draft = content + "\n-- keep my changes";
+    await sourceEditor().fill(draft);
+    repoFiles.mockResolvedValueOnce(snapshot("collaborator", helper + "\n-- collaborator"));
+    onProject({ head: "collaborator" });
+    await tick();
+    expect(editorText()).toBe(draft);
+    saveFile.mockRejectedValueOnce(new Error("conflict"));
+    await saveCurrent();
+    expect(saveFile.mock.calls.at(-1)[1].base).toBe("newest");
+});
+
+async function askWhileOpeningFile() {
+    const rows = files.map(({ content, ...metadata }) => metadata);
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, repo: true, role: "owner", files: rows }], files: [] });
+    const reading = Promise.withResolvers();
+    getFile.mockReturnValueOnce(reading.promise);
+    prefs.explorer = true;
+    const target = page.getByRole("treeitem", { name: "Main.lean", exact: true });
+    await target.getByRole("button", { name: "Main.lean", exact: true }).click();
+    await page.getByTitle("Ask Eureka about the declaration or lines at the cursor (⌘I)").click();
+    expect(page.getByRole("dialog", { name: "Ask Eureka" }).query()).toBeNull();
+    return reading;
+}
+
+test("a delayed Explorer read opens the request on the file the user selected", async () => {
+    const read = await askWhileOpeningFile();
+    read.resolve(files[1]);
+    const dialog = page.getByRole("dialog", { name: "Ask Eureka" });
+    await dialog.getByRole("button", { name: "this file", exact: true }).click();
+    await expect.element(dialog.getByText("Main.lean", { exact: true })).toBeVisible();
+    expect(editorText()).toBe(main);
+});
+
+test("a failed Explorer read leaves the previous file open without composing a request against it", async () => {
+    const read = await askWhileOpeningFile();
+    read.reject(new Error("cannot read the selected file"));
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("cannot read the selected file"));
+    expect(page.getByRole("dialog", { name: "Ask Eureka" }).query()).toBeNull();
+    expect(editorText()).toBe(helper);
 });

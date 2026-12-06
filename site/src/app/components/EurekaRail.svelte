@@ -3,7 +3,7 @@
     // one runs, what the agent is doing in a sentence; when it is back, how far the result
     // can be trusted and the way to review, accept or turn it down; replies continue a thread
     // on the same branch.
-    import { onMount } from "svelte";
+    import { SvelteSet } from "svelte/reactivity";
     import { listRequests, watchProject, jobProgress, resolveRequest, ask, repoRestore, repoLog } from "../data/repo.js";
     import { phaseLabel } from "../data/jobs.js";
     import { updateProject } from "../data/projects.js";
@@ -15,12 +15,15 @@
     import { badge, btn, primary, small, link, focus, input as inputClass, checkbox } from "../lib/styles.js";
 
     let { project, onreview, onask, onmoved, canWrite = false } = $props();
+    const projectId = $derived(project.id);
     let requests = $state(null);
     let live = $state({}); // job id -> light progress
     let reply = $state({}); // thread id -> text
     let now = $state(Date.now());
     let showSettings = $state(false);
-    let stopping = $state(new Set()); // requests whose Stop was pressed and has not taken effect yet
+    const stopping = new SvelteSet(), sending = new SvelteSet();
+    let refresh;
+    let savingSetting = $state(false);
     let seenNote = $state(typeof localStorage !== "undefined" && localStorage.getItem("eureka.rail.note") === "1");
     const STATUS = {
         queued: ["Waiting for a prover slot", "zinc"], running: ["Working", "sky"], suggested: ["Suggestion ready", "amber"], reported: ["Report", "sky"],
@@ -38,13 +41,6 @@
     const open = $derived((requests ?? []).filter((r) => r.status === "suggested").length);
     export function count() { return open; }
 
-    async function load() { try { requests = await listRequests(project.id); } catch (e) { requests = requests ?? []; toast(e.message || String(e), { tone: "rose" }); } }
-    async function poll() {
-        now = Date.now();
-        for (const r of (requests ?? []).filter((x) => (x.status === "running" || x.status === "queued") && x.job_id)) {
-            try { const p = await jobProgress(r.job_id); if (p) live = { ...live, [r.job_id]: p }; } catch { /* next round */ }
-        }
-    }
     function scopeText(r) {
         const s = r.scope ?? {};
         if (s.source?.path) return `a passage of ${s.source.path.replace(/^sources\//, "")}${s.source.label ? ` (${s.source.label})` : ""}`;
@@ -62,42 +58,115 @@
         return `Turn ${a.turns || 1}: ${phaseLabel(a)}${since > 20000 ? ` for ${ms(since)}` : ""}${others > 0 ? ` · ${others} helper${others === 1 ? "" : "s"} at work` : ""}`;
     }
     async function act(r, action) {
-        try { await resolveRequest(project.id, r.id, action); if (action === "cancel") stopping = new Set([...stopping, r.id]); if (action === "cancel") toast("Stopping… the agent saves its work and its sandbox is removed; that can take a minute.", { timeout: 5000 }); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        const load = refresh;
+        if (action === "cancel") {
+            if (stopping.has(r.id)) return;
+            stopping.add(r.id);
+        }
+        try {
+            await resolveRequest(project.id, r.id, action);
+            if (load !== refresh) return;
+            if (action === "cancel") toast("Stopping… the agent saves its work and its sandbox is removed; that can take a minute.", { timeout: 5000 });
+            await load();
+        } catch (e) {
+            if (load !== refresh) return;
+            stopping.delete(r.id);
+            toast(e.message || String(e), { tone: "rose" });
+        }
     }
     async function send(thread) {
-        const text = (reply[thread.id] ?? "").trim();
-        if (!text) return;
+        const text = (reply[thread.id] ?? "").trim(), load = refresh;
+        if (!text || sending.has(thread.id)) return;
         const last = thread.last;
+        sending.add(thread.id);
         try {
             await ask(project.id, { workflow: last.workflow, prompt: text, parent_id: thread.id, scope: last.scope, theorems: last.scope?.kind === "declaration" && last.scope.name ? [last.scope.name] : [] });
+            if (load !== refresh) return;
             reply = { ...reply, [thread.id]: "" };
-        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+            await load();
+        } catch (e) {
+            if (load === refresh) toast(e.message || String(e), { tone: "rose" });
+        } finally {
+            if (load === refresh) sending.delete(thread.id);
+        }
     }
     // Take an accepted suggestion out again: the project goes back to the commit before it.
     async function undo(r) {
         if (!confirm("Put the project back to how it was just before this was accepted? Anything saved after it is kept in the history and can be restored.")) return;
         try {
-            const commits = await repoLog(project.id, { limit: 200 });
+            const id = project.id, load = refresh;
+            const commits = await repoLog(id, { limit: 200 });
+            if (load !== refresh) return;
             const at = commits.findIndex((c) => c.commit === r.accepted_commit);
             if (at < 0 || !commits[at + 1]) { toast("That commit is no longer in the history.", { tone: "amber" }); return; }
-            const out = await repoRestore(project.id, commits[at + 1].commit);
+            const out = await repoRestore(id, commits[at + 1].commit);
+            if (load !== refresh) return;
             toast("Undone. The project is as it was before.", { tone: "emerald" });
             onmoved?.(out.head);
         } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
     }
-    async function setAuto(on) {
-        try { await updateProject(project.id, { auto_accept: on }); project.auto_accept = on; toast(on ? "Proofs and golfs that Lean's kernel has checked now go straight into the project." : "Every suggestion waits for you again.", { timeout: 3500 }); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+    async function setAuto(field) {
+        const load = refresh, on = field.checked;
+        savingSetting = true;
+        try {
+            await updateProject(project.id, { auto_accept: on });
+            if (load !== refresh) return;
+            project.auto_accept = on;
+            toast(on ? "Proofs and golfs that Lean's kernel has checked now go straight into the project." : "Every suggestion waits for you again.", { timeout: 3500 });
+        } catch (e) {
+            if (load !== refresh) return;
+            field.checked = !!project.auto_accept;
+            toast(e.message || String(e), { tone: "rose" });
+        } finally {
+            if (load === refresh) savingSetting = false;
+        }
     }
     function dismissNote() { seenNote = true; try { localStorage.setItem("eureka.rail.note", "1"); } catch { /* fine */ } }
 
-    onMount(() => {
-        load();
-        const unwatch = watchProject(project.id, { onRequest: () => load(), onProject: (p) => onmoved?.(p.head) });
+    $effect(() => {
+        const id = projectId;
+        let active = true, reading = false, polling = false, revision = 0, lastRead = 0;
+        requests = null; live = {}; reply = {}; stopping.clear(); sending.clear(); savingSetting = false;
+        async function load(quiet = false) {
+            if (!active) return;
+            const version = ++revision;
+            reading = true; lastRead = Date.now();
+            try {
+                const rows = await listRequests(id);
+                if (active && version === revision) requests = rows;
+            } catch (e) {
+                if (active && version === revision && !quiet) {
+                    requests ??= [];
+                    toast(e.message || String(e), { tone: "rose" });
+                }
+            } finally {
+                if (version === revision) reading = false;
+            }
+        }
+        async function poll(initial = false) {
+            if (!active || polling) return;
+            polling = true;
+            try {
+                now = Date.now();
+                const pending = (r) => r.status === "queued" || r.status === "running";
+                // Catch missed subscription events. Idle projects need fewer reads.
+                if (!reading && (initial || requests?.some(pending) || now - lastRead >= 30000)) await load(!initial);
+                if (!active) return;
+                for (const r of (requests ?? []).filter(pending)) {
+                    if (!r.job_id) continue;
+                    try {
+                        const row = await jobProgress(r.job_id);
+                        if (!active) return;
+                        if (row) live = { ...live, [r.job_id]: row };
+                    } catch { /* next round */ }
+                }
+            } finally { polling = false; }
+        }
+        refresh = load;
+        void poll(true);
+        const unwatch = watchProject(id, { onRequest: () => load(), onProject: p => { if (active) onmoved?.(p.head); } });
         const timer = setInterval(poll, 5000);
-        poll();
-        return () => { unwatch(); clearInterval(timer); };
+        return () => { active = false; refresh = undefined; unwatch(); clearInterval(timer); };
     });
 </script>
 
@@ -109,7 +178,7 @@
     </div>
     {#if showSettings}
         <div class="rounded-md border border-white/10 bg-white/[0.02] p-2 text-xs leading-5 text-zinc-400">
-            <label class="flex items-start gap-2"><input type="checkbox" class="{checkbox} mt-0.5" checked={!!project.auto_accept} disabled={!canWrite} onchange={(e) => setAuto(e.currentTarget.checked)} />
+            <label class="flex items-start gap-2"><input type="checkbox" class="{checkbox} mt-0.5" checked={!!project.auto_accept} disabled={!canWrite || savingSetting} onchange={(e) => setAuto(e.currentTarget)} />
                 <span><span class="text-zinc-200">Let checked proofs in without asking.</span> A proof or a golf goes straight into the project when Lean's kernel has verified it against your statements and you have not edited the same files meanwhile. Drafts, refactors and anything that touches a statement always wait for you. Every such commit is in the history and can be undone.</span></label>
         </div>
     {/if}
@@ -171,8 +240,8 @@
                     {/each}
                     {#if canWrite && !["running", "queued"].includes(last.status)}
                         <form onsubmit={(e) => { e.preventDefault(); send(thread); }} class="mt-2 flex gap-1">
-                            <input bind:value={reply[thread.id]} placeholder="Reply to continue from here…" aria-label="Reply to this thread" class="{inputClass} h-7 text-xs" />
-                            <button type="submit" disabled={!(reply[thread.id] ?? "").trim()} class="{btn} h-7 text-xs">Send</button>
+                            <input disabled={sending.has(thread.id)} bind:value={reply[thread.id]} placeholder="Reply to continue from here…" aria-label="Reply to this thread" class="{inputClass} h-7 text-xs" />
+                            <button type="submit" disabled={sending.has(thread.id) || !(reply[thread.id] ?? "").trim()} class="{btn} h-7 text-xs">Send</button>
                         </form>
                     {/if}
                 </li>

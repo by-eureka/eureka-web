@@ -39,7 +39,7 @@
     import ProjectHistory from "../components/ProjectHistory.svelte";
     import SourcePane from "../components/SourcePane.svelte";
     import Welcome from "../components/Welcome.svelte";
-    import { repoFiles, isLean, isSource, isRepoId, parseRepoId, addLink, suggestionOf, noteHead } from "../data/repo.js";
+    import { repoFiles, isLean, isSource, isRepoId, parseRepoId, addLink, suggestionOf } from "../data/repo.js";
     import { createProjectFile } from "../data/projects.js";
     import { flattenImports, moduleOfPath } from "../lib/flatten.js";
     import { FILE_PATH, projectPath } from "../../lib/lean.js";
@@ -90,11 +90,11 @@
         t.text = text; t.file = file; t.name = fileName; t.diag = diag;
         if (editor) { t.state = editor.getState(); t.scroll = editor.getScroll(); }
     }
-    let selection = 0;
+    let selection = 0, openingFile = null;
     let disposed = false;
     onDestroy(() => { disposed = true; });
     function activate(key) {
-        selection++;
+        selection++; openingFile = null;
         if (key === activeKey) return;
         stash();
         const t = tabs.find((x) => x.key === key);
@@ -209,14 +209,19 @@
     async function openSavedFile(f, options = {}) {
         const ticket = options.activate === false ? selection : ++selection;
         const user = auth.session?.user?.id;
+        const read = f.content == null ? getFile(f.id) : null;
+        const target = read && options.activate !== false ? { id: f.id, read } : null;
+        if (options.activate !== false) openingFile = target;
         try {
-            const full = f.content != null ? f : await getFile(f.id);
+            const full = read ? await read : f;
             if (!full || disposed || user !== auth.session?.user?.id) return;
             const superseded = ticket !== selection;
             if (superseded && options.preview) return;
             openTab(full, superseded ? { ...options, activate: false } : options);
         } catch (error) {
             if (!disposed && ticket === selection && user === auth.session?.user?.id) toast(error.message, { tone: "rose" });
+        } finally {
+            if (target === openingFile) openingFile = null;
         }
     }
     async function loadProjectFromQuery(id) {
@@ -263,20 +268,22 @@
     const repoProject = $derived(currentProject?.repo ? currentProject : null);
     const canWrite = $derived(repoProject?.role === "owner" || repoProject?.role === "editor");
     let committed = $state({ pid: null, head: null, files: [] }); // main's text files, as last read
-    let loadingRepo = null;
+    let repoRead = 0;
     async function loadRepo(pid = repoProject?.id) {
-        if (!pid) return;
-        if (loadingRepo === pid) return;
-        loadingRepo = pid;
+        if (!pid) return false;
+        const read = ++repoRead;
         try {
             const r = await repoFiles(pid);
+            if (disposed || read !== repoRead || repoProject?.id !== pid) return false;
             committed = { pid, head: r.head, files: r.files };
             // The prover checks projects against its own toolchain; check with the same one here.
             const p = currentProject?.id === pid ? currentProject : null;
             if (p && !p.environment && environments.some((e) => e.name === "lean-4.35.0") && prefs.environment !== "lean-4.35.0" && !p.switched) { p.switched = true; prefs.environment = "lean-4.35.0"; }
+            return true;
+        } catch (error) {
+            if (!disposed && read === repoRead && repoProject?.id === pid) toast(error.message || String(error), { tone: "rose" });
+            return false;
         }
-        catch (error) { toast(error.message || String(error), { tone: "rose" }); }
-        finally { loadingRepo = null; }
     }
     $effect(() => { const id = repoProject?.id; untrack(() => { if (id && committed.pid !== id) { committed = { pid: id, head: null, files: [] }; loadRepo(id); } }); });
     // The project's Lean files with the text of open tabs laid over them (saved or not).
@@ -294,8 +301,8 @@
     // and bring open tabs that have no unsaved edits up to date.
     async function mainMoved(head) {
         if (!repoProject || (head && head === committed.head)) return;
-        await loadRepo(repoProject.id);
-        noteHead(repoProject.id, committed.head);
+        const pid = repoProject.id;
+        if (!(await loadRepo(pid)) || repoProject?.id !== pid) return;
         stash();
         for (const t of tabs) {
             if (!t.file?.repo || t.file.repo.pid !== repoProject.id) continue;
@@ -327,13 +334,12 @@
         const projectId = repoProject?.id;
         if (!projectId) return true;
         const dirtyTabs = tabs.filter(t => t.file?.repo?.pid === projectId && tabDirty(t));
-        if (!dirtyTabs.length) return true;
+        if (!dirtyTabs.length) return committed.pid === projectId && committed.head ? true : loadRepo(projectId);
         saving = true;
         try {
             for (const t of dirtyTabs) await saveTab(t);
             if (repoProject?.id !== projectId) return false;
-            await loadRepo(projectId);
-            if (repoProject?.id !== projectId) return false;
+            if (!(await loadRepo(projectId)) || repoProject?.id !== projectId) return false;
             if (tabs.some(t => t.file?.repo?.pid === projectId && tabDirty(t))) {
                 toast("The project has newer unsaved edits.", { tone: "amber" });
                 return false;
@@ -344,9 +350,15 @@
         finally { saving = false; }
     }
     async function openAsk(source = null, anchor = null) {
+        const target = openingFile;
+        if (target) {
+            try { await target.read; } catch { return; } // The file opener reports the read error.
+            if (disposed || file?.id !== target.id || openingFile) return;
+        }
         if (!repoProject) { toast("Open a project to ask Eureka in place. Projects keep your files with their history.", { tone: "amber", action: { label: "Projects", run: () => navigate(href("projects")) } }); return; }
         if (!canWrite) { toast("You can read this project but not ask for changes to it.", { tone: "amber" }); return; }
-        if (!(await commitOpenEdits())) return;
+        const pid = repoProject.id, selectedFile = file?.id;
+        if (!(await commitOpenEdits()) || disposed || repoProject?.id !== pid || file?.id !== selectedFile || openingFile) return;
         const selection = editor?.selection?.() ?? null;
         const coords = anchor ?? (() => { const c = editor?.cursorCoords?.(); return c ? { x: c.left, y: c.bottom } : null; })();
         const onLean = activePath && isLean(activePath);

@@ -457,32 +457,47 @@ async function checkProjectPageFiles(page, repo, pid, authorization) {
 }
 
 async function checkExplorerSelection(page, repo, explorer) {
-    const slow = Promise.withResolvers(), release = Promise.withResolvers();
     const pattern = repo + "/file?**";
-    const listener = async route => {
-        if (new URL(route.request().url()).searchParams.get("path") !== "Imported.lean") return route.continue();
-        const response = await route.fetch();
-        slow.resolve();
-        await release.promise;
-        await route.fulfill({ response });
-    };
-    await page.route(pattern, listener);
     const open = name => explorer.getByRole("tree", { name: "Projects" }).getByRole("treeitem", { name, exact: true }).getByRole("button", { name, exact: true }).click();
-    try {
-        await open("Imported.lean");
-        await slow.promise;
+    async function whileOpening(check) {
+        const fetching = Promise.withResolvers(), finish = Promise.withResolvers();
+        const listener = async route => {
+            if (new URL(route.request().url()).searchParams.get("path") !== "Imported.lean") return route.continue();
+            const response = await route.fetch();
+            fetching.resolve(); await finish.promise;
+            await route.fulfill({ response });
+        };
+        await page.route(pattern, listener);
+        try {
+            await open("Imported.lean");
+            await fetching.promise;
+            await check(finish.resolve);
+        } finally {
+            finish.resolve();
+            await page.unroute(pattern, listener);
+        }
+    }
+    await whileOpening(async release => {
         await open("FromExplorer.lean");
         await page.getByRole("tab", { name: "FromExplorer.lean", selected: true }).waitFor();
         const finished = page.waitForResponse(r => r.url().startsWith(repo + "/file?") && new URL(r.url()).searchParams.get("path") === "Imported.lean");
-        release.resolve();
+        release();
         const response = await finished; await response.finished();
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
         assert.equal(await page.getByRole("tab", { name: "FromExplorer.lean", selected: true }).count(), 1);
         assert.equal(await page.getByRole("tab", { name: "Imported.lean" }).count(), 0);
-    } finally {
-        release.resolve();
-        await page.unroute(pattern, listener);
-    }
+    });
+    await whileOpening(async release => {
+        await page.getByTitle("Ask Eureka about the declaration or lines at the cursor (⌘I)").click();
+        const dialog = page.getByRole("dialog", { name: "Ask Eureka" });
+        assert.equal(await dialog.count(), 0, "A request cannot target the previous editor while the selected file is loading");
+        release();
+        await page.getByRole("tab", { name: "Imported.lean", selected: true }).waitFor();
+        await dialog.getByRole("button", { name: "this file", exact: true }).click();
+        await dialog.getByText("Imported.lean", { exact: true }).waitFor();
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+        console.log("Passed opening a workbench request while the selected Git file is loading");
+    });
 }
 
 async function checkSavedFileProject(page, origin, database, headers, records, gitProject) {
