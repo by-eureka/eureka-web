@@ -304,17 +304,19 @@ def _names(text: str) -> list[dict]:
 def diff(pid: str, old: str | None, new: str | None) -> list[dict]:
     """Files that differ between two commits, with both texts ({path, before, after}; None =
     absent). Either side may be None (an empty tree)."""
-    a = {e["path"]: e for e in tree(pid, old)[1]} if old else {}
-    b = {e["path"]: e for e in tree(pid, new)[1]} if new else {}
+    if old and new:
+        names = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", old, new)
+    elif old or new:
+        names = git(repo(pid), "ls-tree", "-r", "--name-only", "-z", old or new)
+    else:
+        return []
     out = []
-    for path in sorted(set(a) | set(b)):
-        if a.get(path, {}).get("blob") == b.get(path, {}).get("blob"):
-            continue
+    for path in sorted(names.decode(errors="replace").split("\0")[:-1]):
         if not is_text(path):
             out.append({"path": path, "before": None, "after": None, "binary": True})
             continue
-        out.append({"path": path, "before": read(pid, path, old) if path in a else None,
-                    "after": read(pid, path, new) if path in b else None})
+        out.append({"path": path, "before": read(pid, path, old) if old else None,
+                    "after": read(pid, path, new) if new else None})
     return out
 
 
@@ -452,6 +454,17 @@ def harness_jobs_path(name: str) -> str:
     return "/".join(parts) + ".lean"
 
 
+def require_unchanged(pid: str, base: str | None, head: str | None, paths) -> None:
+    if base is None or base == head:
+        return
+    if not isinstance(base, str) or not SHA.fullmatch(base) or not head or not rev(pid, base):
+        raise Refused("the saved revision is no longer available", 409)
+    modified = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", base, head, "--", *sorted(paths))
+    clash = sorted(path.decode(errors="replace") for path in modified.split(b"\0") if path)
+    if clash:
+        raise Refused("changed by someone else since you opened it: " + ", ".join(clash), 409)
+
+
 def save(pid: str, user: dict, body: dict) -> dict:
     changes = body.get("changes")
     if not isinstance(changes, list) or not changes or len(changes) > 200:
@@ -462,15 +475,8 @@ def save(pid: str, user: dict, body: dict) -> dict:
         head = rev(pid)
         base = body.get("base")
         paths = [check_path(c.get("path")) for c in changes]
-        if base is not None and base != head:
-            if not isinstance(base, str) or not SHA.fullmatch(base) or not head or not rev(pid, base):
-                raise Refused("the saved revision is no longer available", 409)
-            # The tree shown in the browser is size-limited. Check the affected paths directly in Git.
-            affected = set(paths) | {check_path(c["rename"]) for c in changes if c.get("rename")}
-            modified = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", base, head, "--", *sorted(affected))
-            clash = sorted(path.decode(errors="replace") for path in modified.split(b"\0") if path)
-            if clash:
-                raise Refused("changed by someone else since you opened it: " + ", ".join(clash), 409)
+        affected = set(paths) | {check_path(c["rename"]) for c in changes if c.get("rename")}
+        require_unchanged(pid, base, head, affected)
         message = (body.get("message") or "").strip() or ("Edit " + ", ".join(paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else ""))
         sha, changed = commit(pid, changes, message, author_of(user), expected_head=head or "")
     if changed:
@@ -716,7 +722,7 @@ def auto_accept(pid: str, rid: str, job: dict, spec: dict, sha: str, changed_pat
             return False
         changes = [{"path": p, "content": read(pid, p, sha)} for p in changed_paths]
         new, changed = commit(pid, changes, f"Accept Eureka's {row['workflow']} automatically [checked by Lean]\n\nRequest {rid}",
-                              ROBOT, extra_parent=sha)
+                              ROBOT, extra_parent=sha, expected_head=head or "")
     if changed:
         moved(pid, new)
     rest(f"project_requests?id=eq.{rid}", "PATCH", {"status": "accepted", "accepted_commit": new,
@@ -744,10 +750,28 @@ def suggestion(pid: str, rid: str) -> dict:
         return {"request": row, "head": head, "files": []}
     out = []
     for change in diff(pid, row["base_commit"], row["result_commit"]):
+        if change.get("binary"):
+            out.append(change)
+            continue
         now = read(pid, change["path"], head) if head else None
         out.append({"path": change["path"], "base": change["before"], "after": change["after"], "before": now,
                     "moved": now != change["before"]})
     return {"request": row, "head": head, "files": out}
+
+
+def matches_suggestion(pid: str, row: dict, head: str | None, accepted: dict) -> bool:
+    """Whether the applied files and the files already in main reproduce the suggested changes."""
+    if not row.get("result_commit"):
+        return False
+    candidate = diff(pid, row["base_commit"], row["result_commit"])
+    if any(f.get("binary") for f in candidate) or accepted.keys() - {f["path"] for f in candidate}:
+        return False
+    for change in candidate:
+        path = change["path"]
+        content = accepted[path] if path in accepted else (read(pid, path, head) if head else None)
+        if content != change["after"]:
+            return False
+    return True
 
 
 def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
@@ -765,12 +789,14 @@ def resolve(pid: str, user: dict, rid: str, action: str, body: dict) -> dict:
     if not isinstance(accepted, dict) or not accepted:
         raise Refused("nothing was accepted")
     changes = [{"path": p, "delete": True} if c is None else {"path": p, "content": c} for p, c in accepted.items()]
-    whole = bool(body.get("whole"))
-    message = (f"Accept Eureka's {row['workflow']}" + ("" if whole else " (in part)")
-               + (" [checked by Lean]" if row.get("verified") and whole else "") + f"\n\nRequest {rid}")
     with lock(pid):
+        head = rev(pid)
+        require_unchanged(pid, body.get("base") or row.get("base_commit"), head, [check_path(p) for p in accepted])
+        whole = bool(body.get("whole")) and matches_suggestion(pid, row, head, accepted)
+        message = (f"Accept Eureka's {row['workflow']}" + ("" if whole else " (in part)")
+                   + (" [checked by Lean]" if row.get("verified") and whole else "") + f"\n\nRequest {rid}")
         sha, changed = commit(pid, changes, message, author_of(user),
-                              extra_parent=row.get("result_commit") if whole else None)
+                              extra_parent=row.get("result_commit") if whole else None, expected_head=head or "")
     if changed:
         moved(pid, sha)
     rest(f"project_requests?id=eq.{rid}", "PATCH", {"status": "accepted", "accepted_commit": sha, **stamp}, prefer="return=minimal")
@@ -937,7 +963,7 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
         if action == "diff":
             old = rev(pid, query["from"]) if query.get("from") else None
             new = rev(pid, query.get("to") or MAIN)
-            if old is None and query.get("from"):
+            if (old is None and query.get("from")) or (new is None and query.get("to")):
                 raise Refused("no such version", 404)
             if query.get("parent") and new:   # what one commit changed
                 first = git(repo(pid), "rev-parse", "--verify", "--quiet", new + "^", check=False).decode().strip()

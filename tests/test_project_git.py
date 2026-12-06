@@ -361,6 +361,57 @@ class Requests(Base):
         self.assertIn("[checked by Lean]", pg.log(PID)[0]["subject"])
         self.assertEqual(request["accepted_commit"], done["head"])
 
+    def test_accept_preserves_a_newer_edit_to_a_reviewed_file(self):
+        self.ask()
+        job = self.tables["jobs"][0]
+        path = "Demo/Basic.lean"
+        candidate = A.replace("sorry", "trivial")
+        pg.job_done(job, "verified", [{"path": path, "content": candidate}], None)
+        review = pg.suggestion(PID, RID)
+        later = pg.save(PID, ALICE, {"changes": [{"path": path, "content": A + "-- saved later\n"}]})["head"]
+        with self.assertRaises(pg.Refused) as conflict:
+            pg.resolve(PID, ALICE, RID, "accept", {"files": {path: candidate}, "whole": True, "base": review["head"]})
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(pg.rev(PID), later)
+        self.assertEqual(self.tables["project_requests"][0]["status"], "suggested")
+        self.assertEqual(pg.read(PID, path), A + "-- saved later\n")
+        fresh = pg.suggestion(PID, RID)
+        self.assertTrue(fresh["files"][0]["moved"])
+        pg.resolve(PID, ALICE, RID, "accept", {"files": {path: candidate}, "base": fresh["head"], "whole": True})
+        self.assertEqual(pg.read(PID, path), candidate)
+
+    def test_partial_review_does_not_inherit_the_verified_result_when_a_file_is_missing(self):
+        self.ask()
+        job = self.tables["jobs"][0]
+        outputs = [{"path": name, "content": text.replace("sorry", "trivial")}
+                   for name, text in (("Demo/Basic.lean", A), ("Demo/Main.lean", B))]
+        pg.job_done(job, "verified", outputs, None)
+        review = pg.suggestion(PID, RID)
+        with patch.object(pg, "MAX_PATHS", 1):
+            self.assertEqual({f["path"] for f in pg.suggestion(PID, RID)["files"]}, {f["path"] for f in outputs})
+            pg.resolve(PID, ALICE, RID, "accept", {"files": {outputs[0]["path"]: outputs[0]["content"]},
+                                                   "whole": True, "base": review["head"]})
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+        entry = pg.log(PID)[0]
+        self.assertIn("(in part)", entry["subject"])
+        self.assertNotIn("[checked by Lean]", entry["subject"])
+        self.assertEqual(len(pg.git(pg.repo(PID), "rev-list", "--parents", "-1", entry["commit"]).split()), 2)
+        event = self.tables["engine_project_events"][-1]
+        self.assertFalse(event["payload"]["verified"])
+
+    def test_automatic_review_detects_a_changed_file_beyond_the_browser_listing(self):
+        self.ask()
+        self.tables["engine_projects"] = [{"id": PID, "auto_accept": True}]
+        job = self.tables["jobs"][0]
+        path = "Demo/Main.lean"
+        candidate = B.replace("sorry", "trivial")
+        saved = pg.save(PID, ALICE, {"changes": [{"path": path, "content": B + "-- collaborator\n"}]})["head"]
+        with patch.object(pg, "MAX_PATHS", 1):
+            pg.job_done(job, "verified", [{"path": path, "content": candidate}], None)
+        self.assertEqual(pg.rev(PID), saved)
+        self.assertEqual(pg.read(PID, path), B + "-- collaborator\n")
+        self.assertEqual(self.tables["project_requests"][0]["status"], "suggested")
+
     def test_follow_ups_build_on_the_thread_branch(self):
         row = self.ask()
         job = {**self.tables["jobs"][0], "request_id": RID}

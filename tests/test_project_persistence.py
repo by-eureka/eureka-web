@@ -281,3 +281,83 @@ class ProjectReadContract(unittest.TestCase):
         with patch.object(pg, "log", return_value=[{"commit": REV}]) as log:
             self.assertEqual(self.get("log", ref="snapshot", path="A.lean", limit="8"), {"commits": [{"commit": REV}]})
             log.assert_called_once_with(PID, "snapshot", "A.lean", 8)
+
+    def test_unknown_comparison_target_never_looks_like_a_deleted_project(self):
+        self.rev.side_effect = lambda pid, ref=pg.MAIN: None if ref == "unknown" else REV
+        for query in [{"from": REV, "to": "unknown"}, {"from": "unknown", "to": REV}]:
+            with self.subTest(query=query), patch.object(pg, "diff") as diff:
+                with self.assertRaises(pg.Refused) as missing:
+                    self.get("diff", **query)
+                self.assertEqual(missing.exception.status, 404)
+                diff.assert_not_called()
+
+    def test_commit_review_compares_the_first_parent_and_handles_the_first_commit(self):
+        with patch.object(pg, "git", side_effect=[b"previous\n", b""]), patch.object(pg, "diff", return_value=[]) as diff:
+            self.assertEqual(self.get("diff", to=REV, parent="1"), {"from": "previous", "to": REV, "files": []})
+            self.assertEqual(self.get("diff", to=REV, parent="1"), {"from": None, "to": REV, "files": []})
+            self.assertEqual(diff.call_args_list, [call(PID, "previous", REV), call(PID, None, REV)])
+
+
+class GitObjects(unittest.TestCase):
+    def test_branch_and_commit_references_resolve_independently(self):
+        with patch.object(pg, "git", side_effect=[b"", (REV + "\n").encode(), (REV + "\n").encode()]) as git:
+            self.assertIsNone(pg.rev(PID))
+            self.assertEqual(pg.rev(PID, "eureka/review"), REV)
+            self.assertEqual(pg.rev(PID, REV), REV)
+            self.assertEqual([c.args[-1] for c in git.call_args_list],
+                             ["refs/heads/main^{commit}", "refs/heads/eureka/review^{commit}", REV + "^{commit}"])
+            with self.assertRaises(pg.Refused):
+                pg.rev(PID, "")
+            self.assertEqual(git.call_count, 3)
+
+    def test_tree_is_bounded_for_browsing_and_keeps_blob_sizes_and_spaces(self):
+        listing = (b"100644 blob a 12\tDoc Files/one note.md\0"
+                   b"160000 commit c -\tshared\0"
+                   b"100644 blob b 0\tMain.lean\0")
+        with patch.object(pg, "rev", side_effect=[None, REV, REV]), patch.object(pg, "git", return_value=listing) as git:
+            self.assertEqual(pg.tree(PID), (None, []))
+            git.assert_not_called()
+            expected = [{"path": "Doc Files/one note.md", "size": 12, "blob": "a"},
+                        {"path": "Main.lean", "size": 0, "blob": "b"}]
+            self.assertEqual(pg.tree(PID, REV), (REV, expected))
+            with patch.object(pg, "MAX_PATHS", 1):
+                self.assertEqual(pg.tree(PID), (REV, expected[:1]))
+
+    def test_history_keeps_file_changes_subject_and_body_and_limits_path_queries(self):
+        record = "\x1e" + "\x1f".join([REV, "Author", "reader@example.test", "2026-12-01", "Review",
+                                         "Request with two lines\n\nSecond", "\nM\tMain.lean\nR100\tOld.lean\tNew.lean\n"])
+        with patch.object(pg, "rev", side_effect=[None, REV, REV]), patch.object(pg, "git", return_value=record.encode()) as git:
+            self.assertEqual(pg.log(PID), [])
+            entry, = pg.log(PID, "review", path="Main.lean", limit=1001)
+            self.assertIn("-500", git.call_args.args)
+            self.assertEqual(git.call_args.args[-2:], ("--", "Main.lean"))
+            self.assertEqual((entry["commit"], entry["subject"], entry["body"]), (REV, "Review", "Request with two lines\n\nSecond"))
+            self.assertEqual(entry["files"], [{"status": "M", "path": "Main.lean"}, {"status": "R", "path": "New.lean"}])
+            pg.log(PID, limit=0)
+            self.assertIn("-1", git.call_args.args)
+
+    def test_diff_reads_changed_text_at_both_revisions_and_keeps_binary_data_out_of_review(self):
+        text = {("old", "A.lean"): "old", ("new", "A.lean"): "new", ("new", "Empty.md"): ""}
+        def blob(pid, path, ref):
+            return text.get((ref, path))
+        listing = b"Empty.md\0A.lean\0figure.pdf\0"
+        with patch.object(pg, "git", return_value=listing) as git, patch.object(pg, "read", side_effect=blob) as read:
+            self.assertEqual(pg.diff(PID, None, None), [])
+            git.assert_not_called()
+            delta = pg.diff(PID, "old", "new")
+            self.assertEqual(delta, [{"path": "A.lean", "before": "old", "after": "new"},
+                                    {"path": "Empty.md", "before": None, "after": ""},
+                                    {"path": "figure.pdf", "before": None, "after": None, "binary": True}])
+            for old, new, field in [(None, "new", "before"), ("old", None, "after")]:
+                self.assertTrue(all(row[field] is None for row in pg.diff(PID, old, new)))
+            self.assertFalse(any(c.args[1] == "figure.pdf" for c in read.call_args_list))
+
+    def test_blob_read_distinguishes_missing_objects_empty_and_unicode_source(self):
+        with patch.object(pg, "rev", side_effect=[None, REV, REV, REV]), patch.object(pg.subprocess, "run") as run:
+            self.assertIsNone(pg.read(PID, "Main.lean"))
+            run.assert_not_called()
+            run.side_effect = [Mock(returncode=1), Mock(returncode=0, stdout=b""), Mock(returncode=0, stdout="∀".encode())]
+            self.assertIsNone(pg.read(PID, "Main.lean", REV))
+            self.assertEqual(pg.read(PID, "Main.lean", REV), "")
+            self.assertEqual(pg.read(PID, "Main.lean", REV), "∀")
+            self.assertEqual(run.call_args.args[0][-1], REV + ":Main.lean")

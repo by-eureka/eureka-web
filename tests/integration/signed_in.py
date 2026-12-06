@@ -153,6 +153,10 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
             else:
                 seed_run_history(settings)
             subprocess.run(["node", "test/portal-browser.mjs", mode], cwd=SITE, check=True, env=env)
+            review = subprocess.check_output([sys.executable, str(WEB / "tests/integration/project_review.py")],
+                                             env=repo_env, text=True)
+            subprocess.run(["node", "test/portal-browser.mjs", "--project-review"], cwd=SITE, check=True,
+                           env={**env, "EUREKA_TEST_REVIEW": review})
 
 
 if __name__ == "__main__":

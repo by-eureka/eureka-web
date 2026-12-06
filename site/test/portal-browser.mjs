@@ -8,21 +8,24 @@ import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
 import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
+import { checkProjectReview } from "./project-review.mjs";
 import { checkRunHistory } from "./run-history.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
 const recovery = process.argv.includes("--recovered-jobs");
 const queuedProof = process.argv.includes("--queued-proof");
 const projectFiles = process.argv.includes("--project-files");
-const needsAuth = signedIn || recovery || queuedProof || projectFiles;
+const projectReview = process.argv.includes("--project-review");
+const needsAuth = signedIn || recovery || queuedProof || projectFiles || projectReview;
 const paired = signedIn || process.argv.includes("--engine");
 const gateway = process.env.EUREKA_ENGINE_URL;
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
-if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
+const withGateway = paired || (projectReview && !!gateway);
+if (withGateway && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
     throw new Error("Run the paired test with the Engine core_gateway fixture.");
 }
-const proxy = paired ? { "/v1/": gateway, "/api/v1/": gateway } : {};
-if (signedIn || projectFiles) {
+const proxy = withGateway ? { "/v1/": gateway, "/api/v1/": gateway } : {};
+if (signedIn || projectFiles || projectReview) {
     if (new URL(process.env.EUREKA_TEST_REPO).hostname !== "127.0.0.1") throw new Error("Use the local project Git fixture.");
     proxy["/repo/"] = process.env.EUREKA_TEST_REPO;
 }
@@ -39,7 +42,7 @@ const server = await preview({
         configurePreviewServer(server) {
             server.middlewares.use((req, res, next) => {
                 if (req.url.startsWith("/app/")) req.url = "/app/index.html";
-                if (!paired && req.url.startsWith("/v1/")) {
+                if (!withGateway && req.url.startsWith("/v1/")) {
                     res.writeHead(503, { "Content-Type": "application/json" });
                     res.end(JSON.stringify({ detail: "Gateway offline" }));
                 } else next();
@@ -104,6 +107,7 @@ try {
         await checkRunHistory(page, origin);
         await checkSignedInProject(page, origin);
     }
+    if (projectReview) await checkProjectReview(page, origin, JSON.parse(process.env.EUREKA_TEST_REVIEW), environment);
     if (recovery) await checkRecoveredJobs(page, origin, process.env.EUREKA_TEST_RECOVERED_JOBS);
     if (queuedProof) await checkQueuedProof(page, origin, process.env.EUREKA_TEST_JOB_DIR);
     assert.deepEqual(errors, []);
