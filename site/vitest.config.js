@@ -23,6 +23,7 @@ export default defineConfig({
             provider: "v8",
             include: ["src/**/*.svelte", "src/**/*.svelte.js", "src/app/editor/{setup,abbreviation-ext,completion}.js"],
             thresholds: {
+                "src/App.svelte": { lines: 100, functions: 100 },
                 "src/app/App.svelte": { lines: 100 },
                 "src/app/components/CommandPalette.svelte": { lines: 100, functions: 100 },
                 "src/app/components/TopBar.svelte": { lines: 100 },

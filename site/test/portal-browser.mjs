@@ -6,7 +6,7 @@ import { verifySignedInProofs } from "./workbench-proof.mjs";
 import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs, submitBrowserProject } from "./recovered-jobs.mjs";
 import { checkEditorInput } from "./editor-input.mjs";
-import { checkNavigation } from "./navigation.mjs";
+import { checkNavigation, checkPublicEntry } from "./navigation.mjs";
 import { checkApiSnippets } from "./api-snippets.mjs";
 import { checkToolResults } from "./tool-results.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
@@ -104,6 +104,7 @@ try {
         await page.reload();
         await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
     } else if (!needsAuth) {
+        await checkPublicEntry(page, origin);
         await checkNavigation(page, origin);
         await page.goto(origin + "/app/docs/portal");
         await page.getByRole("heading", { name: "Review project changes", exact: true }).waitFor();

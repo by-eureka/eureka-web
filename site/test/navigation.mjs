@@ -1,5 +1,29 @@
 import assert from "node:assert/strict";
 
+export async function checkPublicEntry(page, origin) {
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    try {
+        await page.goto(origin);
+        await page.getByRole("heading", { level: 1, name: "Open discovery for mathematics, science and code." }).waitFor();
+        await page.getByRole("button", { name: "Switch to light mode" }).click();
+        await page.getByRole("link", { name: "Read the docs", exact: true }).click();
+        await page.getByRole("searchbox", { name: "Search the docs" }).waitFor();
+        assert.equal(new URL(page.url()).pathname, "/app/docs");
+        assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
+        await page.goBack();
+        await page.getByRole("button", { name: "Switch to dark mode" }).click();
+        await page.getByRole("link", { name: "Prove a theorem", exact: true }).click();
+        await page.getByRole("heading", { name: "Sign in to use Eureka" }).waitFor();
+        assert.equal(new URL(page.url()).pathname, "/app/prove");
+        assert.equal(await page.getByRole("link", { name: "Sign in with TACC" }).getAttribute("href"), "/auth/tapis/login");
+    } finally {
+        await page.setViewportSize(viewport);
+        await page.emulateMedia({ colorScheme: null, reducedMotion: null });
+    }
+}
+
 // Pause a real route chunk so another navigation completes first.
 export async function checkNavigation(page, origin) {
     await page.goto(origin + "/app/signin#tapis_error=Expired%20link");
