@@ -7,7 +7,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     environment: engine-integration
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -54,3 +54,12 @@ jobs:
       - name: Sign in and verify proofs through the built workbench
         working-directory: web
         run: python3 tests/integration/signed_in.py ../engine
+      - name: Check the four Workbench menu examples with the matching Mathlib worker
+        run: |
+          engine="$GITHUB_WORKSPACE/engine"
+          version=$(sed 's/^leanprover\/lean4:v//' "$engine/lean/lean-toolchain")
+          revision=$(jq -er --arg name "lean-$version" '.environments[] | select(.name == $name) | .mathlib.rev' "$engine/environments.json")
+          cd "$(mktemp -d "$RUNNER_TEMP/workbench-mathlib.XXXXXX")"
+          python3 "$engine/docker/prepare-project.py" --lean-version "$version" --mathlib-rev "$revision"
+          LEAN_PATH="$(cat .engine-lean-path)" LEAN_SYSROOT="$(lean --print-prefix)" \
+            node "$GITHUB_WORKSPACE/web/tests/integration/workbench-examples.mjs" "$engine/lean/.lake/build/bin/engine-worker"

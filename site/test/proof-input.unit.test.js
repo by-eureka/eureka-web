@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { DEFAULT_CONTENT, EXAMPLES } from "../src/app/lib/examples.js";
+import { statements } from "../src/app/lib/trust.js";
 import fixture from "../../tests/contracts/proof-input.json" with { type: "json" };
 import { MAX_FILE, MAX_PROJECT, MAX_PROMPT, MAX_PAPER, arxivId, declaredTheorems, fileProblem, hiddenTheorems,
     jobProblems, parseNames, problems, projectPath, projectTheorems, theoremsWithSorry, workflowOf } from "../src/lib/lean.js";
@@ -76,4 +78,25 @@ test("empty proofs, excessive theorem and file counts, and completed proofs get 
     assert.equal(workflowOf({ workflow: "archived-workflow" }).id, "autoprove");
     assert.deepEqual(theoremsWithSorry("namespace A\nlemma first : True := by sorry\nend A\ndef other := 0\nexample : True := by sorry"), ["A.first"]);
     assert.equal(fileProblem("Main.lean", null, []), null);
+});
+
+test("Workbench examples can be saved together and the opening draft is a complete proof", () => {
+    const paths = EXAMPLES.map(example => example.name);
+    assert.equal(new Set(paths).size, paths.length);
+    for (const { name, content } of EXAMPLES) {
+        assert.equal(projectPath(name), name);
+        assert.equal(fileProblem(name, content, paths), null);
+    }
+    assert.equal(DEFAULT_CONTENT, EXAMPLES.find(example => example.tool === "check").content);
+    assert.deepEqual(declaredTheorems(DEFAULT_CONTENT), ["sum_odd"]);
+    assert.deepEqual(theoremsWithSorry(DEFAULT_CONTENT), []);
+});
+
+test("the answer exercise keeps the same declarations when the user fills in the proof", () => {
+    const { content, formal_statement } = EXAMPLES.find(example => example.tool === "verify_proof");
+    const original = statements(formal_statement);
+    assert.deepEqual([...original.keys()], ["answer", "question"]);
+    assert.deepEqual(statements(content), original);
+    assert.deepEqual(theoremsWithSorry(formal_statement), ["question"]);
+    assert.deepEqual(theoremsWithSorry(content), []);
 });

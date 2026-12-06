@@ -9,6 +9,7 @@ import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab
 import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
+import { EXAMPLES } from "../src/app/lib/examples.js";
 import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
@@ -584,6 +585,62 @@ test.each(["viewer", "editor"])("an unrelated open project leaves a shared file'
     await activateFile("Untitled.lean");
     await expect.element(sourceEditor()).toHaveAttribute("contenteditable", "true");
     expect(editorText()).toBe("personal draft");
+});
+
+test.each(EXAMPLES)("File menu example $name opens its own tab and submits $tool", async ex => {
+    const inputs = ex.tool === "verify_proof" ? [{ name: "formal_statement", type: "textarea", required: true }] : [];
+    catalog.tools[ex.tool] = { inputs };
+    const draft = helper + "\n-- work in progress";
+    await sourceEditor().fill(draft);
+    await fileAction(ex.title);
+    const form = page.getByRole("form", { name: ex.tool + " arguments" });
+    await expect.element(page.getByRole("tab", { name: ex.name, exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(ex.content);
+    expect(runTool).not.toHaveBeenCalled();
+    const body = { content: ex.content, environment: project.environment };
+    if (ex.tool === "verify_proof") {
+        body.formal_statement = ex.formal_statement;
+        await expect.element(form.getByRole("textbox", { name: /formal_statement/ })).toHaveValue(ex.formal_statement);
+    }
+    runTool.mockResolvedValue({ okay: true });
+    await form.getByRole("button", { name: "Run " + ex.tool, exact: true }).click();
+    await vi.waitFor(() => expect(runTool).toHaveBeenCalledOnce());
+    expect(runTool.mock.calls[0].slice(0, 2)).toEqual([ex.tool, body]);
+    await activateFile("Helper.lean");
+    expect(editorText()).toBe(draft);
+    expect(saveFile).not.toHaveBeenCalled();
+});
+
+test("declining a File menu example keeps the anonymous draft name, text and tool", async () => {
+    await unmount(workbench);
+    workbench = null;
+    auth.session = null;
+    history.replaceState(null, "", "/app/");
+    const source = "theorem work_in_progress : True := by trivial";
+    localStorage.setItem("wb.draft", JSON.stringify({ name: "Mine.lean", text: source }));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+        workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+        await expect.element(page.getByTitle("Mine.lean", { exact: true })).toBeVisible();
+        await page.getByRole("button", { name: "Tools", exact: true }).click();
+        await page.getByRole("menuitem", { name: "Options for check" }).click();
+        catalog.tools.verify_proof = { inputs: [{ name: "formal_statement", type: "textarea", required: true }] };
+        const verifier = EXAMPLES.find(ex => ex.tool === "verify_proof");
+        await fileAction(verifier.title);
+        expect(confirm).toHaveBeenCalledOnce();
+        await expect.element(page.getByTitle("Mine.lean", { exact: true })).toBeVisible();
+        await expect.element(page.getByRole("form", { name: "check arguments" })).toBeVisible();
+        expect(editorText()).toBe(source);
+        confirm.mockReturnValue(true);
+        await fileAction(verifier.title);
+        await expect.element(page.getByTitle(verifier.name, { exact: true })).toBeVisible();
+        expect(editorText()).toBe(verifier.content);
+        await expect.element(page.getByRole("form", { name: "verify_proof arguments" })).toBeVisible();
+        expect(runTool).not.toHaveBeenCalled();
+    } finally {
+        confirm.mockRestore();
+        localStorage.removeItem("wb.draft");
+    }
 });
 
 test("loading a merge example preserves the open proof and sends both example documents in order", async () => {

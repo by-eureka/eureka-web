@@ -694,13 +694,26 @@
         editor?.setDiagnostics([]);
     }
 
-    function newFile(content = "") {
-        if (auth.session || tabs.length > 1 || file) { newTab(content); return; }
-        if (dirty && !confirm("Discard the unsaved changes in the editor?")) return;
-        file = null;
-        fileName = "Untitled.lean";
-        setText(content);
-        if (route.name !== "workbench") navigate(href("workbench"), { replace: true });
+    function newFile(content = "", name = "Untitled.lean") {
+        if (auth.session || tabs.length > 1 || file) {
+            newTab(content, name);
+        } else {
+            if (dirty && !confirm("Discard the unsaved changes in the editor?")) return false;
+            file = null;
+            fileName = name;
+            if (activeTab) activeTab.name = name;
+            setText(content);
+            if (route.name !== "workbench") navigate(href("workbench"), { replace: true });
+        }
+        return true;
+    }
+
+    function openExample(example) {
+        if (!newFile(example.content, example.name)) return;
+        const spec = tools?.[example.tool];
+        attempted = false;
+        panelTool = spec ? example.tool : null;
+        if (spec) toolValues[example.tool] = fromBody(spec, example);
     }
 
     async function openFile(id, { projectHint = null } = {}) {
@@ -1122,7 +1135,7 @@
                 <div class="my-1 border-t border-white/10"></div>
                 <p class="px-2 pt-1 pb-0.5 text-[11px] font-semibold tracking-wide text-zinc-500 uppercase">Examples</p>
                 {#each EXAMPLES as ex}
-                    <button type="button" role="menuitem" class={menuItem} onclick={() => { newFile(ex.content); fileName = ex.name; if (ex.formal_statement && tools?.[ex.tool]) { toolValues[ex.tool] = { ...defaultValues(tools[ex.tool]), formal_statement: ex.formal_statement }; panelTool = ex.tool; } }}>{ex.title}</button>
+                    <button type="button" role="menuitem" class={menuItem} onclick={() => openExample(ex)}>{ex.title}</button>
                 {/each}
             {/snippet}
         </Menu>

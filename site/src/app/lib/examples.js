@@ -24,6 +24,8 @@ theorem sum_odd (n : ℕ) : ∑ i ∈ Finset.range n, (2 * i + 1) = n ^ 2 := by
         tool: "extract_proof_states",
         content: `import Mathlib
 
+namespace WorkbenchExample
+
 theorem add_comm' (a b : ℕ) : a + b = b + a := by
   induction a with
   | zero => simp
@@ -35,6 +37,8 @@ example (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
   constructor
   · exact hp
   · exact hq
+
+end WorkbenchExample
 `,
     },
     {
@@ -56,10 +60,11 @@ theorem question : IsLeast {n : ℕ | 50 < n ^ 2} answer := by
   constructor
   · norm_num [answer]
   · intro n hn
-    simp only [Set.mem_setOf_eq] at hn
-    by_contra h
-    push_neg at h
-    interval_cases n <;> omega
+    change 50 < n ^ 2 at hn
+    change 8 ≤ n
+    by_contra! h
+    have bound := Nat.pow_le_pow_left (by omega : n ≤ 7) 2
+    omega
 `,
     },
     {
