@@ -47,15 +47,22 @@
     let palette = $state(false);
     let shortcuts = $state(false);
     const loaded = new Map();
+    let latestNavigation;
 
     async function show(r) {
+        latestNavigation = r;
+        loadError = "";
         const name = r.name === "notfound" ? "workbench" : r.name;
         const loader = loaders[name];
         if (!loaded.has(name)) {
             loading = true;
             try { loaded.set(name, (await loader()).default); }
-            catch (error) { loadError = error.message || String(error); loading = false; return; }
+            catch (error) {
+                if (latestNavigation === r) { loadError = error.message || String(error); loading = false; }
+                return;
+            }
         }
+        if (latestNavigation !== r) return;
         Route = loaded.get(name);
         loading = false;
         document.title = `${TITLES[name] ?? "Lean tools"} · by eureka`;

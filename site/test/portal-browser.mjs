@@ -5,6 +5,7 @@ import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
 import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
+import { checkNavigation } from "./navigation.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
@@ -76,6 +77,7 @@ try {
         await page.reload();
         await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
     } else if (!recovery && !queuedProof) {
+        await checkNavigation(page, origin);
         await page.goto(origin + "/app/docs/portal");
         await page.getByRole("heading", { name: "Review project changes", exact: true }).waitFor();
         await page.getByText(/Engine guides unavailable/).waitFor();
