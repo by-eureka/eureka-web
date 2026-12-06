@@ -7,6 +7,7 @@ import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
 import { checkNavigation } from "./navigation.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
+import { checkRunHistory } from "./run-history.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
 const recovery = process.argv.includes("--recovered-jobs");
@@ -98,6 +99,7 @@ try {
         await page.goto(origin + "/app/");
         await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
         await page.getByRole("button", { name: "File", exact: true }).waitFor();
+        await checkRunHistory(page, origin);
         await checkSignedInProject(page, origin);
     }
     if (recovery) await checkRecoveredJobs(page, origin, process.env.EUREKA_TEST_RECOVERED_JOBS);

@@ -16,7 +16,7 @@ import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from tapis_provider import test_tenant
 
@@ -103,6 +103,15 @@ def service_request(settings, path, *, body=None, method=None):
         return json.load(reply)
 
 
+def seed_run_history(settings):
+    account = service_request(settings, "/auth/v1/admin/users", body={"email": "proof-reader@example.test", "email_confirm": True})
+    rows = [{"id": str(UUID(int=n)), "user_id": account["id"], "tool": "check", "source": "web", "status": "ok",
+             "created_at": "2026-01-01T00:00:00Z" if n == 1 else "2026-01-02T00:00:00Z",
+             "request": {"content": "#check (12, 34)" if n == 2 else f"#check {n}"}, "response": {"okay": True}}
+            for n in range(1, 1003)]
+    service_request(settings, "/rest/v1/engine_runs", body=rows)
+
+
 @contextmanager
 def authenticated_portal(root, settings, portal_port, auth_port):
     portal = f"http://127.0.0.1:{portal_port}"
@@ -141,6 +150,8 @@ def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=No
                                                               service_key_file=service_key))
                 env.update(EUREKA_ENGINE_URL=gateway, EUREKA_ENGINE_ENVIRONMENT=environment)
                 mode = "--signed-in"
+            else:
+                seed_run_history(settings)
             subprocess.run(["node", "test/portal-browser.mjs", mode], cwd=SITE, check=True, env=env)
 
 

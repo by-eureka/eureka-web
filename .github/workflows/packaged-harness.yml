@@ -29,7 +29,7 @@ jobs:
           bash ../tests/integration/install-supabase-ci.sh
           npm ci
           npx --no-install playwright install --with-deps --only-shell chromium
-      - name: Create, rename, save and restore project files while the proof gateway is offline
+      - name: Page and export run history, then create, rename, save and restore project files
         run: python3 tests/integration/signed_in.py --project-files
 
   queue:

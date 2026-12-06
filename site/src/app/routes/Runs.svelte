@@ -2,12 +2,12 @@
     // Runs: every request the gateway recorded for this account (web and API
     // keys), a dense table with filters, keyset pagination, live inserts and
     // bulk actions. Row click opens /app/runs/<id>.
-    import { onMount } from "svelte";
+    import { untrack } from "svelte";
     import EmptyState from "../components/EmptyState.svelte";
     import EnvName from "../components/EnvName.svelte";
     import { auth } from "../lib/stores.svelte.js";
     import { toast } from "../lib/stores.svelte.js";
-    import { listRuns, allRuns, deleteRuns, clearRuns, runFacets, subscribeRuns, PAGE } from "../data/runs.js";
+    import { listRuns, matchingRun, allRuns, deleteRuns, clearRuns, runFacets, subscribeRuns, PAGE } from "../data/runs.js";
     import { db } from "../../lib/supabase.js";
     import { href, navigate } from "../lib/router.js";
     import { ms, when, ago, outcome, download, toCSV } from "../lib/format.js";
@@ -17,32 +17,59 @@
     let error = $state("");
     let more = $state(true);
     let loadingMore = $state(false);
-    let filters = $state({ tool: "", environment: "", outcome: "", source: "", from: "", to: "", q: "" });
+    const emptyFilters = { tool: "", environment: "", outcome: "", source: "", from: "", to: "", q: "" };
+    let filters = $state({ ...emptyFilters });
     let facets = $state({ tools: [], environments: [] });
     let keys = $state(new Map()); // key_id -> label/prefix
     let selected = $state(new Set());
     let focusIndex = $state(-1);
-    let unsubscribe = null;
+    let accountVersion = 0, queryVersion = 0;
+    let cursor = null, incoming = [], removed = new Set();
     let searchTimer;
 
     const user = $derived(auth.session?.user ?? null);
+    const accountId = $derived(user?.id);
     const active = $derived(Object.entries(filters).filter(([, v]) => v).length);
 
     async function load(reset = true) {
-        if (!user) return;
+        if (!accountId) return;
+        if (reset) {
+            queryVersion++;
+            cursor = null;
+            incoming = [];
+            rows = null;
+            selected = new Set();
+            focusIndex = -1;
+        }
+        loadingMore = !reset;
+        const version = queryVersion;
         try {
-            if (reset) { rows = null; selected = new Set(); }
-            const page = await listRuns(filters, reset ? null : rows?.[rows.length - 1]?.created_at);
-            rows = reset ? page : [...(rows ?? []), ...page];
+            const page = await listRuns({ ...filters }, cursor);
+            if (version !== queryVersion) return;
+            const earlier = rows ?? incoming;
+            const shown = new Set(earlier.map(r => r.id));
+            rows = [...earlier, ...page.filter(r => !shown.has(r.id) && !removed.has(r.id))];
+            incoming = [];
+            cursor = page.at(-1);
             more = page.length === PAGE;
             error = "";
-        } catch (e) { error = e.message || String(e); rows = rows ?? []; }
+        } catch (e) {
+            if (version === queryVersion) { error = e.message || String(e); rows ??= incoming; }
+        } finally { if (version === queryVersion) loadingMore = false; }
     }
-    async function loadMore() { loadingMore = true; await load(false); loadingMore = false; }
 
-    async function loadKeys() {
-        const { data } = await db.from("engine_api_keys").select("id, key_prefix, label");
-        keys = new Map((data ?? []).map((k) => [k.id, k]));
+    async function inserted(row, account) {
+        if (account !== accountVersion) return;
+        const version = queryVersion;
+        if (active) {
+            try { row = await matchingRun(row.id, { ...filters }); }
+            catch (e) { if (version === queryVersion) error = e.message || String(e); return; }
+        }
+        if (!row || version !== queryVersion || removed.has(row.id)) return;
+        const visible = rows ?? incoming;
+        if (visible.some(r => r.id === row.id)) return;
+        if (rows === null) incoming.unshift(row);
+        else rows = [row, ...rows];
     }
 
     function sourceLabel(row) {
@@ -57,22 +84,38 @@
 
     async function removeSelected() {
         if (!selected.size || !confirm(`Delete ${selected.size} run${selected.size === 1 ? "" : "s"} from your history?`)) return;
-        try { await deleteRuns([...selected]); rows = rows.filter((r) => !selected.has(r.id)); selected = new Set(); toast("Deleted", { tone: "emerald", timeout: 1500 }); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const confirmed = new Set(selected), account = accountVersion;
+        try {
+            await deleteRuns([...confirmed]);
+            if (account !== accountVersion) return;
+            for (const id of confirmed) removed.add(id);
+            if (rows) rows = rows.filter(r => !confirmed.has(r.id));
+            incoming = incoming.filter(r => !confirmed.has(r.id));
+            selected = new Set([...selected].filter(id => !confirmed.has(id)));
+            focusIndex = -1;
+            toast("Deleted", { tone: "emerald", timeout: 1500 });
+        } catch (e) { if (account === accountVersion) toast(e.message, { tone: "rose" }); }
     }
     async function clearAll() {
         if (!confirm("Delete your whole run history? This cannot be undone.")) return;
-        try { await clearRuns(user.id); rows = []; selected = new Set(); toast("History cleared", { tone: "emerald" }); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const account = accountVersion;
+        try {
+            await clearRuns(accountId);
+            if (account !== accountVersion) return;
+            await load();
+            if (account === accountVersion) toast("History cleared", { tone: "emerald" });
+        } catch (e) { if (account === accountVersion) toast(e.message, { tone: "rose" }); }
     }
     async function exportRuns(format) {
+        const account = accountVersion;
         try {
-            const all = await allRuns(filters, 5000, format === "json");
+            const all = await allRuns({ ...filters }, 5000, format === "json");
+            if (account !== accountVersion) return;
             const stamp = new Date().toISOString().slice(0, 10);
             if (format === "json") download(`eureka-runs-${stamp}.json`, JSON.stringify(all, null, 2), "application/json");
             else download(`eureka-runs-${stamp}.csv`, toCSV(all.map((r) => ({ ...r, source: sourceLabel(r), outcome: outcome(r).label })), ["id", "created_at", "tool", "environment", "outcome", "status", "error_type", "okay", "duration_ms", "queue_ms", "source", "request_id"]), "text/csv");
             toast(`Exported ${all.length} runs`, { tone: "emerald" });
-        } catch (e) { toast(e.message, { tone: "rose" }); }
+        } catch (e) { if (account === accountVersion) toast(e.message, { tone: "rose" }); }
     }
 
     function onSearch() { clearTimeout(searchTimer); searchTimer = setTimeout(() => load(), 350); }
@@ -85,18 +128,24 @@
     }
     function focusRow() { document.getElementById(`run-row-${focusIndex}`)?.focus(); }
 
-    let started = false;
     $effect(() => {
-        if (!user || started) return;
-        started = true;
-        load();
-        loadKeys();
-        runFacets().then((f) => (facets = f));
-        unsubscribe = subscribeRuns(user.id, (row) => {
-            if (rows && !rows.some((r) => r.id === row.id)) rows = [row, ...rows];
+        const id = accountId, account = ++accountVersion;
+        filters = { ...emptyFilters };
+        rows = null;
+        error = "";
+        keys = new Map();
+        facets = { tools: [], environments: [] };
+        selected = new Set();
+        removed = new Set();
+        if (!id) return;
+        untrack(() => load());
+        db.from("engine_api_keys").select("id, key_prefix, label").then(({ data }) => {
+            if (account === accountVersion) keys = new Map((data ?? []).map(k => [k.id, k]));
         });
+        runFacets().then(f => { if (account === accountVersion) facets = f; });
+        const unsubscribe = subscribeRuns(id, row => inserted(row, account));
+        return () => { accountVersion++; queryVersion++; unsubscribe(); clearTimeout(searchTimer); };
     });
-    onMount(() => () => { unsubscribe?.(); clearTimeout(searchTimer); });
 </script>
 
 <svelte:window onkeydown={keydown} />
@@ -132,7 +181,7 @@
             <label><span class="sr-only">From date</span><input type="date" bind:value={filters.from} onchange={() => load()} class={inputClass} /></label>
             <label><span class="sr-only">To date</span><input type="date" bind:value={filters.to} onchange={() => load()} class={inputClass} /></label>
         </form>
-        {#if active}<button type="button" onclick={() => { filters = { tool: "", environment: "", outcome: "", source: "", from: "", to: "", q: "" }; load(); }} class="mt-2 {small}">Clear {active} filter{active === 1 ? "" : "s"}</button>{/if}
+        {#if active}<button type="button" onclick={() => { filters = { ...emptyFilters }; load(); }} class="mt-2 {small}">Clear {active} filter{active === 1 ? "" : "s"}</button>{/if}
 
         {#if error}<p class="mt-4 rounded-md border border-rose-400/30 bg-rose-400/[0.06] p-3 text-sm text-rose-200" role="alert">{error}</p>{/if}
 
@@ -172,7 +221,7 @@
             </div>
             <div class="mt-3 flex items-center justify-between text-xs text-zinc-500">
                 <span>{rows.length} shown{selected.size ? ` · ${selected.size} selected` : ""} · <kbd class="rounded border border-white/15 px-1 font-mono">j</kbd>/<kbd class="rounded border border-white/15 px-1 font-mono">k</kbd> move, <kbd class="rounded border border-white/15 px-1 font-mono">x</kbd> select, <kbd class="rounded border border-white/15 px-1 font-mono">↵</kbd> open</span>
-                {#if more}<button type="button" onclick={loadMore} disabled={loadingMore} class={btn}>{loadingMore ? "Loading…" : `Load ${PAGE} more`}</button>{/if}
+                {#if more}<button type="button" onclick={() => load(false)} disabled={loadingMore} class={btn}>{loadingMore ? "Loading…" : `Load ${PAGE} more`}</button>{/if}
             </div>
         {/if}
     {/if}

@@ -27,23 +27,48 @@
     const o = $derived(run ? outcome(run) : null);
     const response = $derived(run ? (run.response?.info ? run.response : { ...run.response, info: { request_id: run.request_id, environment: run.environment, total_request_time_ms: run.duration_ms, queue_time_ms: run.queue_ms } }) : null);
 
-    async function load(id) {
+    let revision = 0;
+    $effect(() => {
+        const account = auth.session?.user.id;
+        const id = route.params.id;
+        const current = ++revision;
         run = undefined;
-        try {
-            run = await getRun(id);
-            if (run?.key_id) { const { data } = await db.from("engine_api_keys").select("key_prefix, label").eq("id", run.key_id).maybeSingle(); key = data; }
-        } catch (e) { error = e.message || String(e); run = null; }
-    }
-    $effect(() => { if (auth.session) load(route.params.id); });
+        key = null;
+        error = "";
+        showRequest = false;
+        if (account) load();
+        return () => { revision++; };
 
-    function openInWorkbench() {
-        handoff.request = { tool: run.tool, body: { ...run.request, environment: run.environment ?? run.request?.environment } };
+        async function load() {
+            let record;
+            try { record = await getRun(id); }
+            catch (e) {
+                if (revision === current) { error = e.message || String(e); run = null; }
+                return;
+            }
+            if (revision !== current) return;
+            run = record;
+            if (record?.key_id) {
+                const { data } = await db.from("engine_api_keys").select("key_prefix, label").eq("id", record.key_id).maybeSingle();
+                if (revision === current) key = data;
+            }
+        }
+    });
+
+    function openInWorkbench(autorun = false) {
+        handoff.request = { tool: run.tool, body: { ...run.request, environment: run.environment ?? run.request?.environment },
+            ...(autorun ? { autorun: true } : {}) };
         navigate(href("workbench"));
     }
     async function remove() {
         if (!confirm("Delete this run from your history?")) return;
-        try { await deleteRuns([run.id]); toast("Deleted", { tone: "emerald", timeout: 1500 }); navigate(href("runs")); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const current = revision;
+        try {
+            await deleteRuns([run.id]);
+            if (revision !== current) return;
+            toast("Deleted", { tone: "emerald", timeout: 1500 });
+            navigate(href("runs"));
+        } catch (e) { if (revision === current) toast(e.message, { tone: "rose" }); }
     }
 </script>
 
@@ -64,8 +89,8 @@
             <span class="text-xs text-zinc-500">{when(run.created_at)}</span>
             <span class={badge(run.source === "web" ? "zinc" : "sky")}>{run.source === "web" ? "web" : key ? (key.label || `${key.key_prefix}…`) : run.source}</span>
             <div class="ml-auto flex items-center gap-2">
-                <button type="button" onclick={openInWorkbench} class={btn}>Open in workbench</button>
-                <button type="button" onclick={() => { handoff.request = { tool: run.tool, body: { ...run.request, environment: run.environment }, autorun: true }; navigate(href("workbench")); }} class={primary}>Re-run</button>
+                <button type="button" onclick={() => openInWorkbench()} class={btn}>Open in workbench</button>
+                <button type="button" onclick={() => openInWorkbench(true)} class={primary}>Re-run</button>
                 <button type="button" onclick={remove} class={danger}>Delete</button>
             </div>
         </div>
