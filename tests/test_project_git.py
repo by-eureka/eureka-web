@@ -2,10 +2,13 @@
 
     python3 -m unittest tests.test_project_git -v
 """
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import project_git as pg  # noqa: E402
@@ -124,6 +127,70 @@ class Saving(Base):
         out = pg.add_source(PID, ALICE, {"name": "my paper (v2).tex", "text": "\\section{One}"})
         self.assertEqual(out["path"], "sources/my_paper__v2_.tex")
         self.assertEqual(pg.read(PID, out["path"]), "\\section{One}")
+
+
+class RepositoryRecovery(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(pg, "HERE", Path(self.dir.name)))
+        self.enterContext(patch.object(pg, "changed_repos", set()))
+        self.enterContext(patch.dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"))
+        self.tables["engine_projects"] = [{"id": PID, "user_id": ALICE["id"], "is_public": False}]
+
+    def test_restoring_an_imported_version_reproduces_its_exact_tree_and_keeps_later_history(self):
+        self.start()
+        checkout = Path(self.dir.name) / "import"
+        subprocess.run(["git", "clone", "-q", str(pg.repo(PID)), checkout], check=True)
+        (checkout / "diagram.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(range(256)))
+        (checkout / "large.md").write_text("notes" * 200)
+        script = checkout / "build.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        def local_git(*args):
+            return subprocess.check_output(["git", "-C", str(checkout), *args])
+        local_git("add", ".")
+        local_git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Imported assets")
+        local_git("push", "-q", "origin", "HEAD")
+        original = pg.rev(PID)
+        current = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "def replaced := 2"},
+                                                   {"path": "later.md", "content": "written later"}]})["head"]
+        def restore():
+            return pg.dispatch("POST", PID, ["restore"], ALICE, {"commit": original}, {})
+        with patch.multiple(pg, MAX_PATHS=3, MAX_TREE=60, MAX_FILE=50):
+            result = restore()
+            self.assertTrue(result["changed"])
+            head = result["head"]
+            def git(*args):
+                return pg.git(pg.repo(PID), *args)
+            self.assertEqual(git("rev-parse", head + "^{tree}"), git("rev-parse", original + "^{tree}"))
+            self.assertEqual(git("rev-parse", head + "^").decode().strip(), current)
+            self.assertEqual(git("show", head + ":diagram.png"), (checkout / "diagram.png").read_bytes())
+            self.assertTrue(git("ls-tree", head, "build.sh").startswith(b"100755"))
+            self.assertIsNone(pg.read(PID, "later.md", head))
+            self.assertEqual(pg.read(PID, "later.md", current), "written later")
+            self.assertEqual(restore(), {"head": head, "changed": False})
+        events = [row for row in self.tables["engine_project_events"] if row["type"] == "restored"]
+        self.assertEqual([row["payload"] for row in events], [{"commit": head, "to": original}])
+
+    def test_uploaded_bundle_recreates_the_project_and_an_unmerged_request_branch(self):
+        original = self.start()
+        main, _ = pg.commit(PID, [{"path": "notes.md", "content": "current"}], "More notes", pg.author_of(ALICE))
+        branch = "eureka/proof"
+        candidate, _ = pg.commit(PID, [{"path": "Demo/Main.lean", "content": B.replace("sorry", "trivial")}],
+                                 "Suggested proof", pg.ROBOT, branch=branch, parent=original)
+        with patch.object(pg, "BACKUP_BUCKET", "fixture-backups"), patch.object(pg, "storage") as upload:
+            self.assertEqual(pg.backup_round(), (1, 0))
+            self.assertEqual(pg.backup_round(), (0, 0))
+        method, path, payload, headers = upload.call_args.args
+        self.assertEqual((method, path, headers["x-upsert"]), ("POST", f"object/fixture-backups/{PID}.bundle", "true"))
+        bundle = Path(self.dir.name) / "snapshot.bundle"
+        bundle.write_bytes(payload)
+        restored = Path(self.dir.name) / "restored.git"
+        subprocess.run(["git", "clone", "--mirror", "-q", str(bundle), str(restored)], check=True)
+        for ref, expected in [(pg.MAIN, main), (branch, candidate)]:
+            self.assertEqual(pg.git(restored, "rev-parse", ref).decode().strip(), expected)
+            self.assertEqual(pg.git(restored, "rev-parse", ref + "^").decode().strip(), original)
+            self.assertEqual(pg.git(restored, "ls-tree", "-r", ref), pg.git(pg.repo(PID), "ls-tree", "-r", ref))
 
 
 class Requests(Base):

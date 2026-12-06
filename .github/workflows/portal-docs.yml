@@ -24,10 +24,20 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/coverage-env"
           py="$RUNNER_TEMP/coverage-env/bin/python"
           "$py" -m pip install coverage==7.13.4
-          "$py" -m coverage run -m unittest test_harness_jobs test_worker_recovery test_worker_metering test_worker.Alive test_worker.Routing test_worker.Service test_worker.Pricing test_worker.Summaries
+          "$py" -m coverage run -m unittest test_project_persistence test_harness_jobs test_worker_recovery test_worker_metering test_worker.Alive test_worker.Routing test_worker.Service test_worker.Pricing test_worker.Summaries
           "$py" -m coverage report
           "$py" -m coverage report --include=harness_jobs.py --fail-under=100
+          "$py" -m coverage report --include=project_git.py --fail-under=22
           "$py" -m coverage json -o python-unit.json
+      - name: Measure project operations against real temporary Git repositories
+        env:
+          PYTHONPATH: tests
+          COVERAGE_FILE: ${{ runner.temp }}/project-git.coverage
+        run: |
+          py="$RUNNER_TEMP/coverage-env/bin/python"
+          "$py" -m coverage run -m unittest test_project_git
+          "$py" -m coverage report --include=project_git.py --fail-under=63
+          "$py" -m coverage json --include=project_git.py -o project-git-integration.json
       - working-directory: site
         run: |
           npm ci
@@ -42,6 +52,7 @@ jobs:
           name: portal-unit-coverage
           path: |
             python-unit.json
+            project-git-integration.json
             site/coverage/*/coverage-summary.json
             site/coverage/*/lcov.info
           if-no-files-found: error

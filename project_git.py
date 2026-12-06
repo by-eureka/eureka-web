@@ -200,17 +200,19 @@ def files(pid: str, ref: str = MAIN, only=None) -> tuple[str | None, list[dict]]
 
 
 def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str], branch: str = MAIN,
-           parent: str | None = None, extra_parent: str | None = None) -> tuple[str | None, bool]:
+           parent: str | None = None, extra_parent: str | None = None, *, tree_from: str | None = None) -> tuple[str | None, bool]:
     """One commit on `branch` (created from `parent` when it does not exist yet).
     changes: {path, content} writes, {path, delete: true} removes, {path, rename: new} moves.
+    tree_from selects a saved tree for restoration while the current branch tip remains the parent.
     Returns (the branch's commit, whether anything changed)."""
     path = repo(pid)
     tip = rev(pid, branch)
     base = tip or parent
     with tempfile.TemporaryDirectory() as scratch:
         env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
-        if base:
-            git(path, "read-tree", base, env=env)
+        source = tree_from or base
+        if source:
+            git(path, "read-tree", source, env=env)
         for change in changes:
             name = check_path(change.get("path"))
             if change.get("rename"):
@@ -450,19 +452,11 @@ def restore(pid: str, user: dict, body: dict) -> dict:
     if not target:
         raise Refused("no such version", 404)
     with lock(pid):
-        head = rev(pid)
-        now_files = {e["path"] for e in tree(pid, head)[1]}
-        then = files_raw(pid, target)
-        changes = [{"path": p, "content": c} for p, c in then.items()] + [{"path": p, "delete": True} for p in now_files - set(then)]
-        sha, changed = commit(pid, changes, f"Restore the version of {target[:10]}", author_of(user))
+        sha, changed = commit(pid, [], f"Restore the version of {target[:10]}", author_of(user), tree_from=target)
     if changed:
         moved(pid, sha)
         event(pid, user, "restored", {"commit": sha, "to": target})
     return {"head": sha, "changed": changed}
-
-
-def files_raw(pid: str, ref: str) -> dict[str, str]:
-    return {f["path"]: f["content"] for f in files(pid, ref)[1]}
 
 
 def add_source(pid: str, user: dict, body: dict) -> dict:
