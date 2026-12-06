@@ -73,9 +73,38 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
         const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
         assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
+        if (tool === "repair_proofs") {
+            assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
+            await verifyRepairedSource(page, origin, args, result);
+        }
     }
     await checkSavedDiagnostic(page, origin, environment);
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function verifyRepairedSource(page, origin, args, repaired) {
+    assert.equal(repaired.okay, true);
+    assert.notEqual(repaired.content, args.content);
+    const sourceBlock = page.getByText("content (as processed)", { exact: true }).locator("../..");
+    await sourceBlock.getByRole("button", { name: "Replace editor text", exact: true }).click();
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for verify_proof", exact: true }).click();
+    await page.getByLabel(/^formal_statement/).fill(args.content);
+    const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + "/api/v1/verify_proof" && r.request().method() === "POST"),
+        page.getByRole("button", { name: "Run verify_proof", exact: true }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const request = response.request().postDataJSON();
+    assert.equal(request.content, repaired.content);
+    assert.equal(request.formal_statement, args.content);
+    assert.equal(request.environment, args.environment);
+    const verdict = await response.json();
+    assert.equal(verdict.okay, true);
+    assert.deepEqual(verdict.failed_declarations, []);
+    assert.notEqual(verdict.info.request_id, repaired.info.request_id);
+    await page.getByRole("status").filter({ hasText: "okay: true" }).filter({ hasText: verdict.info.request_id.slice(0, 8) }).waitFor();
+    console.log("Verified the repaired editor text against the original theorem through the signed-in workbench");
 }
 
 async function checkSavedDiagnostic(page, origin, environment) {
