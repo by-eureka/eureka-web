@@ -25,9 +25,9 @@ export async function checkProjectReview(page, origin, fixture, environment) {
     };
     const concurrent = fixture.before + "-- collaborator's draft\n";
     const latest = await save([{ path, content: concurrent }]);
-    const accept = async () => {
+    const accept = async (button = "Accept all") => {
         const result = page.waitForResponse(r => r.url() === endpoint + "/accept" && r.request().method() === "POST");
-        await review.getByRole("button", { name: "Accept all" }).click();
+        await review.getByRole("button", { name: button, exact: true }).click();
         return result;
     };
     assert.equal((await accept()).status(), 409);
@@ -39,8 +39,13 @@ export async function checkProjectReview(page, origin, fixture, environment) {
     assert.equal((await (await reload).json()).head, latest);
     const unrelated = "theorem unrelated : True := trivial\n";
     await save([{ path: "Other.lean", content: unrelated }]);
+    const changes = review.getByRole("button", { name: "Accept", exact: true });
+    await changes.first().waitFor();
+    const count = await changes.count();
+    await changes.first().press("Enter");
+    await changes.nth(count - 1).waitFor({ state: "detached" });
     const linking = page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === "/rest/v1/project_links");
-    const accepted = await accept();
+    const accepted = await accept("Keep what I left");
     assert.equal(accepted.status(), 200);
     assert.equal(accepted.request().postDataJSON().base, latest);
     const published = await accepted.json();
