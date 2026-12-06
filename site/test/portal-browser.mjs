@@ -68,9 +68,24 @@ try {
         allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     if (paired) {
         await checkToolExamples(origin);
+        if (!signedIn) await page.clock.install();
         await page.goto(origin + "/app/environments");
         await page.getByRole("heading", { name: environment, exact: true }).waitFor();
         await page.getByText("Core proof contract", { exact: true }).waitFor();
+        if (!signedIn) {
+            const live = page.getByText("live · refreshed every 15 s", { exact: true });
+            await live.waitFor();
+            const statusURL = origin + "/v1/status";
+            await page.route(statusURL, route => route.fulfill({ status: 503, json: { detail: "fixture outage" } }), { times: 1 });
+            await page.clock.fastForward(15000);
+            await page.getByText("status unavailable", { exact: true }).waitFor();
+            await page.getByText("Worker state unknown.", { exact: true }).waitFor();
+            await page.clock.fastForward(15000);
+            await live.waitFor();
+            const status = await (await page.request.get(statusURL)).json();
+            const { warm, busy, starting } = status.environments[environment];
+            await page.getByText(warm + " warm · " + busy + " busy · " + starting + " starting", { exact: true }).waitFor();
+        }
         await page.getByRole("link", { name: "Docs", exact: true }).click();
         const search = page.getByRole("searchbox", { name: "Search the docs" });
         const index = page.waitForResponse(r => r.url() === origin + "/v1/docs/all.json" && r.ok());

@@ -27,6 +27,7 @@ export default defineConfig({
                 "src/app/editor/setup.js": { lines: 100, functions: 100 },
                 "src/app/editor/completion.js": { lines: 100, functions: 100 },
                 "src/app/editor/LeanEditor.svelte": { lines: 100, functions: 100 },
+                "src/app/routes/Environments.svelte": { lines: 100 },
                 "src/app/routes/Files.svelte": { lines: 100, functions: 100 },
                 "src/app/routes/Workbench.svelte": { lines: 70 },
                 "src/app/components/Explorer.svelte": { lines: 96 },
