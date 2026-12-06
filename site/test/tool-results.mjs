@@ -76,7 +76,15 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
         const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
         assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
-        if (tool === "merge") await checkMergedSource(page, origin, result, sample.consumer);
+        if (sample.consumer) {
+            const documentName = sample.document;
+            const block = documentName
+                ? page.getByRole("listitem").filter({ has: page.getByText(documentName, { exact: true }) })
+                : page.getByText("content (as processed)", { exact: true }).locator("../..");
+            const source = documentName ? result.documents[documentName].content : result.content;
+            await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment);
+            console.log("Checked " + (documentName ?? "merged source") + " in a new workbench tab");
+        }
         if (tool === "repair_proofs") {
             assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
             await verifyRepairedSource(page, origin, args, result);
@@ -86,26 +94,25 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
 }
 
-async function checkMergedSource(page, origin, merged, consumer) {
-    const block = page.getByText("content (as processed)", { exact: true }).locator("../..");
+async function checkReturnedSource(page, origin, block, source, consumer, environment) {
     await block.getByRole("button", { name: "Open in new file", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
     const opened = (await editor.locator(".cm-line").allTextContents()).join("\n");
-    assert.equal(opened, merged.content);
-    await editor.fill(opened + consumer);
+    assert.equal(opened, source);
+    const withConsumer = opened + "\n" + consumer;
+    await editor.fill(withConsumer);
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
         page.getByRole("button", { name: "Check", exact: true }).click(),
     ]);
     assert.equal(response.status(), 200);
     const request = response.request().postDataJSON();
-    assert.equal(request.content, merged.content + consumer);
-    assert.equal(request.environment, merged.info.environment);
+    assert.equal(request.content, withConsumer);
+    assert.equal(request.environment, environment);
     const checked = await response.json();
     assert.equal(checked.okay, true);
     assert.deepEqual(checked.lean_messages.errors, []);
     await page.getByRole("status").filter({ hasText: checked.info.request_id.slice(0, 8) }).waitFor();
-    console.log("Checked both sets of qualified names in a new workbench tab after merging the source files");
 }
 
 async function verifyRepairedSource(page, origin, args, repaired) {
