@@ -25,6 +25,7 @@ export default defineConfig({
             thresholds: {
                 "src/App.svelte": { lines: 100, functions: 100 },
                 "src/app/App.svelte": { lines: 100 },
+                "src/app/components/Modal.svelte": { lines: 100, functions: 100 },
                 "src/app/components/CommandPalette.svelte": { lines: 100, functions: 100 },
                 "src/app/components/TopBar.svelte": { lines: 100 },
                 "src/app/components/ShortcutsDialog.svelte": { lines: 100, functions: 100 },
