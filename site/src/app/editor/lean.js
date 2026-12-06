@@ -4,6 +4,7 @@
 // keywords, `sorry` and `#commands`. Good enough for colour, folding by
 // indentation and bracket matching; not a parser.
 import { StreamLanguage, LanguageSupport, indentUnit, foldService } from "@codemirror/language";
+import { LEAN_IDENTIFIER } from "../../lib/lean.js";
 import { tags as t } from "@lezer/highlight";
 
 const DECL = new Set(["theorem", "lemma", "def", "example", "structure", "class", "instance", "inductive", "abbrev", "axiom", "opaque", "namespace", "section", "end", "open", "variable", "universe", "import", "set_option", "attribute", "macro", "macro_rules", "syntax", "elab", "notation", "infix", "infixl", "infixr", "prefix", "postfix", "declare_syntax_cat", "mutual", "deriving", "export", "where", "extends", "noncomputable", "private", "protected", "partial", "unsafe", "nonrec", "scoped", "local", "termination_by", "decreasing_by"]);
@@ -12,9 +13,6 @@ const TERM = new Set(["fun", "λ", "match", "with", "do", "let", "have", "show",
 const TACTIC = new Set(["intro", "intros", "rintro", "apply", "exact", "exact?", "exacts", "refine", "refine'", "rw", "rwa", "rewrite", "simp", "simp?", "simp_all", "simpa", "simp_rw", "dsimp", "omega", "decide", "norm_num", "ring", "ring_nf", "linarith", "nlinarith", "positivity", "field_simp", "constructor", "use", "exists", "obtain", "rcases", "cases", "cases'", "induction", "induction'", "subst", "symm", "trans", "congr", "ext", "funext", "contradiction", "exfalso", "absurd", "by_contra", "by_cases", "push_neg", "aesop", "tauto", "trivial", "rfl", "assumption", "specialize", "generalize", "clear", "revert", "change", "unfold", "delta", "split", "split_ifs", "left", "right", "exists", "norm_cast", "push_cast", "exact_mod_cast", "apply_fun", "gcongr", "bound", "grind", "polyrith", "nlinarith", "interval_cases", "fin_cases", "mono", "abel", "group", "noncomm_ring", "module", "zify", "qify", "lift", "choose", "set", "let", "have", "show", "suffices", "calc", "conv", "all_goals", "any_goals", "repeat", "first", "try", "iterate", "focus", "case", "next", "rename_i", "rename", "infer_instance", "exact?", "apply?", "rw?", "hint", "library_search", "nth_rewrite", "nth_rw", "convert", "convert_to", "refine", "haveI", "letI", "exacts", "nomatch", "nofun", "sorry", "admit", "done", "skip", "fail", "guard_target", "guard_hyp", "slim_check", "plausible", "native_decide", "simp_arith", "bv_decide", "and_intros", "injection", "exact_mod_cast", "filter_upwards", "measurability", "continuity", "fun_prop", "norm_num1", "linear_combination", "compute_degree", "monicity", "reduce", "whnf", "beta_reduce", "with_reducible", "erw", "rwa", "subst_vars", "classical", "peel", "wlog", "borelize", "tfae_have", "tfae_finish", "field", "cancel_denoms", "push_neg", "contrapose", "contrapose!", "by_contra!", "omega_nat", "simp_intro", "ac_rfl", "exact_mod_cast", "rel", "calc"]);
 const COMMAND = /^#(check|eval|print|reduce|exit|lint|help|guard|guard_msgs|synth|simp|norm_num|find|where|align|whnf|conv|instances|explode|min_imports|html|leansearch|loogle)\b/;
 
-// Lean identifiers: letters (any script), digits, _ ' ! ? and subscripts, with
-// dotted parts, or anything between « ».
-const IDENT = /^(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*)(?:\.(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*))*/u;
 const OPERATOR = /^(?::=|=>|<-|->|<->|↔|→|←|↦|∀|∃|λ|¬|∧|∨|≤|≥|≠|∈|∉|⊆|⊂|∪|∩|∘|×|⁻¹|≡|≃|≅|∣|∑|∏|∫|√|∞|⊢|·|∙|•|⊤|⊥|⟹|⟸|⇒|⇐|⊕|⊗|∅|ℕ|ℤ|ℚ|ℝ|ℂ|[-+*/=<>!&|^%~?@$:;,.])/u;
 
 function tokenBase(stream, state) {
@@ -55,7 +53,7 @@ function tokenBase(stream, state) {
     if (stream.match(COMMAND)) return "command";
     if (stream.match(/^(?:0x[0-9a-fA-F]+|0b[01]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?)/)) return "number";
 
-    const ident = stream.match(IDENT);
+    const ident = stream.match(LEAN_IDENTIFIER);
     if (ident) {
         const word = ident[0];
         // `sorry` stands out wherever it is.

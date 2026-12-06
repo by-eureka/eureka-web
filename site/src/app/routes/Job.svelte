@@ -9,7 +9,7 @@
     import { auth, handoff, prefs, toast } from "../lib/stores.svelte.js";
     import { getJob, listJobEvents, watchJob, jobElapsed, phaseLabel, cancelJob, stoppable, jobStatus, startError, jobTitle, jobFiles, sandboxLabel } from "../data/jobs.js";
     import { fileVersions } from "../data/job-history.js";
-    import { workflowOf } from "../../lib/lean.js";
+    import { checkedDeclaration, workflowOf } from "../../lib/lean.js";
     import { usageLine, usd, tokens, providerLabel } from "../data/prover.js";
     import { ms, ago, when, timeOnly, bytes, copyText } from "../lib/format.js";
     import { href, navigate } from "../lib/router.js";
@@ -152,9 +152,9 @@
             if (name === "lean_check" && s) {
                 checks += s.total; checksOk += s.succeeded; unreported += s.unreported ?? 0;
                 for (const c of s.commands ?? []) {
-                    const m = /^#check\s+@?([\w.'!?]+)/.exec(c.command ?? "");
-                    if (!m || typeof c.success !== "boolean") continue;
-                    (c.success ? found : unknown).add(m[1]);
+                    const declaration = checkedDeclaration(c.command);
+                    if (!declaration || typeof c.success !== "boolean") continue;
+                    (c.success ? found : unknown).add(declaration);
                 }
             } else if (name === "lean_sync" && !e.data.error && Number.isInteger(s?.errors)) lastSync = { ...s, ts: e.ts };
             else if (name === "shell") shells++;

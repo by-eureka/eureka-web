@@ -191,6 +191,24 @@ test("a streaming helper displays its current proof turn while another agent sta
     await expect.element(page.getByText(/Check both terms/)).not.toBeInTheDocument();
 });
 
+test("the outcome names whole Lean declarations and keeps expression verdicts in the timeline", async () => {
+    const commands = [
+        { command: "#check @Algebra.α₁", success: false },
+        { command: "#check @Algebra.α₁", success: true },
+        { command: "#check Algebra.«missing name»", success: false },
+        { command: '#check Nat.succ "bad"', success: false },
+        { command: "#check pending", success: null },
+    ];
+    getJob.mockResolvedValue(row("first", { progress: { agents: [{ attempt: "lead", label: "Lead", status: "running" }] } }));
+    listJobEvents.mockResolvedValue([event(1, "tool", { name: "lean_check", call_id: "batch",
+        summary: { total: 5, succeeded: 1, unreported: 1, commands } })]);
+    show();
+    await expect.element(page.getByText(/^1 of 5 succeeded\s*· 1 without a verdict$/)).toBeVisible();
+    await expect.element(page.getByText("1: Algebra.α₁", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("1: Algebra.«missing name»", { exact: true })).toBeVisible();
+    await expect.element(timeline().getByTitle('#check Nat.succ "bad"').getByText("✗", { exact: true })).toBeVisible();
+});
+
 test("raw Lean replies carry no verdict and shortened diagnostics stay visible", async () => {
     const summary = { total: 3, succeeded: 1, failed: 1, unreported: 1, commands: [
         { command: "#check Nat", success: true, errors: [] },

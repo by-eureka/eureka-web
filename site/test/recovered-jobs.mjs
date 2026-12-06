@@ -43,8 +43,8 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     }
     console.log("Passed historical edit readback against the packaged harness traces for both recovered proofs");
     await page.goto(origin + "/app/prove/" + history);
-    await page.getByText("1005 of 1005 succeeded", { exact: true }).waitFor();
-    await page.getByText("3: firstProof, Nat, lastProof", { exact: true }).waitFor();
+    await page.getByText("1004 of 1005 succeeded", { exact: true }).waitFor();
+    await page.getByText("3: Algebra.α₁, Nat, Algebra.«closed proof»", { exact: true }).waitFor();
     console.log("Passed complete trace readback across the database row cap");
     const { id, name, files } = await submitBrowserProject(page, origin);
     const jobResponse = method => r => {

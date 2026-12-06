@@ -106,11 +106,13 @@ def long_job_history(request, account):
         "theorems": ["long_history"], "status": "failed", "started_at": stamp, "finished_at": stamp,
         "progress": {"agents": [agent]}})
     events = []
+    probes = {1: "@Algebra.α₁", 1004: 'Nat.succ "bad"', 1005: "Algebra.«closed proof»"}
     for seq in range(1, 1006):
-        name = "firstProof" if seq == 1 else "lastProof" if seq == 1005 else "Nat"
+        probe = probes.get(seq, "Nat")
+        succeeded = seq != 1004
         events.append({"job_id": job["id"], "seq": seq, "ts": stamp, "attempt": "lead", "turn": 1, "event": "tool",
-                       "data": {"call_id": str(seq), "name": "lean_check", "summary": {"total": 1, "succeeded": 1,
-                                "commands": [{"command": "#check " + name, "success": True}]}}})
+                       "data": {"call_id": str(seq), "name": "lean_check", "summary": {"total": 1, "succeeded": int(succeeded),
+                                "commands": [{"command": "#check " + probe, "success": succeeded}]}}})
     request("/rest/v1/job_events", body=events)
     return job["id"]
 

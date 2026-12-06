@@ -1,6 +1,21 @@
 // Client-side checks that mirror worker.py (harness_jobs.py) and the jobs table, so
 // problems show up before submitting rather than as a failed job.
 
+// Lean identifiers: letters (any script), digits, _ ' ! ? and subscripts, with
+// dotted parts, or anything between « ».
+export const LEAN_IDENTIFIER = /^(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*)(?:\.(?:«[^»]*»|[\p{L}_][\p{L}\p{N}_'!?₀-₉ᵢ-ᵪⱼ]*))*/u;
+
+// Only a check of a single name can establish whether that declaration exists.
+export function checkedDeclaration(command) {
+    if (typeof command !== "string") return null;
+    const prefix = /^\s*#check\s+@?/.exec(command);
+    if (!prefix) return null;
+    const operand = command.slice(prefix[0].length);
+    const name = LEAN_IDENTIFIER.exec(operand)?.[0];
+    if (!name) return null;
+    return /^\s*(?:--[^\n]*\s*)?$/u.test(operand.slice(name.length)) ? name : null;
+}
+
 // worker.py accepts only plain Lean identifiers as theorem names.
 export const NAME = /^[A-Za-z_][A-Za-z0-9_'.!?]*$/;
 export const MAX_FILE = 100_000; // jobs.lean length check

@@ -3,7 +3,7 @@ import test from "node:test";
 import { DEFAULT_CONTENT, EXAMPLES } from "../src/app/lib/examples.js";
 import { statements } from "../src/app/lib/trust.js";
 import fixture from "../../tests/contracts/proof-input.json" with { type: "json" };
-import { MAX_FILE, MAX_PROJECT, MAX_PROMPT, MAX_PAPER, arxivId, declaredTheorems, fileProblem, hiddenTheorems,
+import { MAX_FILE, MAX_PROJECT, MAX_PROMPT, MAX_PAPER, arxivId, checkedDeclaration, declaredTheorems, fileProblem, hiddenTheorems,
     jobProblems, parseNames, problems, projectPath, projectTheorems, theoremsWithSorry, workflowOf } from "../src/lib/lean.js";
 
 test("proof submissions use the same qualified names as the worker for compact binders and colons", () => {
@@ -99,4 +99,14 @@ test("the answer exercise keeps the same declarations when the user fills in the
     assert.deepEqual(statements(content), original);
     assert.deepEqual(theoremsWithSorry(formal_statement), ["question"]);
     assert.deepEqual(theoremsWithSorry(content), []);
+});
+
+test("only a single checked declaration contributes a name to a proof job", () => {
+    for (const [command, name] of [
+        ["#check Nat", "Nat"], ["  #check @Algebra.α₁", "Algebra.α₁"],
+        ["#check A.«two -- words».x' -- saved trace", "A.«two -- words».x'"],
+        ["#check α\n", "α"], ["#check Nat.succ 1", null], ["#check (Nat)", null],
+        ["#check @", null], ["#check Nat.α + 1", null], ["#check Nat -- note\n#check Int", null],
+        ["#check 42", null], ["#print Nat", null], [null, null],
+    ]) assert.equal(checkedDeclaration(command), name, command);
 });
