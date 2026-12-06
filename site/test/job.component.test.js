@@ -74,6 +74,7 @@ test("moving to another job retires delayed reads, old subscriptions and cancell
     expect(cancelJob).toHaveBeenCalledWith("first");
     go("middle"); await tick();
     expect(channel.get("first").unsubscribe).toHaveBeenCalledOnce();
+    expect(listJobEvents.mock.calls.find(([id]) => id === "first")[1].aborted).toBe(true);
     expect(title("first").elements()).toHaveLength(0);
     go("last");
     await expect.element(title("last")).toBeVisible();

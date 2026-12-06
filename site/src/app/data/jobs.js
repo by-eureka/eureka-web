@@ -86,10 +86,22 @@ export async function getJob(id) {
 }
 
 // The harness trace of a job as the worker streamed it (schema-live.sql), in order.
-export async function listJobEvents(jobId) {
-    const { data, error } = await db.from("job_events").select("seq, ts, attempt, event, turn, data").eq("job_id", jobId).order("seq").limit(5000);
-    if (error) throw error;
-    return data ?? [];
+export async function listJobEvents(jobId, signal) {
+    // New events arrive through Realtime. Start with the newest stored row so a
+    // busy job cannot extend the read, then follow seq across server page limits.
+    const events = [];
+    let before;
+    for (;;) {
+        let query = db.from("job_events").select("seq, ts, attempt, event, turn, data")
+            .eq("job_id", jobId).order("seq", { ascending: false }).limit(1000);
+        if (before !== undefined) query = query.lt("seq", before);
+        if (signal) query = query.abortSignal(signal);
+        const { data, error } = await query;
+        if (error) throw error;
+        if (!data?.length) return events.reverse();
+        events.push(...data);
+        before = data.at(-1).seq;
+    }
 }
 
 // Live updates for one job: its row and new events. Returns the unsubscribe function.

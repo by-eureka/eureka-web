@@ -97,6 +97,23 @@ def check_shared_allowance(request, account, env):
     request("/rest/v1/prover_status", body={"id": 1, "serving": "shared", "user_credit_usd": 20})
 
 
+def long_job_history(request, account):
+    # A completed job with more Lean checks than PostgREST can return in one response.
+    stamp = "2025-01-01T00:00:00Z"
+    agent = {"attempt": "lead", "label": "agent-1", "turns": 1, "status": "finished"}
+    job, = request("/rest/v1/jobs", body={"user_id": account, "lean": "example : True := trivial",
+        "theorems": ["long_history"], "status": "failed", "started_at": stamp, "finished_at": stamp,
+        "progress": {"agents": [agent]}})
+    events = []
+    for seq in range(1, 1006):
+        name = "firstProof" if seq == 1 else "lastProof" if seq == 1005 else "Nat"
+        events.append({"job_id": job["id"], "seq": seq, "ts": stamp, "attempt": "lead", "turn": 1, "event": "tool",
+                       "data": {"call_id": str(seq), "name": "lean_check", "summary": {"total": 1, "succeeded": 1,
+                                "commands": [{"command": "#check " + name, "success": True}]}}})
+    request("/rest/v1/job_events", body=events)
+    return job["id"]
+
+
 def deliver(root, settings, fixtures):
     api = settings["API_URL"]
     request = partial(service_request, settings)
@@ -163,7 +180,7 @@ def deliver(root, settings, fixtures):
         cases.append({"id": job_id, "files": expected["files"]})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
-    return cases
+    return {"proofs": cases, "history": long_job_history(request, account["id"])}
 
 
 def main(fixtures):

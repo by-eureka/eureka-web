@@ -33,7 +33,7 @@ export async function createFile({ name, content = "", environment = null, is_pu
 }
 
 // Save content (and optional metadata); a version is kept when content changed.
-export async function saveFile(id, { content, name, environment, is_public }, previousContent) {
+export async function saveFile(id, { content, name, environment, is_public, base }, previousContent) {
     if (isRepoId(id)) {
         // A file of a project: one commit (a rename and an edit together when both changed).
         const { pid, path } = parseRepoId(id);
@@ -41,9 +41,9 @@ export async function saveFile(id, { content, name, environment, is_public }, pr
         const changes = [];
         if (target !== path) changes.push({ path, rename: target });
         if (content !== undefined && content !== previousContent) changes.push({ path: target, content });
-        const result = changes.length ? await repoCommit(pid, changes) : {};
+        const result = changes.length ? await repoCommit(pid, changes, { base }) : {};
         const text = content !== undefined ? content : previousContent ?? (await repoFile(pid, target)).content;
-        return asFile(pid, target, text, { head: result.head ?? null, owner: null });
+        return asFile(pid, target, text, { head: result.head ?? base ?? null, owner: null });
     }
     const patch = { updated_at: new Date().toISOString() };
     if (content !== undefined) patch.content = content;
@@ -59,8 +59,8 @@ export async function saveFile(id, { content, name, environment, is_public }, pr
     return data;
 }
 
-export async function deleteFile(id) {
-    if (isRepoId(id)) { const { pid, path } = parseRepoId(id); await repoCommit(pid, [{ path, delete: true }], { message: `Delete ${path}` }); return; }
+export async function deleteFile(id, base) {
+    if (isRepoId(id)) { const { pid, path } = parseRepoId(id); await repoCommit(pid, [{ path, delete: true }], { message: `Delete ${path}`, base }); return; }
     const { error } = await db.from("engine_files").delete().eq("id", id);
     if (error) throw error;
 }

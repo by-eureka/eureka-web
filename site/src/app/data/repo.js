@@ -38,7 +38,6 @@ export function noteHead(pid, head) { if (head) heads.set(pid, head); }
 
 // A file object the workbench understands.
 export function asFile(pid, path, content, { owner = null, head = null } = {}) {
-    if (head) heads.set(pid, head);
     if (owner) owners.set(pid, owner);
     owner = owner ?? owners.get(pid) ?? null;
     return { id: repoId(pid, path), name: path, content, user_id: owner, is_public: false, environment: null, repo: { pid, path, head }, updated_at: null };
@@ -56,6 +55,7 @@ export async function repoFiles(pid, ref) {
 }
 export async function repoFile(pid, path, ref) {
     const r = await repo(pid, "file", { query: { path, ref } });
+    if (!ref) noteHead(pid, r.head);
     return asFile(pid, path, r.content, r);
 }
 export async function repoCommit(pid, changes, { message = "", base = undefined } = {}) {

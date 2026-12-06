@@ -4,7 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { loadDrafts, saveFile } from "../src/app/data/files.js";
+import { listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { listMembers } from "../src/app/data/collab.js";
 import { repoFiles, asFile } from "../src/app/data/repo.js";
 import { runTool } from "../src/lib/engine.js";
@@ -12,7 +12,7 @@ import { runTool } from "../src/lib/engine.js";
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), saveFile: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), runTool: vi.fn() }));
@@ -21,8 +21,8 @@ vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 const project = { id: "algebra", name: "Algebra", user_id: "tester", repo_ready: true, environment: "lean-core" };
 const helper = "theorem helper : True := by trivial";
 const main = "import Helper\n\ntheorem target : True := helper";
-const files = [asFile(project.id, "Helper.lean", helper, { owner: "tester" }),
-    asFile(project.id, "Main.lean", main, { owner: "tester" })];
+const files = [asFile(project.id, "Helper.lean", helper, { owner: "tester", head: "opened" }),
+    asFile(project.id, "Main.lean", main, { owner: "tester", head: "opened" })];
 let workbench;
 let originalUrl;
 
@@ -223,11 +223,11 @@ test("a newer edit stays dirty after the submitted text is saved", async () => {
     await sourceEditor().fill(sent);
     await saveCurrent();
     await sourceEditor().fill(newer);
-    pending.resolve({ ...files[0], content: sent });
+    pending.resolve({ ...files[0], content: sent, repo: { ...files[0].repo, head: "first-save" } });
     await vi.waitFor(() => expect(loadDrafts()[files[0].id]?.text).toBe(newer));
     expect(sourceEditor().element().innerText).toBe(newer);
     await saveCurrent();
-    expect(saveFile.mock.calls[1]).toEqual([files[0].id, { content: newer, environment: project.environment }, sent]);
+    expect(saveFile.mock.calls[1]).toEqual([files[0].id, { content: newer, environment: project.environment, base: "first-save" }, sent]);
     await vi.waitFor(() => expect(loadDrafts()[files[0].id]).toBeUndefined());
 });
 
@@ -243,4 +243,41 @@ test("Ask waits for a saved project and leaves newer edits in the workbench", as
     await vi.waitFor(() => expect(toasts.list.at(-1).message).toBe("The project has newer unsaved edits."));
     expect(sourceEditor().element().innerText).toBe(newer);
     expect(loadDrafts()[files[0].id].text).toBe(newer);
+});
+
+test("closing and reopening file history keeps the later request in the visible dialog", async () => {
+    const first = Promise.withResolvers();
+    const second = Promise.withResolvers();
+    listVersions.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    async function open() {
+        await page.getByRole("button", { name: "File", exact: true }).click();
+        await page.getByRole("menuitem", { name: "Version history…" }).click();
+        return page.getByRole("dialog", { name: "Version history · Helper.lean" });
+    }
+    const initial = await open();
+    await initial.getByRole("button", { name: "Close" }).click();
+    const reopened = await open();
+    second.resolve([{ id: "new", created_at: "2026-01-15", content: "new history" }]);
+    await expect.element(reopened.getByText("11 B · latest")).toBeVisible();
+    first.resolve([{ id: "stale", created_at: "2025-01-01", content: "old" }]);
+    await first.promise; await tick();
+    await reopened.getByText("11 B · latest").click();
+    await expect.element(reopened.getByText("new history", { exact: true })).toBeVisible();
+});
+
+test("a draft reopened after a repository change saves against its original revision", async () => {
+    const draft = helper + "\n-- still editing";
+    await sourceEditor().fill(draft);
+    await vi.waitFor(() => expect(loadDrafts()[files[0].id]?.base).toBe("opened"), { timeout: 3000 });
+    await unmount(workbench); workbench = null;
+    history.replaceState(null, "", "?project=algebra");
+    const changed = asFile(project.id, "Helper.lean", helper + "\n-- remote", { owner: "tester", head: "remote" });
+    projectFiles.mockResolvedValue([changed, files[1]]);
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+    await vi.waitFor(() => expect(sourceEditor().element().innerText).toBe(draft));
+    saveFile.mockRejectedValue(new Error("same-file conflict"));
+    await saveCurrent();
+    await vi.waitFor(() => expect(saveFile).toHaveBeenCalledOnce());
+    expect(saveFile.mock.calls[0][1].base).toBe("opened");
+    expect(sourceEditor().element().innerText).toBe(draft);
 });

@@ -57,13 +57,16 @@
         filePath = null; versionKey = null; agentFilter = "all"; openThinking = new Set(); openCall = new Set();
         if (!account) return;
         let reading = 0;
+        let historyRead;
         let updates;
         async function refresh() {
             if (current !== observation) return;
             const request = ++reading;
+            historyRead?.abort();
+            historyRead = new AbortController();
             updates = {};
             try {
-                const [snapshot, history] = await Promise.all([getJob(jobId), listJobEvents(jobId)]);
+                const [snapshot, history] = await Promise.all([getJob(jobId), listJobEvents(jobId, historyRead.signal)]);
                 if (current !== observation || reading !== request) return;
                 if (!snapshot) { error = "This job does not exist or is not yours."; return; }
                 // A published result is final. While a read is in flight, keep live
@@ -95,7 +98,7 @@
                     events = [...events, row].sort((a, b) => a.seq - b.seq);
             },
         });
-        return () => { observation++; unwatch(); };
+        return () => { observation++; historyRead?.abort(); unwatch(); };
     });
     onMount(() => { const t = setInterval(() => (now = Date.now()), 1000); return () => clearInterval(t); });
 

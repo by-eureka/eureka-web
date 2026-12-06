@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, rename, writeFile } from "node:fs/promises";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
-    const cases = JSON.parse(await readFile(casesFile, "utf8"));
+    const { proofs: cases, history } = JSON.parse(await readFile(casesFile, "utf8"));
     assert.deepEqual(cases.map(job => job.files.length).sort(), [1, 2]);
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
@@ -13,6 +13,10 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
         await page.goto(origin + "/app/prove/" + job.id);
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
     }
+    await page.goto(origin + "/app/prove/" + history);
+    await page.getByText("1005 of 1005 succeeded", { exact: true }).waitFor();
+    await page.getByText("3: firstProof, Nat, lastProof", { exact: true }).waitFor();
+    console.log("Passed complete trace readback across the database row cap");
     const { id, name, files } = await submitBrowserProject(page, origin);
     page.once("dialog", dialog => dialog.accept());
     await page.getByRole("button", { name: "Stop", exact: true }).click();

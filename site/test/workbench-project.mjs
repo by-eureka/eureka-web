@@ -140,4 +140,58 @@ async function restoreProjectVersion(page, repo, earlier, previous, expected) {
     assert.equal(snapshot.head, head);
     assert.deepEqual(Object.fromEntries(snapshot.files.map(f => [f.path, f.content])), expected);
     console.log("Passed signed-in project version restore and reopened both files at the restored head");
+    await checkFileHistorySave(page, repo, head, expected["Main.lean"]);
+}
+
+async function checkFileHistorySave(page, repo, base, original) {
+    const { origin, pathname } = new URL(repo);
+    const pid = pathname.split("/")[2];
+    const id = encodeURIComponent("repo:" + pid + ":Main.lean");
+    await page.goto(origin + "/app/files/" + id + "?project=" + pid);
+    const editor = page.getByRole("textbox", { name: "Lean source" });
+    await page.getByRole("tab", { name: "Main.lean", exact: true }).waitFor();
+    await editor.locator(".cm-line").filter({ hasText: "theorem" }).first().waitFor();
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), original);
+    const fileMenu = page.getByRole("button", { name: "File", exact: true });
+    const history = async () => {
+        await fileMenu.click();
+        await page.getByRole("menuitem", { name: "Version history…" }).click();
+        return page.getByRole("dialog", { name: "Version history · Main.lean" });
+    };
+    const save = async () => {
+        const reply = page.waitForResponse(r => r.url() === repo + "/commit" && r.request().method() === "POST");
+        await fileMenu.click();
+        await page.getByRole("menuitem", { name: /^Save\s/ }).first().click();
+        return reply;
+    };
+    const dialog = await history();
+    await dialog.getByText(/ · latest$/).waitFor();
+    assert.ok(await dialog.getByRole("listitem").count() > 1);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    const savedText = original + "\n-- saved after reading history";
+    await editor.fill(savedText);
+    const saved = await save();
+    assert.equal(saved.request().postDataJSON().base, base);
+    assert.equal(saved.status(), 200);
+    const { head } = await saved.json();
+
+    // The other editor uses the same disposable account's normal Git HTTP API.
+    const localDraft = savedText + "\n-- my unsaved change";
+    const otherDraft = savedText + "\n-- saved by another editor";
+    await editor.fill(localDraft);
+    const authorization = await saved.request().headerValue("authorization");
+    const other = await page.request.post(repo + "/commit", { headers: { authorization },
+        data: { base: head, changes: [{ path: "Main.lean", content: otherDraft }] } });
+    assert.equal(other.status(), 200);
+    const remote = (await other.json()).head;
+    const tree = page.waitForResponse(r => new URL(r.url()).pathname === pathname + "/tree" && r.ok());
+    await page.getByRole("navigation", { name: "Explorer" }).getByRole("button", { name: "Refresh" }).click();
+    assert.equal((await (await tree).json()).head, remote);
+    const conflict = await save();
+    assert.equal(conflict.request().postDataJSON().base, head);
+    assert.equal(conflict.status(), 409);
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), localDraft);
+    const fromGit = await page.request.get(repo + "/file?path=Main.lean", { headers: { authorization } });
+    assert.equal((await fromGit.json()).content, otherDraft);
+    console.log("Passed file history readback, subsequent save and same-file Git conflict with an intact draft");
 }

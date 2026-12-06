@@ -105,14 +105,18 @@
         if (project) currentProject = project;
         const existing = tabs.find((t) => t.file?.id === f.id);
         if (existing) {
-            existing.file = { ...existing.file, ...f, content: existing.file.content ?? f.content };
+            existing.file = { ...existing.file, ...f, content: existing.file.content ?? f.content, repo: existing.file.repo ?? f.repo };
             if (!preview) existing.preview = false;
             if (focusIt) activate(existing.key);
         } else {
             let content = f.content;
             if (draft) {
                 const d = loadDrafts()[f.id];
-                if (d && typeof d.text === "string" && d.text !== f.content) { content = d.text; toast(`Restored unsaved changes to ${f.name}`, { timeout: 2500 }); }
+                if (d && typeof d.text === "string" && d.text !== f.content) {
+                    content = d.text;
+                    if (f.repo && d.base) f = { ...f, repo: { ...f.repo, head: d.base } };
+                    toast(`Restored unsaved changes to ${f.name}`, { timeout: 2500 });
+                }
             }
             const previewTab = preview ? tabs.find((t) => t.preview && !tabDirty(t)) : null;
             if (previewTab) {
@@ -220,7 +224,7 @@
     async function deleteFromExplorer(f) {
         if (!confirm(`Delete “${f.name}”? Its versions go with it.`)) return;
         try {
-            await deleteFile(f.id);
+            await deleteFile(f.id, f.repo?.head ?? undefined);
             const t = tabs.find((x) => x.file?.id === f.id);
             if (t) { t.file = null; tabs = tabs.filter((x) => x.key !== t.key); if (t.key === activeKey) { activeKey = null; const next = tabs[0]; if (next) activate(next.key); else { file = null; fileName = "Untitled.lean"; setText(""); newTab(); } } }
             forgetDraft(f.id);
@@ -274,10 +278,13 @@
             if (!t.file?.repo || t.file.repo.pid !== repoProject.id) continue;
             const now = committed.files.find((f) => f.path === t.file.repo.path);
             if (!now || now.content === t.file.content) continue;
-            const wasClean = t.text === t.file.content;
-            t.file = { ...t.file, content: now.content };
-            if (wasClean) { t.text = now.content; t.state = null; if (t.key === activeKey) { file = t.file; text = now.content; editor?.swap(editor.createState(now.content), 0); } }
-            else if (t.key === activeKey) file = t.file;
+            // A dirty editor must keep the revision its edits started from. The
+            // server can then detect a conflicting save even after a live refresh.
+            if (t.text !== t.file.content && t.text !== now.content) continue;
+            t.file = { ...t.file, content: now.content, repo: { ...t.file.repo, head: committed.head } };
+            t.text = now.content;
+            t.state = null;
+            if (t.key === activeKey) { file = t.file; text = now.content; editor?.swap(editor.createState(now.content), 0); }
         }
         tabs = [...tabs];
         explorer?.refresh();
@@ -321,7 +328,7 @@
         const coords = anchor ?? (() => { const c = editor?.cursorCoords?.(); return c ? { x: c.left, y: c.bottom } : null; })();
         const onLean = activePath && isLean(activePath);
         const renameTo = async (name) => {
-            try { asking = null; file = await saveFile(file.id, { name }, file.content); fileName = file.name; const t = tabs.find((x) => x.key === activeKey); if (t) { t.file = file; t.name = file.name; } tabs = [...tabs]; await loadRepo(); explorer?.refresh(); toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 }); openAsk(); }
+            try { asking = null; file = await saveFile(file.id, { name, base: file.repo?.head ?? undefined }, file.content); fileName = file.name; const t = tabs.find((x) => x.key === activeKey); if (t) { t.file = file; t.name = file.name; } tabs = [...tabs]; await loadRepo(); explorer?.refresh(); toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 }); openAsk(); }
             catch (error) { toast(error.message || String(error), { tone: "rose" }); }
         };
         asking = { project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
@@ -679,7 +686,7 @@
         const active = tab.key === activeKey;
         const submitted = active ? text : tab.text;
         const projects = active ? shared.filter(p => p.role).map(p => p.id) : [];
-        const saved = await saveFile(original.id, { content: submitted, environment: prefs.environment }, original.content);
+        const saved = await saveFile(original.id, { content: submitted, environment: prefs.environment, base: original.repo?.head ?? undefined }, original.content);
 
         const open = tabs.find(t => t.file?.id === original.id);
         if (open) {
@@ -734,13 +741,13 @@
         saving = true;
         try {
             if (saveAs.mode === "rename" && file) {
-                file = await saveFile(file.id, { name }, file.content);
+                file = await saveFile(file.id, { name, base: file.repo?.head ?? undefined }, file.content);
                 fileName = name;
                 const t = tabs.find((x) => x.key === activeKey); if (t) { t.file = file; t.name = name; }
                 toast("Renamed", { tone: "emerald", timeout: 1500 });
                 explorer?.refresh();
             } else if (saveAs.mode === "renameFile" && saveAs.file) {
-                const updated = await saveFile(saveAs.file.id, { name }, undefined);
+                const updated = await saveFile(saveAs.file.id, { name, base: saveAs.file.repo?.head ?? undefined }, undefined);
                 const t = tabs.find((x) => x.file?.id === updated.id); if (t) { t.file = { ...t.file, name }; t.name = name; if (t.key === activeKey) { fileName = name; file = { ...file, name }; } }
                 toast("Renamed", { tone: "emerald", timeout: 1500 });
                 explorer?.refresh();
@@ -781,7 +788,7 @@
     async function togglePublic() {
         if (!file || !owned) return;
         try {
-            file = await saveFile(file.id, { is_public: !file.is_public }, file.content);
+            file = await saveFile(file.id, { is_public: !file.is_public, base: file.repo?.head ?? undefined }, file.content);
             toast(file.is_public ? "Anyone with the link can read this file." : "The file is private again.", { tone: "emerald" });
         } catch (error) { toast(error.message, { tone: "rose" }); }
     }
@@ -815,8 +822,10 @@
     async function showVersions() {
         if (!file) return;
         versions = { list: [], selected: null, loading: true };
-        try { versions.list = await listVersions(file.id); } catch (error) { toast(error.message, { tone: "rose" }); }
-        versions.loading = false;
+        const dialog = versions;
+        try { dialog.list = await listVersions(file.id); }
+        catch (error) { if (versions === dialog) toast(error.message, { tone: "rose" }); }
+        finally { dialog.loading = false; }
     }
     function restoreVersion(v) {
         setText(v.content);
@@ -875,7 +884,7 @@
     function rememberDraft(t) {
         if (!t.file) return;
         const drafts = loadDrafts();
-        if (tabDirty(t)) drafts[t.file.id] = { text: t.key === activeKey ? text : t.text, savedAt: Date.now() };
+        if (tabDirty(t)) drafts[t.file.id] = { text: t.key === activeKey ? text : t.text, savedAt: Date.now(), base: t.file.repo?.head ?? undefined };
         else delete drafts[t.file.id];
         saveDrafts(drafts);
     }
