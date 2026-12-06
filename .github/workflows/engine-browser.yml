@@ -1,11 +1,13 @@
 name: Portal against Engine
-on: workflow_dispatch
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   paired-browser:
-    if: github.ref == 'refs/heads/main'
-    environment: engine-integration
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -18,7 +20,6 @@ jobs:
           repository: by-eureka/eureka-engine
           ref: 0fe40f5d9aba90ea283ee6d01e64d247eba0c094
           path: engine
-          ssh-key: ${{ secrets.ENGINE_READONLY_DEPLOY_KEY }}
           persist-credentials: false
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
         with:

@@ -53,7 +53,7 @@ Chromium signs in through the Tapis callback and checks two workflows.
 
 The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. A fixture supplies the external TACC tenant. The build uses the temporary project's `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. The test removes its project and volumes at the end.
 
-The manual [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs these checks with a pinned Engine checkout on a hosted runner. To enable it, register a read-only deploy key on the private Engine repository, store its private half as `ENGINE_READONLY_DEPLOY_KEY` in Web's `engine-integration` environment, and restrict that environment to `main`. Maintain the Engine pin with the other test inputs. Local runs use the checkouts already on disk.
+The [Portal against Engine workflow](.github/workflows/engine-browser.yml) runs on pull requests that change files other than Markdown. You can also start it from Actions. It checks out a pinned commit from the public Engine repository over HTTPS. Local runs use the checkouts already on disk.
 
 To check a harness change, run `node tests/contracts/harness-workflows.mjs /path/to/eureka` and `python3 tests/contracts/harness_jobs_contract.py /path/to/eureka`. CI uses a pinned harness revision for PRs and checks the current `dev` revision nightly.
 
