@@ -350,6 +350,25 @@ class Alive(unittest.TestCase):
 
 
 class Summaries(unittest.TestCase):
+    def test_lean_batch_retains_shortened_diagnostics_and_raw_replies_without_verdicts(self):
+        rows = [{"command": "#check Nat", "messages": [], "success": True},
+                {"command": "#check missing", "preview": "unknown declaration", "success": False, "truncated": True},
+                {"command": "#check old", "raw": "older provider output"}]
+        summary = worker.tool_summary("lean_check", "{}", json.dumps(rows))
+        self.assertEqual((summary["total"], summary["succeeded"], summary["failed"], summary["unreported"]), (3, 1, 1, 1))
+        self.assertTrue(summary["commands"][1]["truncated"])
+        self.assertEqual(summary["commands"][1]["preview"], "unknown declaration")
+        self.assertIsNone(summary["commands"][2]["success"])
+        self.assertEqual(summary["commands"][2]["preview"], "older provider output")
+
+    def test_legacy_probe_details_cannot_turn_an_unreported_verdict_into_a_failure(self):
+        results = [{"command": "#check A", "success": "unknown", "messages": "old diagnostic"},
+                   {"command": "#check B", "success": False, "messages": ["old text", {"severity": "error", "message": "unknown B"}]}]
+        summary = worker.tool_summary("lean_check", "{}", json.dumps(results))
+        self.assertEqual((summary["failed"], summary["unreported"]), (1, 1))
+        self.assertIsNone(summary["commands"][0]["success"])
+        self.assertEqual(summary["commands"][1]["errors"], ["unknown B"])
+
     def test_lean_check(self):
         out = json.dumps([{"command": "#check foo", "success": True, "messages": []},
                           {"command": "#check bar", "success": False, "messages": [{"severity": "error", "text": "unknown identifier 'bar'"}]}])

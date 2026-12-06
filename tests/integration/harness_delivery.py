@@ -3,7 +3,8 @@
     python3 tests/integration/harness_delivery.py /path/to/exported-recovery
 
 Use the directory written by harness_run.py --export-recovery and install the same
-Supabase CLI and Chromium as the signed-in portal tests.
+Supabase CLI and Chromium as the signed-in portal tests. To replay a separate
+native Lean batch, append --probe-trace /path/to/lean-check.jsonl.
 """
 import json
 import os
@@ -114,7 +115,38 @@ def long_job_history(request, account):
     return job["id"]
 
 
-def deliver(root, settings, fixtures):
+def replay_lean_batch(root, request, account, env, trace):
+    """Replay a native batch through the worker and the signed-in job timeline."""
+    for line in trace.read_text().splitlines():
+        event = json.loads(line)
+        if event.get("event") == "tool" and event.get("name") == "lean_check" and not event.get("error"):
+            try:
+                rows = json.loads(event["output"])
+            except (ValueError, TypeError):
+                continue  # Some older traces cut a JSON result in the middle of a command.
+            if isinstance(rows, list) and any(isinstance(row, dict) and row.get("truncated") for row in rows):
+                break
+    else:
+        return None  # Older archived runs do not contain an oversized batch.
+    stamp = "2025-01-01T00:00:00Z"
+    agent = {"attempt": event["attempt"], "label": "Lead", "turns": event.get("turn", 0), "status": "finished"}
+    job, = request("/rest/v1/jobs", body={"user_id": account, "lean": "example : True := trivial",
+        "theorems": ["native_replay"], "status": "failed", "started_at": stamp, "finished_at": stamp,
+        "progress": {"agents": [agent]}})
+    sample = root / "probe.jsonl"
+    sample.write_text(line + "\n")
+    subprocess.run([sys.executable, "-c",
+        "import sys, worker; from pathlib import Path; "
+        "worker.push_events({'id': sys.argv[1]}, worker.read_trace(Path(sys.argv[2]), worker.new_trace_state()))",
+        job["id"], str(sample)], cwd=SITE.parent, env=env, check=True)
+    stored, = request(f"/rest/v1/job_events?job_id=eq.{job['id']}&select=data")
+    summary = stored["data"]["summary"]
+    assert summary["total"] == 3 and summary["succeeded"] == 2 and summary["failed"] == 1 and summary["unreported"] == 0
+    failed, = (row for row in summary["commands"] if row["success"] is False)
+    return {"id": job["id"], "command": failed["command"], "diagnostic": failed["errors"][0]}
+
+
+def deliver(root, settings, fixtures, probe_trace=None):
     api = settings["API_URL"]
     request = partial(service_request, settings)
 
@@ -180,17 +212,20 @@ def deliver(root, settings, fixtures):
         cases.append({"id": job_id, "files": expected["files"]})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
-    return {"proofs": cases, "history": long_job_history(request, account["id"])}
+    batch = replay_lean_batch(root, request, account["id"], env, probe_trace or fixtures / "multi-file/launch/run/trace.jsonl")
+    if probe_trace:
+        assert batch, "expected a shortened native Lean batch in the supplied trace"
+    return {"proofs": cases, "history": long_job_history(request, account["id"]), "batch": batch}
 
 
-def main(fixtures):
+def main(fixtures, probe_trace=None):
     port, auth_port = ports(2)
     with tempfile.TemporaryDirectory(prefix="eureka-delivery-") as temp:
         root = Path(temp)
         with local_supabase(root, f"http://127.0.0.1:{port}", realtime=True) as settings:
             with authenticated_portal(root, settings, port, auth_port) as browser_env:
                 cases = root / "cases.json"
-                cases.write_text(json.dumps(deliver(root, settings, fixtures)))
+                cases.write_text(json.dumps(deliver(root, settings, fixtures, probe_trace)))
                 submission = root / "submission.json"
                 with subprocess.Popen(["node", "test/portal-browser.mjs", "--recovered-jobs"], cwd=SITE,
                                       env={**browser_env, "EUREKA_TEST_RECOVERED_JOBS": str(cases),
@@ -226,6 +261,8 @@ if __name__ == "__main__":
         assert stopped["status"] == "cancelled" and stopped["finished_at"] and stopped["started_at"] is None
         assert stopped["proof"] is None and stopped["cost_usd"] is None
         print("Passed worker cancellation of the submitted project before it consumed a prover slot")
+    elif len(sys.argv) == 4 and sys.argv[2] == "--probe-trace":
+        main(Path(sys.argv[1]), Path(sys.argv[3]))
     elif len(sys.argv) == 2:
         main(Path(sys.argv[1]))
     else:

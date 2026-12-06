@@ -898,10 +898,20 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
             results = json.loads(output or "[]")
             commands = []
             for r in results if isinstance(results, list) else []:
-                msgs = r.get("messages") or []
-                errors = [str(m.get("text") or m.get("message") or "")[:400] for m in msgs if m.get("severity") == "error"]
-                commands.append({"command": str(r.get("command", ""))[:300], "success": bool(r.get("success")), "errors": errors[:3]})
-            return {"commands": commands[:40], "succeeded": sum(c["success"] for c in commands), "total": len(commands)}
+                msgs = r.get("messages")
+                errors = [str(m.get("text") or m.get("message") or "")[:400] for m in (msgs if isinstance(msgs, list) else [])
+                          if isinstance(m, dict) and m.get("severity") == "error"]
+                verdict = r.get("success")
+                command = {"command": str(r.get("command", ""))[:300], "success": verdict if isinstance(verdict, bool) else None,
+                           "truncated": r.get("truncated") is True, "errors": errors[:3]}
+                preview = r.get("preview", r.get("raw"))
+                if isinstance(preview, str):
+                    command["preview"] = preview[:400]
+                commands.append(command)
+            passed = sum(c["success"] is True for c in commands)
+            failed = sum(c["success"] is False for c in commands)
+            return {"commands": commands[:40], "succeeded": passed, "failed": failed,
+                    "unreported": len(commands) - passed - failed, "total": len(commands)}
         if name == "lean_sync":
             r = json.loads(output or "{}")
             counts = (r.get("diagnostics") or {}).get("counts") or {}

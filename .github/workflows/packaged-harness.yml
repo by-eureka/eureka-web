@@ -60,14 +60,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || 'cc1655dda46e4e6573bd0871e75bfec89a7083e1' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '9480a5482c04c68c1c781fe910b44149d3e2d265' }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '519e27556f27df9f99367af642172dcf8cca1ec8' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '9d18dd2716fec3ca0e55f33375fa5a635fed5400' }}
           path: extension
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -157,4 +157,6 @@ jobs:
           npm ci
           npx --no-install playwright install --with-deps chromium
       - name: Read the recovered controller proofs through a signed-in account
-        run: python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery"
+        run: |
+          python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery" \
+            --probe-trace "$RUNNER_TEMP/recovery/multi-file/launch/run/trace.jsonl"

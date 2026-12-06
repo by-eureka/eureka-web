@@ -190,3 +190,20 @@ test("a streaming helper displays its current proof turn while another agent sta
     channel.get("first").onJob(row("first", { progress: { agents: [lead, { ...helper, turns: 3, thinking: undefined }] } }));
     await expect.element(page.getByText(/Check both terms/)).not.toBeInTheDocument();
 });
+
+test("raw Lean replies carry no verdict and shortened diagnostics stay visible", async () => {
+    const summary = { total: 3, succeeded: 1, failed: 1, unreported: 1, commands: [
+        { command: "#check Nat", success: true, errors: [] },
+        { command: "#check missing", success: false, truncated: true, preview: "unknown declaration", errors: [] },
+        { command: "#check old", success: null, preview: "older provider output", errors: [] },
+    ] };
+    listJobEvents.mockResolvedValue([event(1, "attempt_start", { label: "Lead" }),
+        event(2, "tool_start", { name: "lean_check", call_id: "probe", arguments: "{}" }),
+        event(3, "tool", { name: "lean_check", call_id: "probe", summary })]);
+    show();
+    await expect.element(timeline().getByText("1/3 ok · 1 without a verdict", { exact: true })).toBeVisible();
+    const raw = timeline().getByTitle("#check old");
+    await expect.element(raw.getByText("·", { exact: true })).toBeVisible();
+    await expect.element(raw.getByText("older provider output", { exact: false })).toBeVisible();
+    await expect.element(timeline().getByTitle("#check missing").getByText("unknown declaration", { exact: false })).toBeVisible();
+});

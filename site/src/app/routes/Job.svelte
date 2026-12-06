@@ -174,22 +174,22 @@
 
     // What worked and what did not, from the Lean tools.
     const findings = $derived.by(() => {
-        let checks = 0, checksOk = 0; const unknown = new Set(), found = new Set(); let lastSync = null; let shells = 0;
+        let checks = 0, checksOk = 0, unreported = 0; const unknown = new Set(), found = new Set(); let lastSync = null; let shells = 0;
         for (const e of events) {
             if (e.event !== "tool") continue;
             const s = e.data?.summary; const name = e.data?.name;
             if (name === "lean_check" && s) {
-                checks += s.total; checksOk += s.succeeded;
+                checks += s.total; checksOk += s.succeeded; unreported += s.unreported ?? 0;
                 for (const c of s.commands ?? []) {
                     const m = /^#check\s+@?([\w.'!?]+)/.exec(c.command ?? "");
-                    if (!m) continue;
+                    if (!m || typeof c.success !== "boolean") continue;
                     (c.success ? found : unknown).add(m[1]);
                 }
             } else if (name === "lean_sync" && s) lastSync = { ...s, ts: e.ts };
             else if (name === "shell") shells++;
         }
         for (const n of found) unknown.delete(n);
-        return { checks, checksOk, found: [...found], unknown: [...unknown], lastSync, shells };
+        return { checks, checksOk, unreported, found: [...found], unknown: [...unknown], lastSync, shells };
     });
     let openThinking = $state(new Set());
     function toggleThinking(seq) { const s = new Set(openThinking); s.has(seq) ? s.delete(seq) : s.add(seq); openThinking = s; }
@@ -273,7 +273,11 @@
     function callVerdict(c) {
         const d = c.end?.data; if (!d) return null; const s = d.summary;
         if (d.error) return { tone: "rose", text: "error" };
-        if (c.name === "lean_check" && s) return { tone: s.succeeded === s.total ? "emerald" : s.succeeded ? "amber" : "rose", text: `${s.succeeded}/${s.total} ok` };
+        if (c.name === "lean_check" && s) {
+            const failed = s.failed ?? s.total - s.succeeded;
+            return { tone: failed ? (s.succeeded ? "amber" : "rose") : s.unreported ? "zinc" : "emerald",
+                text: `${s.succeeded}/${s.total} ok` + (s.unreported ? ` · ${s.unreported} without a verdict` : "") };
+        }
         if (c.name === "lean_sync" && s) return { tone: s.errors ? "rose" : "emerald", text: s.errors ? `${s.errors} error${s.errors === 1 ? "" : "s"}` : `no errors${s.warnings ? `, ${s.warnings} warning${s.warnings === 1 ? "" : "s"}` : ""}` };
         if (c.name === "shell" && s?.exit != null) return { tone: s.exit ? "rose" : "zinc", text: `exit ${s.exit}` };
         return null;
@@ -352,7 +356,7 @@
                 {/if}
                 {#if events.length}
                     <dl class="mt-3 grid gap-x-4 gap-y-1 text-xs sm:grid-cols-2 lg:grid-cols-4" aria-label="What worked and what did not">
-                        <div><dt class="text-zinc-500">Lean checks</dt><dd class="text-zinc-200">{findings.checksOk} of {findings.checks} succeeded</dd></div>
+                        <div><dt class="text-zinc-500">Lean checks</dt><dd class="text-zinc-200">{findings.checksOk} of {findings.checks} succeeded{#if findings.unreported} · {findings.unreported} without a verdict{/if}</dd></div>
                         <div><dt class="text-zinc-500">Lemmas confirmed</dt><dd class="truncate font-mono text-emerald-200" title={findings.found.join(", ")}>{findings.found.length}{#if findings.found.length}: {findings.found.slice(-4).join(", ")}{/if}</dd></div>
                         <div><dt class="text-zinc-500">Names that did not exist</dt><dd class="truncate font-mono text-rose-200" title={findings.unknown.join(", ")}>{findings.unknown.length}{#if findings.unknown.length}: {findings.unknown.slice(-4).join(", ")}{/if}</dd></div>
                         <div><dt class="text-zinc-500">Last full check of the solution</dt><dd class={findings.lastSync ? (findings.lastSync.errors ? "text-rose-200" : "text-emerald-200") : "text-zinc-500"}>{#if findings.lastSync}{findings.lastSync.errors} error{findings.lastSync.errors === 1 ? "" : "s"}, {findings.lastSync.warnings} warning{findings.lastSync.warnings === 1 ? "" : "s"} <span class="text-zinc-500">({ago(findings.lastSync.ts, now)})</span>{:else}none yet{/if}</dd></div>
@@ -496,7 +500,14 @@
                                                 {#if c.name === "shell"}<p class="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={a.command}>$ {a.command}</p>{/if}
                                                 {#if c.name === "lean_check" && d.summary?.commands?.length}
                                                     <ul class="mt-0.5 font-mono text-[11px] leading-4">
-                                                        {#each d.summary.commands as cmd}<li class="truncate" title={cmd.command}><span class={cmd.success ? "text-emerald-300" : "text-rose-300"}>{cmd.success ? "✓" : "✗"}</span> <span class="text-zinc-300">{cmd.command.split("\n")[0]}</span>{#if !cmd.success && cmd.errors?.length} <span class="text-zinc-500">— {cmd.errors[0]}</span>{/if}</li>{/each}
+                                                        {#each d.summary.commands as cmd}
+                                                            <li class="truncate" title={cmd.command}>
+                                                                <span class={cmd.success === true ? "text-emerald-300" : cmd.success === false ? "text-rose-300" : "text-zinc-400"}>{cmd.success === true ? "✓" : cmd.success === false ? "✗" : "·"}</span>
+                                                                <span class="text-zinc-300">{cmd.command.split("\n")[0]}</span>
+                                                                {#if cmd.errors?.length || cmd.preview}<span class="text-zinc-500">— {cmd.errors?.[0] || cmd.preview}</span>{/if}
+                                                                {#if cmd.truncated}<span class="text-zinc-500">(shortened)</span>{/if}
+                                                            </li>
+                                                        {/each}
                                                     </ul>
                                                 {/if}
                                                 {#if c.name === "lean_sync" && d.summary?.diagnostics?.length}

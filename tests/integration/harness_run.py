@@ -80,15 +80,21 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
             return [message(handoff)]
         if turns == 1 and not overflowed:
             output = [item["output"] for item in body["input"] if item.get("type") == "function_call_output"][-1]
-            assert json.loads(output)[0]["success"], output
+            probes = json.loads(output)
+            assert probes[0]["success"], probes[0]
             if compact:
+                assert [r["success"] for r in probes] == [True, False, True]
+                assert probes[-1]["truncated"] and len(output.encode()) <= 64 * 1024
                 overflowed = True
                 return context_error()
         if overflowed:
             assert summaries == 1 and handoff in json.dumps(body["input"])
         turns += 1
         if turns == 1:
-            return [call("lean_check", {"text": "example : 1 + 1 = 2 := rfl"})]
+            commands = ["example : 1 + 1 = 2 := rfl"]
+            if compact:
+                commands.extend(["#check absent_probe_fixture", "#check Nat -- " + "λ" * 36000])
+            return [call("lean_check", {"commands": commands})]
         assert turns == 2, f"{workflow} unexpectedly requested turn {turns}"
         if workflow == "review":
             return [call("finish_report", {"note": NOTE})]
@@ -160,9 +166,10 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert preview["thinking"] == progress_note, preview
         completed, = [r for r in live["pending"] if r["event"] == "model" and r["turn"] == 2]
         assert completed["data"]["reasoning"] == progress_note, completed
-    subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"],
-                    verdict], input=json.dumps({"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview}),
-                   text=True, check=True)
+    comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,
+                  "probes": [e for e in live["pending"] if e["event"] == "tool" and e["data"].get("name") == "lean_check"]}
+    subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"], verdict],
+                   input=json.dumps(comparison), text=True, check=True)
     if len(expected) > 1 and verdict == "verified":
         # A file lost in transit must never become a partial verified project on Web.
         dependency = built["files"][1]

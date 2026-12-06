@@ -2,10 +2,20 @@ import assert from "node:assert/strict";
 import { readFile, rename, writeFile } from "node:fs/promises";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
-    const { proofs: cases, history } = JSON.parse(await readFile(casesFile, "utf8"));
+    const { proofs: cases, history, batch } = JSON.parse(await readFile(casesFile, "utf8"));
     assert.deepEqual(cases.map(job => job.files.length).sort(), [1, 2]);
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
+    if (batch) {
+        await page.goto(origin + "/app/prove/" + batch.id);
+        const timeline = page.getByRole("region", { name: "Timeline" });
+        await timeline.getByText("2/3 ok", { exact: true }).waitFor();
+        await timeline.getByText("(shortened)", { exact: true }).waitFor();
+        const failed = timeline.getByTitle(batch.command, { exact: true });
+        await failed.getByText("✗", { exact: true }).waitFor();
+        assert.ok((await failed.textContent()).includes(batch.diagnostic));
+        console.log("Passed native Lean verdict and shortened command readback through the worker, Postgres and signed-in timeline");
+    }
     await page.goto(origin + "/app/prove");
     await page.getByRole("status", { name: "Prover status" }).getByText("$10.71 of $20.00 used", { exact: true }).waitFor();
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });

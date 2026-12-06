@@ -46,6 +46,8 @@ theorem add_zero_demo (n : Nat) : n + 0 = n := by sorry
 
 **Verified** means the independent verifier accepted the submitted candidate against the supplied statements. **Reported** means there is a report, draft or inconclusive result to inspect. **Failed** and **Cancelled** jobs can still have a saved candidate. Check its status before reusing it. [Your proofs](https://by-eureka.org/app/proofs)
 
+In a proof timeline, expand a Lean check to read its commands and diagnostics. A dot marks a response without a Lean verdict. A shortened preview keeps the verdict that Beam returned.
+
 ## Review project changes
 
 Open a project from [Projects](https://by-eureka.org/app/projects). Saving a file records a project commit. You can switch tabs while a save finishes. Further edits stay in their own tab as an unsaved draft. If someone edited the same file after you opened it, reload and reconcile the changes before saving.
