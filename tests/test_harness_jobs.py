@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import harness_jobs as hj  # noqa: E402
+from tests.worker_template import write_template
 
 SORRY = "import Mathlib\n\ntheorem t (n : ℕ) : n + 0 = n := by\n  sorry\n"
 DONE = "import Mathlib\n\ntheorem t (n : ℕ) : n + 0 = n := by\n  simp\n"
@@ -25,14 +26,7 @@ class Templates(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.eureka = Path(self.dir.name) / "eureka"
-        simple = self.eureka / "examples/simple"
-        simple.mkdir(parents=True)
-        (simple / "lakefile.toml").write_text('name = "beam_mathlib"\n\n[[lean_lib]]\nname = "Proofs"\n')
-        (simple / "lake-manifest.json").write_text('{"packages": []}\n')
-        (simple / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
-        (simple / "Proofs.lean").write_text("-- root\n")
-        (simple / "config.json").write_text(json.dumps({"challenge_module": "Proofs.Challenge", "solution_module": "Proofs.Solution",
-                                                        "theorem_names": ["x"], "permitted_axioms": ["propext"]}))
+        write_template(self.eureka)
         self.count = 0
 
     def build(self, **job):

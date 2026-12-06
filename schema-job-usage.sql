@@ -47,4 +47,7 @@ returns numeric language sql stable security invoker set search_path = '' as $$
 $$;
 revoke all on function public.shared_model_spend(uuid, timestamptz, uuid) from public, anon;
 grant execute on function public.shared_model_spend(uuid, timestamptz, uuid) to authenticated, service_role;
+-- Dispatch scans the queued jobs in submission order. Finished jobs can greatly outnumber them.
+create index if not exists jobs_dispatch_order on public.jobs (created_at, id)
+    where status = 'queued' and cancel_requested_at is null;
 commit;

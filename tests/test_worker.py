@@ -9,12 +9,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-os.environ.setdefault("BASE_URL", "http://vista.example:1/v1")
-os.environ.setdefault("API_KEY_FILE", "/nonexistent")
-os.environ.setdefault("LITELLM_MODEL", "vista-model")
-os.environ.setdefault("SHARED_MODEL", "lab/shared-model")
 import worker  # noqa: E402
 
 KEY = {"user_id": "u1", "api_key": "sk-x", "base_url": "https://gateway.example/v1", "model": "lab/model-a", "spend_limit_usd": "5", "spent_usd": "1", "use_when": "offline"}
@@ -305,7 +302,6 @@ class Live(unittest.TestCase):
 
 class Alive(unittest.TestCase):
     def test_grace_for_the_launch_shell_and_exit_of_the_harness(self):
-        from unittest.mock import patch
         started = 1000
         with patch.object(worker.time, "time", return_value=started + 2), patch.object(Path, "read_bytes") as cmdline:
             cmdline.return_value = b"/bin/sh\0run.sh\0"
@@ -391,6 +387,7 @@ class Gateway(unittest.TestCase):
     """VISTA: the deployment's own port first, then the LiteLLM gateway with a Tapis token."""
 
     def setUp(self):
+        self.enterContext(patch.multiple(worker, BASE_URL="https://vista.example/v1", LITELLM_MODEL="vista-model"))
         self.saved = (worker.probe_models, worker.gateway_token, worker.TAPIS_SERVICE_USER, worker.API_KEY_FILE)
         self.completion = worker.probe_completion
         worker.probe_completion = lambda base, key, model: (True, "")
@@ -398,6 +395,7 @@ class Gateway(unittest.TestCase):
         key = tempfile.NamedTemporaryFile("w", delete=False)
         key.write("k")
         key.close()
+        self.addCleanup(Path(key.name).unlink, missing_ok=True)
         worker.API_KEY_FILE = key.name
         self.calls = []
 

@@ -725,9 +725,10 @@ def backend_probe_thread() -> None:
 
 def backend_available() -> str | None:
     """Where a new job's sandboxes go: 'tapis', 'local' (if a slot is free), or None (wait)."""
-    if backend["active"] == "local" and len(local_jobs) >= LOCAL_JOBS:
+    active = backend["active"]
+    if active == "local" and len(local_jobs) >= LOCAL_JOBS:
         return None
-    return backend["active"]
+    return active
 
 
 def backend_detail() -> str:
@@ -1150,13 +1151,40 @@ def push_events(job: dict, state: dict) -> None:
 NOT_APPROVED = "Error: this account is not a TACC account approved for the prover; ask for access on the Prove page"
 
 
-def claim(online: bool, keys: dict) -> dict | None:
-    # Jobs stopped from the site before they started.
+def queued_candidates():
+    """Scan oldest first up to the initial queue boundary, even as other workers claim rows."""
+    pending = "?status=eq.queued&cancel_requested_at=is.null"
+    last = api("GET", pending + "&select=id,created_at&order=created_at.desc,id.desc&limit=1")
+    if not last:
+        return
+    end = last[0]
+    date, job_id = end["created_at"], end["id"]
+    upper = f"or(created_at.lt.{date},and(created_at.eq.{date},id.lte.{job_id}))"
+    bounds = [upper]
+    while True:
+        query = urllib.parse.urlencode({"select": "id,user_id,created_at", "order": "created_at.asc,id.asc",
+                                        "limit": 25, "and": "(" + ",".join(bounds) + ")"})
+        rows = api("GET", pending + "&" + query)
+        if not rows:
+            return
+        yield from rows
+        tail = rows[-1]
+        if tail["id"] == end["id"]:
+            return
+        date, job_id = tail["created_at"], tail["id"]
+        bounds = [upper, f"or(created_at.gt.{date},and(created_at.eq.{date},id.gt.{job_id}))"]
+
+
+def claim(online: bool, keys: dict | None = None, *, has_slot: bool = True) -> dict | None:
+    # A queued cancellation can finish even when every sandbox is busy or offline.
     api("PATCH", "?status=eq.queued&cancel_requested_at=not.is.null",
         {"status": "cancelled", "finished_at": now(), "log": "stopped by you before it started"})
-    queued = api("GET", "?status=eq.queued&cancel_requested_at=is.null&order=created_at.asc&limit=25")
+    if not has_slot or not backend_available():
+        return None
+    if keys is None:
+        keys = usable_keys()
     service = shared_usable()
-    for job in queued:
+    for job in queued_candidates():
         # The database lets only an approved TACC account queue a job (may_submit()); a row that
         # got here another way is refused, not run.
         try:
@@ -1164,21 +1192,23 @@ def claim(online: bool, keys: dict) -> dict | None:
         except Exception as error:   # Supabase unreachable: leave the job queued for the next pass
             print("could not check prover access for job", job["id"], error, flush=True)
             continue
+        pending = f"?id=eq.{job['id']}&status=eq.queued&cancel_requested_at=is.null"
         if not approved:
-            api("PATCH", f"?id=eq.{job['id']}&status=eq.queued",
+            api("PATCH", pending,
                 {"status": "failed", "finished_at": now(), "log": NOT_APPROVED})
             continue
         route = route_for(job, online, keys, service and has_credit(job["user_id"]))
         if route is None:
             continue
         # Conditional update: if another worker took it first, nothing is returned.
-        taken = api("PATCH", f"?id=eq.{job['id']}&status=eq.queued&cancel_requested_at=is.null",
-                    {"status": "running", "started_at": now()})
+        pool = backend_available()
+        if not pool:
+            return None
+        taken = api("PATCH", pending, {"status": "running", "started_at": now(), "pool": pool})
         if not taken:
             continue
         taken[0]["route"] = route
-        taken[0]["pool"] = backend["active"]
-        if taken[0]["pool"] == "local":
+        if pool == "local":
             local_jobs.add(taken[0]["id"])
         return taken[0]
     return None
@@ -1226,13 +1256,6 @@ def tail(path: Path) -> str:
     return path.read_text(errors="replace")[-20000:] if path.exists() else ""
 
 
-def key_file_for(base: Path, secret: str) -> Path:
-    path = base / ".model-key"
-    path.touch(mode=0o600)
-    path.write_text(secret)
-    return path
-
-
 def run(job: dict) -> None:
     provider, key = job.get("route") or ("vista", None)
     # One directory per attempt, so a requeued job doesn't collide with its last run.
@@ -1250,38 +1273,34 @@ def run(job: dict) -> None:
         rest("project_requests", "PATCH", f"?id=eq.{job['request_id']}", {"status": "running"}, prefer="return=minimal")
     env = harness_env(base)
     env.update(LOGPROBS="false", MAX_TURNS=MAX_TURNS)
-    key_file = None
+    launch_secret = None
     if provider == OWN:
         # The person's gateway is checked again now: what its name resolves to can change.
-        problem = safe_endpoint(key.get("base_url") or "")
-        if problem or not key.get("model"):
+        endpoint_error = safe_endpoint(key.get("base_url") or "")
+        if endpoint_error or not key.get("model"):
             local_jobs.discard(job["id"])
-            return finish(job, "failed", f"Error: your model setting cannot be used ({problem or 'no model is set'}); change it under Use your own key")
-        # The key goes to the harness through a file only it can read, removed as soon as
-        # the run has started (run.sh reads it before backgrounding the harness).
-        key_file = key_file_for(base, key["api_key"])
+            return finish(job, "failed", f"Error: your model setting cannot be used ({endpoint_error or 'no model is set'}); change it under Use your own key")
+        launch_secret = key["api_key"]
         model = key["model"]
-        env.update(BASE_URL=key["base_url"].rstrip("/"), API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=key["base_url"].rstrip("/"), MODEL=model)
         job["price"] = price_of(key)
     elif provider == SHARED:
-        secret = shared_key()
-        if not secret:
+        launch_secret = shared_key()
+        if not launch_secret:
             local_jobs.discard(job["id"])
             return finish(job, "failed", "Error: the service's model key is not available right now; submit again later")
-        key_file = key_file_for(base, secret)
         model = SHARED_MODEL
-        env.update(BASE_URL=SHARED_BASE_URL, API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=SHARED_BASE_URL, MODEL=model)
         job["price"] = shared_price()
     elif vista["via"] == "litellm":
         # Through the gateway: a Tapis access token that outlives the run, handed over the same
         # way (the harness sends it as `Authorization: Bearer`, which the gateway accepts).
-        token = gateway_token(JOB_TIMEOUT + 900)
-        if not token:
+        launch_secret = gateway_token(JOB_TIMEOUT + 900)
+        if not launch_secret:
             local_jobs.discard(job["id"])
             return finish(job, "failed", "Error: VISTA's gateway needs a Tapis token and none could be refreshed")
-        key_file = key_file_for(base, token)
         model = LITELLM_MODEL
-        env.update(BASE_URL=LITELLM_URL, API_KEY_FILE=str(key_file), MODEL=model)
+        env.update(BASE_URL=LITELLM_URL, MODEL=model)
     else:
         model = VISTA_MODEL
         env.update(BASE_URL=BASE_URL, API_KEY_FILE=API_KEY_FILE, MODEL=model)
@@ -1305,10 +1324,16 @@ def run(job: dict) -> None:
                                                 "paper": built["paper"], "price": job.get("price")}) + "\n")
     api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"), "retrieval": job["retrieval"],
                                         "harness": f"{HARNESS} · {LEAN}".strip(" ·")})
+    key_file = base / ".model-key"
     try:
+        # run.sh reads the key before it backgrounds the harness.
+        if launch_secret is not None:
+            key_file.touch(mode=0o600)
+            key_file.write_text(launch_secret)
+            env["API_KEY_FILE"] = str(key_file)
         start = subprocess.run([EUREKA / "scripts/run.sh", problem, out, *args], capture_output=True, text=True, env=env)
     finally:
-        if key_file:
+        if launch_secret is not None:
             key_file.unlink(missing_ok=True)
     if start.returncode:
         local_jobs.discard(job["id"])
@@ -1560,6 +1585,7 @@ def resume(job: dict) -> None:
     if not attempts:
         # Claimed, but the harness never started: run it again.
         api("PATCH", f"?id=eq.{job['id']}&status=eq.running", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
+        local_jobs.discard(job["id"])
         print("job", job["id"], "requeued (never started)", flush=True)
         return
     print("job", job["id"], "resumed", flush=True)
@@ -1616,17 +1642,19 @@ def main() -> None:
             print("listing running jobs failed:", error, flush=True)
             time.sleep(POLL)
     for job in left_running:
+        # Count restored local slots before the first poll, even if their threads start later.
+        if job.get("pool") == "local":
+            local_jobs.add(job["id"])
         start(resume, job)
     while True:
         for id in [id for id, thread in active.items() if not thread.is_alive()]:
             del active[id]
         job = None
         refresh_status()
-        if len(active) < MAX_JOBS and backend_available():
-            try:
-                job = claim(bool(vista["online"]), usable_keys())
-            except Exception as error:  # network blips shouldn't kill the worker
-                print("poll failed:", error, flush=True)
+        try:
+            job = claim(bool(vista["online"]), has_slot=len(active) < MAX_JOBS)
+        except Exception as error:  # network blips shouldn't kill the worker
+            print("poll failed:", error, flush=True)
         if not job:
             time.sleep(POLL)
             continue

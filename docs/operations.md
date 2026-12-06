@@ -72,7 +72,7 @@ Compare the recovered history with the project record before replacing a live re
 
 ## Change the database
 
-Before upgrading the prover worker or portal, apply the job usage migration after the model and workflow schemas. It saves a personal-key job's result and token counters in one transaction. The shared account allowance includes finished jobs and the latest reported cost of active jobs. The daily limit controls admission of new jobs. [Job usage migration](../schema-job-usage.sql)
+Before upgrading the prover worker or portal, apply the job usage migration after the model and workflow schemas. It saves a personal-key job's result and token counters in one transaction. The shared account allowance includes finished jobs and the latest reported cost of active jobs. The daily limit controls admission of new jobs. The migration also indexes queued jobs by submission time and ID. [Job usage migration](../schema-job-usage.sql)
 
 The root SQL files are grouped by feature. [schema.sql](../schema.sql) defines jobs. [Workflow](../schema-workflows.sql) and [live event](../schema-live.sql) tables support runs and reports. [Model settings](../schema-models.sql) build on [per-account keys](../schema-byok.sql). Engine uses [API keys](../schema-engine.sql) and [workbench history](../schema-workbench.sql). Projects use [project metadata](../schema-projects.sql), [collaboration](../schema-collaboration.sql) and [repository requests](../schema-repos.sql).
 
