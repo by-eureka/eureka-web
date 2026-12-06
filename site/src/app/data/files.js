@@ -42,7 +42,7 @@ export async function saveFile(id, { content, name, environment, is_public, base
         if (target !== path) changes.push({ path, rename: target });
         if (content !== undefined && content !== previousContent) changes.push({ path: target, content });
         const result = changes.length ? await repoCommit(pid, changes, { base }) : {};
-        const text = content !== undefined ? content : previousContent ?? (await repoFile(pid, target)).content;
+        const text = content !== undefined ? content : previousContent ?? (await repoFile(pid, target, result.head ?? base)).content;
         return asFile(pid, target, text, { head: result.head ?? base ?? null, owner: null });
     }
     const patch = { updated_at: new Date().toISOString() };

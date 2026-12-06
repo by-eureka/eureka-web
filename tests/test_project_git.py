@@ -3,6 +3,8 @@
     python3 -m unittest tests.test_project_git -v
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import subprocess
 import sys
 import tempfile
@@ -127,6 +129,112 @@ class Saving(Base):
         out = pg.add_source(PID, ALICE, {"name": "my paper (v2).tex", "text": "\\section{One}"})
         self.assertEqual(out["path"], "sources/my_paper__v2_.tex")
         self.assertEqual(pg.read(PID, out["path"]), "\\section{One}")
+
+
+class ProjectFileChanges(Base):
+    def test_create_and_rename_refuse_occupied_paths_without_a_partial_commit(self):
+        head = self.start()
+        collisions = [{"path": "Demo/Main.lean", "create": True, "content": "replacement"},
+                      {"path": "Demo/Basic.lean", "rename": "Demo/Main.lean"},
+                      {"path": "Demo/Basic.lean/Sub.lean", "create": True, "content": "new"},
+                      {"path": "Demo/Main.lean", "rename": "Demo/Basic.lean/Sub.lean"},
+                      {"path": "Demo", "create": True, "content": "would replace a directory"}]
+        for collision in collisions:
+            with self.subTest(collision=collision):
+                with self.assertRaises(pg.Refused) as error:
+                    pg.save(PID, ALICE, {"base": head, "changes": [{"path": "scratch.txt", "content": "temporary"}, collision]})
+                self.assertEqual(error.exception.status, 409)
+                self.assertEqual(pg.rev(PID), head)
+                self.assertIsNone(pg.read(PID, "scratch.txt"))
+                self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+
+    def test_only_one_concurrent_creator_can_claim_a_new_filename(self):
+        self.start()
+        barrier = Barrier(2)
+        def create(text):
+            barrier.wait(timeout=5)
+            try:
+                pg.save(PID, ALICE, {"changes": [{"path": "Result.lean", "create": True, "content": text}]})
+                return 200, text
+            except pg.Refused as error:
+                return error.status, text
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = dict(pool.map(create, ["first", "second"]))
+        self.assertEqual(set(outcomes), {200, 409})
+        self.assertEqual(pg.read(PID, "Result.lean"), outcomes[200])
+
+    def test_stale_save_checks_the_edited_path_beyond_the_tree_display_limit(self):
+        first = self.start()
+        path = "Demo/Main.lean"
+        next_head = pg.save(PID, ALICE, {"changes": [{"path": path, "content": "newer"}]})["head"]
+        with patch.object(pg, "MAX_PATHS", 1), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"base": first, "changes": [{"path": path, "content": "stale"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.rev(PID), next_head)
+        self.assertEqual(pg.read(PID, path), "newer")
+
+    def test_file_read_returns_the_revision_of_the_content_even_when_main_advances(self):
+        first = self.start()
+        read = pg.read
+        def advancing(pid, path, ref):
+            content = read(pid, path, ref)
+            pg.commit(pid, [{"path": path, "content": "newer"}], "Concurrent write", pg.ROBOT)
+            return content
+        with patch.object(pg, "HERE", Path(self.dir.name)), patch.object(pg, "project", return_value={"id": PID, "user_id": ALICE["id"]}), patch.object(pg, "read", side_effect=advancing):
+            result = pg.dispatch("GET", PID, ["file"], ALICE, {}, {"path": "Demo/Main.lean"})
+        self.assertEqual((result["content"], result["head"]), (B, first))
+        self.assertNotEqual(pg.rev(PID), first)
+
+    def test_a_writer_committing_between_the_conflict_check_and_index_creation_wins(self):
+        base = self.start()
+        commit = pg.commit
+        def race(*args, **kwargs):
+            commit(PID, [{"path": "Demo/Main.lean", "content": "newer"}], "Other writer", pg.ROBOT)
+            return commit(*args, **kwargs)
+        with patch.object(pg, "commit", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"base": base, "changes": [{"path": "Demo/Main.lean", "content": "stale"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), "newer")
+        self.assertEqual(len(pg.log(PID)), 2)
+
+    def test_first_commit_race_cannot_force_update_the_new_branch(self):
+        git = pg.git
+        raced = False
+        def race(repo, *args, **kwargs):
+            nonlocal raced
+            if args[0] == "update-ref" and not raced:
+                raced = True
+                pg.commit(PID, [{"path": "winner.txt", "content": "first"}], "Other writer", pg.ROBOT)
+            return git(repo, *args, **kwargs)
+        with patch.object(pg, "git", side_effect=race), self.assertRaises(pg.Refused) as error:
+            pg.save(PID, ALICE, {"changes": [{"path": "other.txt", "content": "second"}]})
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(pg.read(PID, "winner.txt"), "first")
+        self.assertIsNone(pg.read(PID, "other.txt"))
+
+    def test_listed_paths_and_file_contents_are_from_one_revision(self):
+        first = self.start()
+        files = pg.files
+        def advancing(pid, ref):
+            response = files(pid, ref)
+            pg.commit(pid, [{"path": "Later.lean", "content": "later"}], "Other writer", pg.ROBOT)
+            return response
+        with patch.object(pg, "HERE", Path(self.dir.name)), patch.object(pg, "project", return_value={"id": PID, "user_id": ALICE["id"]}), patch.object(pg, "files", side_effect=advancing):
+            result = pg.dispatch("GET", PID, ["files"], ALICE, {}, {})
+        self.assertEqual(result["head"], first)
+        self.assertEqual({f["path"] for f in result["paths"]}, {f["path"] for f in result["files"]})
+        self.assertNotIn("Later.lean", [f["path"] for f in result["paths"]])
+
+    def test_renaming_an_edited_file_creates_one_commit_and_preserves_old_history(self):
+        first = self.start()
+        renamed = "Demo/Renamed.lean"
+        result = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "rename": renamed},
+            {"path": renamed, "content": "updated"}]})
+        self.assertTrue(result["changed"])
+        self.assertEqual(pg.read(PID, renamed), "updated")
+        self.assertEqual(pg.read(PID, "Demo/Basic.lean", first), A)
+        self.assertIsNone(pg.read(PID, "Demo/Basic.lean"))
+        self.assertEqual(len(pg.log(PID)), 2)
 
 
 class RepositoryRecovery(Base):

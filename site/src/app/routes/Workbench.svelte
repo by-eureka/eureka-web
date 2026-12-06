@@ -327,8 +327,14 @@
         const selection = editor?.selection?.() ?? null;
         const coords = anchor ?? (() => { const c = editor?.cursorCoords?.(); return c ? { x: c.left, y: c.bottom } : null; })();
         const onLean = activePath && isLean(activePath);
+        const original = file;
         const renameTo = async (name) => {
-            try { asking = null; file = await saveFile(file.id, { name, base: file.repo?.head ?? undefined }, file.content); fileName = file.name; const t = tabs.find((x) => x.key === activeKey); if (t) { t.file = file; t.name = file.name; } tabs = [...tabs]; await loadRepo(); explorer?.refresh(); toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 }); openAsk(); }
+            try {
+                asking = null;
+                const updated = await renameSavedFile(original, name);
+                toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 });
+                if (file?.id === updated.id) await openAsk();
+            }
             catch (error) { toast(error.message || String(error), { tone: "rose" }); }
         };
         asking = { project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
@@ -452,13 +458,13 @@
         run = { state: "running", tool: name, result: null, error: null, body };
         rightTab = "result";
         const textAtRun = text;
-        const tabAtRun = activeKey;
+        const tabAtRun = activeTab;
         try {
             const result = await runTool(name, body, { signal: mine.signal });
             if (mine !== controller) return;
             run = { state: "done", tool: name, result, error: null, body };
             rememberRun({ tool: name, body, result, error: null, startedAt: started, durationMs: Date.now() - started });
-            if (tabAtRun === activeKey) { multi = null; applyDiagnostics(result, textAtRun); }
+            applyDiagnostics(result, textAtRun, tabAtRun);
         } catch (error) {
             if (mine !== controller || error?.kind === "aborted") return;
             const err = error instanceof EngineError ? error : new EngineError("network", String(error?.message || error));
@@ -489,10 +495,19 @@
         return { problems, states, offset, text: textAtRun };
     }
     // Map the result's messages and proof states onto the editor.
-    function applyDiagnostics(result, textAtRun) {
+    function applyDiagnostics(result, textAtRun, tab) {
+        const selected = tab === activeTab;
+        if (selected) multi = null;
+        else if (!tabs.includes(tab)) return;
         if (!result || typeof result !== "object" || result.user_error || result.internal_error || result.error) return;
-        diag = diagnosticsOf(result, textAtRun, diag.states && diag.text === textAtRun ? diag.states : null);
-        editor?.setDiagnostics(diag.problems.filter((p) => p.line != null));
+        const previous = selected ? diag : tab.diag;
+        const next = diagnosticsOf(result, textAtRun, previous?.text === textAtRun ? previous.states : null);
+        if (selected) {
+            diag = next;
+            editor?.setDiagnostics(next.problems.filter((p) => p.line != null));
+        } else {
+            tab.diag = next;
+        }
     }
 
     // Check every project file in turn; the Problems panel then groups by file.
@@ -724,9 +739,46 @@
         const first = names[0]?.name;
         return first ? `${first.replace(/[^\w.]+/g, "_")}.lean` : "Untitled.lean";
     }
+    function attachSavedFile(tab, updated, projectId) {
+        if (!tab || !tabs.includes(tab)) return;
+        const selected = tab.key === activeKey;
+        tab.file = updated;
+        tab.name = updated.name;
+        tab.key = updated.id;
+        if (selected) {
+            activeKey = tab.key;
+            file = updated;
+            fileName = updated.name;
+            history.replaceState(null, "", href("file", { id: updated.id }) + (projectId ? `?project=${projectId}` : ""));
+        }
+        rememberDraft(tab);
+    }
+
+    async function renameSavedFile(original, name) {
+        const projectId = original.repo?.pid ?? currentProject?.id;
+        const open = tabs.find(t => t.file?.id === original.id);
+        const previous = open?.file ?? original;
+        const updated = await saveFile(original.id, { name, base: previous.repo?.head ?? undefined }, previous.content);
+        const tab = tabs.find(t => t.file?.id === original.id);
+        if (updated.id !== original.id) {
+            const drafts = loadDrafts();
+            if (drafts[original.id]) {
+                if (!tab) drafts[updated.id] = { ...drafts[original.id], base: updated.repo?.head };
+                delete drafts[original.id];
+                saveDrafts(drafts);
+            }
+        }
+        attachSavedFile(tab, updated, projectId);
+        if (updated.repo?.pid && updated.repo.pid === repoProject?.id) loadRepo(updated.repo.pid);
+        explorer?.refresh();
+        return updated;
+    }
+
     async function confirmSaveAs(event) {
         event?.preventDefault();
-        const name = saveAs.name.trim();
+        if (saving || !saveAs) return;
+        const dialog = saveAs, tab = activeTab, project = currentProject;
+        const name = dialog.name.trim();
         if (!name) return;
         // In a project a Lean file's path is its module name: catch a name Lean cannot import now.
         const inRepo = (saveAs.mode === "newInProject" && saveAs.project?.repo) || (saveAs.mode === "project" && currentProject?.repo)
@@ -740,19 +792,11 @@
         }
         saving = true;
         try {
-            if (saveAs.mode === "rename" && file) {
-                file = await saveFile(file.id, { name, base: file.repo?.head ?? undefined }, file.content);
-                fileName = name;
-                const t = tabs.find((x) => x.key === activeKey); if (t) { t.file = file; t.name = name; }
+            if (dialog.mode === "rename" || dialog.mode === "renameFile") {
+                await renameSavedFile(dialog.mode === "rename" ? tab.file : dialog.file, name);
                 toast("Renamed", { tone: "emerald", timeout: 1500 });
-                explorer?.refresh();
-            } else if (saveAs.mode === "renameFile" && saveAs.file) {
-                const updated = await saveFile(saveAs.file.id, { name, base: saveAs.file.repo?.head ?? undefined }, undefined);
-                const t = tabs.find((x) => x.file?.id === updated.id); if (t) { t.file = { ...t.file, name }; t.name = name; if (t.key === activeKey) { fileName = name; file = { ...file, name }; } }
-                toast("Renamed", { tone: "emerald", timeout: 1500 });
-                explorer?.refresh();
-            } else if (saveAs.mode === "newInProject" && saveAs.project) {
-                const p = saveAs.project;
+            } else if (dialog.mode === "newInProject" && dialog.project) {
+                const p = dialog.project;
                 const env = p.environment && environments.some((e) => e.name === p.environment) ? p.environment : prefs.environment;
                 const header = environments.find((e) => e.name === env)?.imports ?? "import Mathlib";
                 const fileName_ = /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`;
@@ -760,27 +804,22 @@
                     : await createFile({ name: fileName_, content: `${header}\n\n`, environment: env });
                 if (!p.repo) await addProjectFiles(p.id, [created.id], new Map([[created.id, created.name]]));
                 else loadRepo(p.id);
-                currentProject = p;
-                openTab(created, { draft: false, project: p });
+                if (saveAs === dialog) openTab(created, { draft: false, project: p });
                 toast(`File created in ${p.name}`, { tone: "emerald", timeout: 1500 });
                 explorer?.refresh();
             } else {
-                const intoRepo = saveAs.mode === "project" && currentProject?.repo;
-                const created = intoRepo ? await createProjectFile(currentProject.id, /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`, text)
+                const intoRepo = dialog.mode === "project" && project?.repo;
+                const created = intoRepo ? await createProjectFile(project.id, /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`, text)
                     : await createFile({ name, content: text, environment: prefs.environment });
-                if (intoRepo) loadRepo(currentProject.id);
-                else if (saveAs.mode === "project" && currentProject) {
-                    await addProjectFiles(currentProject.id, [created.id], new Map([[created.id, created.name]]));
+                if (intoRepo) loadRepo(project.id);
+                else if (dialog.mode === "project" && project) {
+                    await addProjectFiles(project.id, [created.id], new Map([[created.id, created.name]]));
                 }
                 explorer?.refresh();
-                file = created;
-                fileName = created.name;
-                const t = tabs.find((x) => x.key === activeKey);
-                if (t) { t.file = created; t.name = created.name; t.key = created.id; activeKey = created.id; tabs = [...tabs]; }
-                toast(saveAs.mode === "copy" ? "Copied to your files" : "Saved", { tone: "emerald", timeout: 1500 });
-                history.replaceState(null, "", href("file", { id: created.id }) + (saveAs.mode === "project" && currentProject ? `?project=${currentProject.id}` : ""));
+                attachSavedFile(tab, created, dialog.mode === "project" ? project?.id : null);
+                toast(dialog.mode === "copy" ? "Copied to your files" : "Saved", { tone: "emerald", timeout: 1500 });
             }
-            saveAs = null;
+            if (saveAs === dialog) saveAs = null;
         } catch (error) {
             toast(`Could not save: ${error.message}`, { tone: "rose" });
         } finally { saving = false; }
@@ -906,7 +945,6 @@
     function queryProject() { return new URLSearchParams(location.search).get("project"); }
     async function initialise() {
         await loadCatalog();
-        if (!tools) return;
         initialised = true;
         const id = route.params.id;
         const pid = queryProject();
@@ -920,10 +958,10 @@
             return;
         }
         newTab("");
-        const pending = tools[handoff.request?.tool] ? takeHandoff() : null;
+        const pending = tools?.[handoff.request?.tool] ? takeHandoff() : null;
         if (pending && loadRequest(pending.tool, pending.body)) { if (pending.autorun) execute(pending.tool); return; }
         const sharedReq = decodeShare(location.hash) ?? decodeShare(location.search.replace(/^\?/, "#"));
-        if (sharedReq?.tool && tools[sharedReq.tool]) { const { tool: name, ...body } = sharedReq; if (loadRequest(name, body)) return; }
+        if (sharedReq?.tool && tools?.[sharedReq.tool]) { const { tool: name, ...body } = sharedReq; if (loadRequest(name, body)) return; }
         const draft = loadDraft();
         if (draft && typeof draft.text === "string" && draft.text.trim()) {
             if (draft.fileId && auth.session) { await openFile(draft.fileId); if (file && draft.text !== file.content) setText(draft.text); return; }

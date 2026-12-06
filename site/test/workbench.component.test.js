@@ -4,18 +4,18 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
+import { createFile, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { listMembers } from "../src/app/data/collab.js";
 import { repoFiles, asFile } from "../src/app/data/repo.js";
-import { runTool } from "../src/lib/engine.js";
+import { getJSON, runTool } from "../src/lib/engine.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), saveFile: vi.fn(), listVersions: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), createFile: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn() }));
-vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), runTool: vi.fn() }));
+vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 
 const project = { id: "algebra", name: "Algebra", user_id: "tester", repo_ready: true, environment: "lean-core" };
@@ -33,6 +33,7 @@ beforeEach(async () => {
     auth.session = { user: { id: "tester" } };
     prefs.explorer = false;
     prefs.environment = project.environment;
+    catalog.error = "";
     catalog.tools = { check: { inputs: [] }, extract_proof_states: { inputs: [] } };
     catalog.environments = [{ name: project.environment }];
     catalog.full = catalog.environments;
@@ -147,7 +148,7 @@ async function fileAction(name) {
 
 const sourceEditor = () => page.getByRole("textbox", { name: "Lean source" });
 const saveCurrent = () => fileAction(/^Save ⌘S$/);
-const activateFile = name => page.getByRole("tab", { name, exact: true }).getByRole("button", { name, exact: true }).click();
+const activateFile = name => page.getByRole("tab", { name, exact: true }).getByRole("button").first().click();
 
 async function openSecondFile() {
     createProjectFile.mockResolvedValueOnce(files[1]);
@@ -280,4 +281,160 @@ test("a draft reopened after a repository change saves against its original revi
     await vi.waitFor(() => expect(saveFile).toHaveBeenCalledOnce());
     expect(saveFile.mock.calls[0][1].base).toBe("opened");
     expect(sourceEditor().element().innerText).toBe(draft);
+});
+
+const editorText = () => Array.from(sourceEditor().element().querySelectorAll(".cm-line"), line => line.textContent).join("\n");
+
+async function namedFileAction(action, name, submit) {
+    await fileAction(action);
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(name);
+    await dialog.getByRole("button", { name: submit, exact: true }).click();
+    return dialog;
+}
+
+test("a rename finishing in the background moves the original draft and preserves the selected tab", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const draft = helper + "\n-- keep writing";
+    await sourceEditor().fill(draft);
+    const renamed = asFile(project.id, "Renamed.lean", helper, { head: "renamed", owner: "tester" });
+    const pending = Promise.withResolvers();
+    saveFile.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ ...renamed, content: draft });
+    const dialog = await namedFileAction(/^Rename…$/, "Renamed.lean", "Rename");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await activateFile("Main.lean");
+    pending.resolve(renamed);
+    await expect.element(page.getByRole("tab", { name: "Main.lean" })).toHaveAttribute("aria-selected", "true");
+    await expect.element(page.getByRole("tab", { name: "Renamed.lean" })).toBeVisible();
+    expect(editorText()).toBe(main);
+    await activateFile("Renamed.lean");
+    expect(editorText()).toBe(draft);
+    expect(loadDrafts()[renamed.id]).toMatchObject({ text: draft, base: "renamed" });
+    expect(loadDrafts()[files[0].id]).toBeUndefined();
+    expect(decodeURIComponent(location.pathname)).toContain("Renamed.lean");
+    await saveCurrent();
+    await vi.waitFor(() => expect(saveFile.mock.calls[1]).toEqual([renamed.id, { content: draft, environment: project.environment, base: "renamed" }, helper]));
+});
+
+test("a delayed Save a copy belongs to its original tab and preserves the active file", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const pending = Promise.withResolvers();
+    createFile.mockReturnValueOnce(pending.promise);
+    const dialog = await namedFileAction(/Save a copy/, "Copy.lean", "Save");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await activateFile("Main.lean");
+    const other = main + "\n-- another tab";
+    await sourceEditor().fill(other);
+    pending.resolve({ id: "account-copy", name: "Copy.lean", content: helper, user_id: "tester" });
+    await expect.element(page.getByRole("tab", { name: "Copy.lean" })).toBeVisible();
+    await expect.element(page.getByRole("tab", { name: "Main.lean" })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(other);
+    expect(decodeURIComponent(location.pathname)).toContain("Main.lean");
+    expect(toasts.list.some(t => t.tone === "rose")).toBe(false);
+    await activateFile("Copy.lean");
+    expect(editorText()).toBe(helper);
+});
+
+test("a project filename collision keeps the dialog available for a successful retry", async () => {
+    createProjectFile.mockRejectedValueOnce(new Error("Helper.lean already exists")).mockResolvedValueOnce(files[1]);
+    const dialog = await namedFileAction(/New file in Algebra/, "Helper.lean", "Create");
+    await vi.waitFor(() => expect(toasts.list.at(-1).message).toContain("already exists"));
+    await expect.element(page.getByRole("tab", { name: "Helper.lean" })).toHaveAttribute("aria-selected", "true");
+    await dialog.getByRole("textbox", { name: "Name", exact: true }).fill("Main.lean");
+    await dialog.getByRole("button", { name: "Create", exact: true }).click();
+    await expect.element(page.getByRole("tab", { name: "Main.lean" })).toHaveAttribute("aria-selected", "true");
+});
+
+test("closing the original tab during rename carries the draft to the new path without reopening it", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const draft = helper + "\n-- shelved";
+    await sourceEditor().fill(draft);
+    const pending = Promise.withResolvers();
+    saveFile.mockReturnValueOnce(pending.promise);
+    const dialog = await namedFileAction(/^Rename…$/, "Shelved.lean", "Rename");
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("button", { name: "Close Helper.lean" }).click();
+    expect(loadDrafts()[files[0].id].text).toBe(draft);
+    await fileAction(/Save a copy/);
+    const updated = asFile(project.id, "Shelved.lean", helper, { head: "moved" });
+    pending.resolve(updated);
+    await vi.waitFor(() => expect(loadDrafts()[updated.id]).toMatchObject({ text: draft, base: "moved" }));
+    expect(loadDrafts()[files[0].id]).toBeUndefined();
+    await expect.element(page.getByRole("dialog", { name: "Save a copy" })).toBeVisible();
+    await expect.element(page.getByRole("tab", { name: "Shelved.lean" })).not.toBeInTheDocument();
+});
+
+const checkCurrent = () => page.getByTitle("Run check (Ctrl/Cmd+Enter)").click();
+
+test("a completed Lean check attaches the diagnostics to the tab that submitted the proof", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    prefs.problemsOpen = true;
+    const response = Promise.withResolvers();
+    runTool.mockReturnValueOnce(response.promise);
+    await checkCurrent();
+    await activateFile("Main.lean");
+    response.resolve({ okay: false, content: helper, lean_messages: { errors: ["-:1:0: error: failed helper proof"] } });
+    await vi.waitFor(() => expect(sessionRuns.list).toHaveLength(1));
+    const panel = page.getByRole("region", { name: "Problems" });
+    await expect.element(panel.getByText("failed helper proof", { exact: true })).not.toBeInTheDocument();
+    await activateFile("Helper.lean");
+    await expect.element(panel.getByText("failed helper proof", { exact: true })).toBeVisible();
+    expect(sessionRuns.list[0].body.content).toBe(helper);
+});
+
+test("cancelling a single-file check leaves a subsequent check in control of history", async () => {
+    const old = Promise.withResolvers();
+    const current = Promise.withResolvers();
+    runTool.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+    await checkCurrent();
+    const signal = runTool.mock.calls[0][2].signal;
+    await page.getByRole("button", { name: /Cancel/ }).click();
+    expect(signal.aborted).toBe(true);
+    await checkCurrent();
+    old.resolve({ okay: false });
+    await tick();
+    expect(sessionRuns.list).toHaveLength(0);
+    current.resolve({ okay: true });
+    await vi.waitFor(() => expect(sessionRuns.list.map(r => r.result?.okay)).toEqual([true]));
+});
+
+test("an empty proof stays in the editor and a failed Engine connection can be retried", async () => {
+    await sourceEditor().fill("");
+    await checkCurrent();
+    expect(runTool).not.toHaveBeenCalled();
+    expect(toasts.list.at(-1).message).toBe("The editor is empty.");
+    await sourceEditor().fill(helper);
+    runTool.mockRejectedValueOnce(new Error("connection closed")).mockResolvedValueOnce({ okay: true });
+    await checkCurrent();
+    await vi.waitFor(() => expect(sessionRuns.list[0]?.error?.kind).toBe("network"));
+    expect(toasts.list.at(-1).message).toBe("connection closed");
+    await checkCurrent();
+    await vi.waitFor(() => expect(sessionRuns.list[0].result?.okay).toBe(true));
+    expect(sessionRuns.list).toHaveLength(2);
+    expect(editorText()).toBe(helper);
+});
+
+test("a project opens while the Engine is offline and retry leaves the open draft intact", async () => {
+    await unmount(workbench); workbench = null;
+    history.replaceState(null, "", "?project=algebra");
+    catalog.tools = null;
+    catalog.environments = null;
+    getJSON.mockRejectedValue(new Error("gateway offline"));
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+    const check = page.getByTitle("Run check (Ctrl/Cmd+Enter)");
+    await expect.element(page.getByRole("tab", { name: "Helper.lean" })).toBeVisible();
+    await expect.element(check).toBeDisabled();
+    const draft = helper + "\n-- offline edit";
+    await sourceEditor().fill(draft);
+    getJSON.mockImplementation(async path => path === "/v1/tools" ? { check: { inputs: [] } } : [{ name: project.environment }]);
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await expect.element(check).toBeEnabled();
+    expect(editorText()).toBe(draft);
+    runTool.mockResolvedValue({ okay: true });
+    await check.click();
+    await vi.waitFor(() => expect(sessionRuns.list[0]?.body.content).toBe(draft));
 });

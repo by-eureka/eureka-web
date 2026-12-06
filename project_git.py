@@ -199,14 +199,30 @@ def files(pid: str, ref: str = MAIN, only=None) -> tuple[str | None, list[dict]]
     return commit, out
 
 
+def require_new_path(repo_path: Path, name: str, index_env: dict) -> None:
+    parts = name.split("/")
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts))]
+    tracked = git(repo_path, "ls-files", "-z", "--", name, *prefixes, env=index_env)
+    for entry in tracked.decode(errors="replace").split("\0"):
+        if entry == name or entry.startswith(name + "/"):
+            raise Refused(f"{name} already exists", 409)
+        if entry in prefixes:
+            raise Refused(f"{entry} is a file and cannot contain {name}", 409)
+
+
 def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str], branch: str = MAIN,
-           parent: str | None = None, extra_parent: str | None = None, *, tree_from: str | None = None) -> tuple[str | None, bool]:
+           parent: str | None = None, extra_parent: str | None = None, *, tree_from: str | None = None,
+           expected_head: str | None = None) -> tuple[str | None, bool]:
     """One commit on `branch` (created from `parent` when it does not exist yet).
     changes: {path, content} writes, {path, delete: true} removes, {path, rename: new} moves.
+    Set create on a write to require a free destination. expected_head pins the branch tip,
+    with an empty string denoting a new branch.
     tree_from selects a saved tree for restoration while the current branch tip remains the parent.
     Returns (the branch's commit, whether anything changed)."""
     path = repo(pid)
     tip = rev(pid, branch)
+    if expected_head is not None and expected_head != (tip or ""):
+        raise Refused("the project changed while saving; try the save again", 409)
     base = tip or parent
     with tempfile.TemporaryDirectory() as scratch:
         env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
@@ -217,15 +233,21 @@ def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str],
             name = check_path(change.get("path"))
             if change.get("rename"):
                 target = check_path(change["rename"])
-                listed = git(path, "ls-files", "-s", "--", name, env=env).decode().strip()
-                if not listed:
+                listed = git(path, "ls-files", "-s", "-z", "--", name, env=env)
+                meta, _, filename = listed.partition(b"\t")
+                if filename != name.encode() + b"\0":
                     raise Refused(f"{name} does not exist")
-                mode, blob = listed.split()[0], listed.split()[1]
+                if name == target:
+                    continue
+                mode, blob, _ = meta.decode().split()
                 git(path, "update-index", "--index-info", data=f"0 {'0' * 40}\t{name}\n".encode(), env=env)
+                require_new_path(path, target, env)
                 git(path, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{target}", env=env)
             elif change.get("delete"):
                 git(path, "update-index", "--index-info", data=f"0 {'0' * 40}\t{name}\n".encode(), env=env)
             else:
+                if change.get("create"):
+                    require_new_path(path, name, env)
                 content = change.get("content")
                 if not isinstance(content, str) or len(content.encode()) > MAX_FILE:
                     raise Refused(f"{name} is missing its text or is over {MAX_FILE:,} bytes")
@@ -234,13 +256,18 @@ def commit(pid: str, changes: list[dict], message: str, author: tuple[str, str],
         new_tree = git(path, "write-tree", env=env).decode().strip()
     if base and git(path, "rev-parse", base + "^{tree}").decode().strip() == new_tree and not extra_parent:
         if not tip:   # the branch starts where its parent is
-            git(path, "update-ref", f"refs/heads/{branch}", base)
+            git(path, "update-ref", f"refs/heads/{branch}", base, "")
         return base, False
     stamp = {"GIT_AUTHOR_NAME": author[0] or "Someone", "GIT_AUTHOR_EMAIL": author[1] or "unknown@by-eureka.org",
              "GIT_COMMITTER_NAME": ROBOT[0], "GIT_COMMITTER_EMAIL": ROBOT[1]}
     parents = [x for p in (base, extra_parent) if p for x in ("-p", p)]
     sha = git(path, "commit-tree", new_tree, *parents, "-m", message.strip()[:5000] or "Update", env=stamp).decode().strip()
-    git(path, "update-ref", f"refs/heads/{branch}", sha, *([tip] if tip else []))
+    try:
+        git(path, "update-ref", f"refs/heads/{branch}", sha, tip or "")
+    except RuntimeError:
+        if rev(pid, branch) != tip:
+            raise Refused("the project changed while saving; try the save again", 409)
+        raise
     changed_repos.add(pid)
     return sha, True
 
@@ -429,18 +456,23 @@ def save(pid: str, user: dict, body: dict) -> dict:
     changes = body.get("changes")
     if not isinstance(changes, list) or not changes or len(changes) > 200:
         raise Refused("nothing to commit")
+    if not all(isinstance(change, dict) for change in changes):
+        raise Refused("each change must specify a file path")
     with lock(pid):
         head = rev(pid)
         base = body.get("base")
-        if base and head and base != head and SHA.match(str(base)):
-            # Someone committed since this page loaded: refuse only if the same files moved.
-            theirs = {f["path"] for f in diff(pid, base, head)}
-            clash = sorted(theirs & {c.get("path") for c in changes} | theirs & {c.get("rename") for c in changes if c.get("rename")})
+        paths = [check_path(c.get("path")) for c in changes]
+        if base is not None and base != head:
+            if not isinstance(base, str) or not SHA.fullmatch(base) or not head or not rev(pid, base):
+                raise Refused("the saved revision is no longer available", 409)
+            # The tree shown in the browser is size-limited. Check the affected paths directly in Git.
+            affected = set(paths) | {check_path(c["rename"]) for c in changes if c.get("rename")}
+            modified = git(repo(pid), "diff", "--no-renames", "--name-only", "-z", base, head, "--", *sorted(affected))
+            clash = sorted(path.decode(errors="replace") for path in modified.split(b"\0") if path)
             if clash:
                 raise Refused("changed by someone else since you opened it: " + ", ".join(clash), 409)
-        paths = [c.get("path") for c in changes]
         message = (body.get("message") or "").strip() or ("Edit " + ", ".join(paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else ""))
-        sha, changed = commit(pid, changes, message, author_of(user))
+        sha, changed = commit(pid, changes, message, author_of(user), expected_head=head or "")
     if changed:
         moved(pid, sha)
         event(pid, user, "commit", {"commit": sha, "message": message, "files": paths[:20]})
@@ -888,16 +920,17 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
                 return {"commits": []}
         ref = query.get("ref") or MAIN
         if action == "file":
-            text = read(pid, query.get("path") or "", ref)
+            head = rev(pid, ref)
+            text = read(pid, query.get("path") or "", head) if head else None
             if text is None:
                 raise Refused("no such file", 404)
-            return {"head": rev(pid, ref), "role": role, "owner": proj["user_id"], "path": query["path"], "content": text}
+            return {"head": head, "role": role, "owner": proj["user_id"], "path": query["path"], "content": text}
         if action == "tree":
             head, entries = tree(pid, ref)
             return {"head": head, "role": role, "owner": proj["user_id"], "files": [{"path": e["path"], "size": e["size"]} for e in entries]}
         if action == "files":
             head, entries = files(pid, ref)
-            listed = tree(pid, ref)[1]
+            listed = tree(pid, head)[1] if head else []
             return {"head": head, "role": role, "owner": proj["user_id"], "files": entries, "paths": [{"path": e["path"], "size": e["size"]} for e in listed]}
         if action == "log":
             return {"commits": log(pid, ref, query.get("path") or None, int(query.get("limit") or 100))}

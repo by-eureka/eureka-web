@@ -1,6 +1,7 @@
 """Run the built workbench and Engine with a disposable Supabase project and a local TACC tenant.
 
 Usage: python3 tests/integration/signed_in.py /path/to/eureka-engine
+       python3 tests/integration/signed_in.py --project-files  # Git and browser only
 Requires Docker, supabase 3.5.0, the built Engine worker and the portal's locked npm dependencies.
 """
 from contextlib import ExitStack, contextmanager
@@ -125,27 +126,34 @@ def authenticated_portal(root, settings, portal_port, auth_port):
                    "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}"}
 
 
-def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment):
+def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=None, environment=None):
     with authenticated_portal(root, settings, portal_port, auth_port) as browser_env:
         api = settings["API_URL"]
         service_key = root / "service-key"
         repo_env = {**browser_env, "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(service_key),
                     "REPOS": str(root / "repos"), "REPO_PORT": str(repo_port), "BACKUP_BUCKET": "",
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        with local_service(root, "project_git.py", repo_port, repo_env), core_gateway(
-                supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"], service_key_file=service_key) as gateway:
-            subprocess.run(["node", "test/portal-browser.mjs", "--signed-in"], cwd=SITE, check=True,
-                           env={**browser_env, "EUREKA_ENGINE_URL": gateway, "EUREKA_ENGINE_ENVIRONMENT": environment,
-                                "EUREKA_TEST_REPO": f"http://127.0.0.1:{repo_port}"})
+        with local_service(root, "project_git.py", repo_port, repo_env), ExitStack() as services:
+            env = {**browser_env, "EUREKA_TEST_REPO": f"http://127.0.0.1:{repo_port}"}
+            mode = "--project-files"
+            if core_gateway:
+                gateway = services.enter_context(core_gateway(supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"],
+                                                              service_key_file=service_key))
+                env.update(EUREKA_ENGINE_URL=gateway, EUREKA_ENGINE_ENVIRONMENT=environment)
+                mode = "--signed-in"
+            subprocess.run(["node", "test/portal-browser.mjs", mode], cwd=SITE, check=True, env=env)
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
-    from tests.integration.core_gateway import core_gateway, ENVIRONMENT
+    core_gateway, environment = None, None
+    if sys.argv[1] != "--project-files":
+        sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+        from tests.integration.core_gateway import core_gateway, ENVIRONMENT
+        environment = ENVIRONMENT
     portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-proof-") as temp:
         root = Path(temp)
         with local_supabase(root, f"http://127.0.0.1:{portal_port}") as settings:
-            signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, ENVIRONMENT)
+            signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway, environment)

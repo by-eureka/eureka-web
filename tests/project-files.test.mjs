@@ -167,6 +167,11 @@ test("a repository save combines rename and edits, skips unchanged content and s
     const renamed = await saveFile(saved.id, { name: "Three.lean" });
     assert.equal(renamed.content, "loaded");
     assert.equal(requests.at(-1).query.get("path"), "Three.lean");
+    assert.equal(requests.at(-1).query.get("ref"), renamed.repo.head);
+    const reloaded = await saveFile(renamed.id, { name: "Three.lean", base: "opened-revision" });
+    assert.equal(reloaded.content, "loaded");
+    assert.equal(reloaded.repo.head, "opened-revision");
+    assert.equal(requests.at(-1).query.get("ref"), "opened-revision");
     await files.deleteFile(renamed.id, "read-before");
     assert.deepEqual(requests.at(-1).body, { changes: [{ path: "Three.lean", delete: true }], message: "Delete Three.lean", base: "read-before" });
 });

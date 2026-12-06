@@ -11,6 +11,27 @@ permissions:
   contents: read
 
 jobs:
+  project-files:
+    name: Signed-in workbench with Git and Postgres
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Install the disposable database and Chromium
+        working-directory: site
+        run: |
+          bash ../tests/integration/install-supabase-ci.sh
+          npm ci
+          npx --no-install playwright install --with-deps --only-shell chromium
+      - name: Create, rename, save and restore project files while the proof gateway is offline
+        run: python3 tests/integration/signed_in.py --project-files
+
   queue:
     name: Worker queue against Postgres
     runs-on: ubuntu-24.04

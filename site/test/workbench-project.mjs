@@ -5,7 +5,7 @@ export async function checkSignedInProject(page, origin, environment) {
     await page.getByRole("button", { name: "New project", exact: true }).first().click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("Name", { exact: true }).fill("Proof pair");
-    await dialog.getByLabel("Environment for analysis").selectOption(environment);
+    if (environment) await dialog.getByLabel("Environment for analysis").selectOption(environment);
     const init = page.waitForResponse(r => r.request().method() === "POST" && /^\/repo\/[\da-f-]+\/init$/.test(new URL(r.url()).pathname));
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     const created = await init;
@@ -29,6 +29,11 @@ export async function checkSignedInProject(page, origin, environment) {
     await dialog.getByRole("button", { name: "Create", exact: true }).click();
     await page.locator('[role="tab"][aria-selected="true"]').filter({ hasText: "Helper.lean" }).waitFor();
     const helper = "theorem helper_result : True := by trivial";
+    if (environment) await checkProjectWithEngine(page, origin, environment, source, helper);
+    await checkDelayedGitSave(page, repo, helper, main);
+}
+
+async function checkProjectWithEngine(page, origin, environment, source, helper) {
     await source.fill(helper);
     const check = origin + "/api/v1/check";
     async function checkBoth(draft) {
@@ -63,7 +68,6 @@ export async function checkSignedInProject(page, origin, environment) {
     }
     assert.equal(await source.innerText(), broken);
     console.log("Passed signed-in Git project checks for a valid and a broken unsaved dependency");
-    await checkDelayedGitSave(page, repo, helper, main);
 }
 
 async function checkDelayedGitSave(page, repo, helper, main) {
@@ -194,4 +198,55 @@ async function checkFileHistorySave(page, repo, base, original) {
     const fromGit = await page.request.get(repo + "/file?path=Main.lean", { headers: { authorization } });
     assert.equal((await fromGit.json()).content, otherDraft);
     console.log("Passed file history readback, subsequent save and same-file Git conflict with an intact draft");
+    await checkProjectFileNames(page, repo, pid, authorization);
+}
+
+async function checkProjectFileNames(page, repo, pid, authorization) {
+    const headers = { authorization };
+    const endpoint = repo + "/commit";
+    const snapshot = async () => (await page.request.get(repo + "/files", { headers })).json();
+    const before = await snapshot();
+    const saved = Object.fromEntries(before.files.map(f => [f.path, f.content]));
+    const oldId = encodeURIComponent("repo:" + pid + ":Helper.lean");
+    await page.goto(new URL(repo).origin + "/app/files/" + oldId + "?project=" + pid);
+    const editor = page.getByRole("textbox", { name: "Lean source" });
+    await editor.locator(".cm-line").filter({ hasText: "theorem" }).first().waitFor();
+    const draft = saved["Helper.lean"] + "\n-- keep through rename and reload";
+    await editor.fill(draft);
+    const menu = page.getByRole("button", { name: "File", exact: true });
+    const dialog = page.getByRole("dialog");
+    async function submit(name, button) {
+        await dialog.getByLabel("Name", { exact: true }).fill(name);
+        const response = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
+        await dialog.getByRole("button", { name: button, exact: true }).click();
+        return response;
+    }
+    await menu.click();
+    await page.getByRole("menuitem", { name: /New file in Proof pair/ }).click();
+    const duplicate = await submit("Helper.lean", "Create");
+    assert.equal(duplicate.request().postDataJSON().changes[0].create, true);
+    assert.equal(duplicate.status(), 409);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    await menu.click();
+    await page.getByRole("menuitem", { name: "Rename…", exact: true }).click();
+    assert.equal((await submit("Main.lean", "Rename")).status(), 409);
+    assert.equal((await snapshot()).head, before.head);
+    const renamed = await submit("Renamed.lean", "Rename");
+    assert.equal(renamed.status(), 200);
+    const head = (await renamed.json()).head;
+    await page.getByRole("tab", { name: "Renamed.lean", exact: true }).waitFor();
+    assert.ok(decodeURIComponent(page.url()).includes(":Renamed.lean"));
+    await page.reload();
+    await editor.locator(".cm-line").filter({ hasText: "keep through rename and reload" }).first().waitFor();
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), draft);
+    const response = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
+    await menu.click();
+    await page.getByRole("menuitem", { name: /^Save\s/ }).first().click();
+    const edited = await response;
+    assert.equal(edited.status(), 200);
+    assert.equal(edited.request().postDataJSON().base, head);
+    const after = Object.fromEntries((await snapshot()).files.map(f => [f.path, f.content]));
+    assert.deepEqual(after, { "Main.lean": saved["Main.lean"], "Renamed.lean": draft });
+    console.log("Passed signed-in filename collisions, draft recovery after rename and saving at the renamed Git revision");
 }

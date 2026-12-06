@@ -11,7 +11,8 @@ import { checkSignedInProject } from "./workbench-project.mjs";
 const signedIn = process.argv.includes("--signed-in");
 const recovery = process.argv.includes("--recovered-jobs");
 const queuedProof = process.argv.includes("--queued-proof");
-const needsAuth = signedIn || recovery || queuedProof;
+const projectFiles = process.argv.includes("--project-files");
+const needsAuth = signedIn || recovery || queuedProof || projectFiles;
 const paired = signedIn || process.argv.includes("--engine");
 const gateway = process.env.EUREKA_ENGINE_URL;
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
@@ -19,7 +20,7 @@ if (paired && (!environment || new URL(gateway).hostname !== "127.0.0.1")) {
     throw new Error("Run the paired test with the Engine core_gateway fixture.");
 }
 const proxy = paired ? { "/v1/": gateway, "/api/v1/": gateway } : {};
-if (signedIn) {
+if (signedIn || projectFiles) {
     if (new URL(process.env.EUREKA_TEST_REPO).hostname !== "127.0.0.1") throw new Error("Use the local project Git fixture.");
     proxy["/repo/"] = process.env.EUREKA_TEST_REPO;
 }
@@ -76,7 +77,7 @@ try {
         assert.equal(new URL(page.url()).hash, "#read-the-verdict");
         await page.reload();
         await page.getByRole("heading", { name: "Read the verdict", exact: true }).waitFor();
-    } else if (!recovery && !queuedProof) {
+    } else if (!needsAuth) {
         await checkNavigation(page, origin);
         await page.goto(origin + "/app/docs/portal");
         await page.getByRole("heading", { name: "Review project changes", exact: true }).waitFor();
@@ -93,11 +94,17 @@ try {
         await verifySignedInProofs(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }
+    if (projectFiles) {
+        await page.goto(origin + "/app/");
+        await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+        await page.getByRole("button", { name: "File", exact: true }).waitFor();
+        await checkSignedInProject(page, origin);
+    }
     if (recovery) await checkRecoveredJobs(page, origin, process.env.EUREKA_TEST_RECOVERED_JOBS);
     if (queuedProof) await checkQueuedProof(page, origin, process.env.EUREKA_TEST_JOB_DIR);
     assert.deepEqual(errors, []);
     if (signedIn) console.log("Passed signed-in proof submission, verdict display and account history");
-    if (!recovery && !queuedProof) console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
+    if (paired || !needsAuth) console.log(paired ? "Passed real Engine catalog and guide navigation" : "Passed offline portal guide and sign-in checks");
 } finally {
     try { await browser?.close(); } finally { await server.close(); }
 }

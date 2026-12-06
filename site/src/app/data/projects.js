@@ -80,7 +80,7 @@ export async function setProjectFiles(projectId, fileIds, names = new Map()) {
 // Attach files after the current ones (keeps order); `names` labels the events.
 // Put a new file in the project's repository; returns the file object.
 export async function createProjectFile(projectId, path, content) {
-    const r = await repoCommit(projectId, [{ path, content }], { message: `Add ${path}` });
+    const r = await repoCommit(projectId, [{ path, content, create: true }], { message: `Add ${path}` });
     return asFile(projectId, path, content, { head: r.head });
 }
 

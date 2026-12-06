@@ -161,3 +161,123 @@ class ProjectNotifications(unittest.TestCase):
             self.assertEqual(req.get_header("Authorization"), "Bearer eyJfixture-key")
             self.assertEqual(req.get_header("Prefer"), "return=minimal")
             self.assertEqual(json.loads(req.data)["payload"], {"commit": REV})
+
+
+class ProjectFileWrites(unittest.TestCase):
+    def setUp(self):
+        self.tip = "b" * 40
+        self.rev = self.enterContext(patch.object(pg, "rev", side_effect=lambda pid, ref=pg.MAIN: self.tip if ref == pg.MAIN else REV))
+        self.git = self.enterContext(patch.object(pg, "git", return_value=b""))
+        self.commit = self.enterContext(patch.object(pg, "commit", return_value=("c" * 40, True)))
+        self.moved = self.enterContext(patch.object(pg, "moved"))
+        self.event = self.enterContext(patch.object(pg, "event"))
+
+    def test_stale_rename_checks_both_names_and_commits_onto_the_observed_tip(self):
+        changes = [{"path": "Old.lean", "rename": "New.lean"}, {"path": "New.lean", "content": "edited"}]
+        response = pg.save(PID, USER, {"base": REV, "changes": changes, "message": "  Move proof  "})
+        self.assertEqual(response, {"head": "c" * 40, "changed": True})
+        self.git.assert_called_once_with(pg.repo(PID), "diff", "--no-renames", "--name-only", "-z", REV,
+                                         self.tip, "--", "New.lean", "Old.lean")
+        self.commit.assert_called_once_with(PID, changes, "Move proof", pg.author_of(USER), expected_head=self.tip)
+        self.moved.assert_called_once_with(PID, response["head"])
+        self.assertEqual(self.event.call_args.args[-1], {"commit": response["head"], "message": "Move proof", "files": ["Old.lean", "New.lean"]})
+
+    def test_a_concurrent_change_to_either_end_refuses_the_whole_rename(self):
+        for name in ("Old.lean", "New.lean"):
+            self.git.return_value = name.encode() + b"\0"
+            with self.subTest(name=name), self.assertRaises(pg.Refused) as error:
+                pg.save(PID, USER, {"base": REV, "changes": [{"path": "Old.lean", "rename": "New.lean"}]})
+            self.assertEqual(error.exception.status, 409)
+            self.assertIn(name, str(error.exception))
+        self.commit.assert_not_called()
+        self.moved.assert_not_called()
+        self.event.assert_not_called()
+
+    def test_missing_revision_and_malformed_changes_cannot_write_or_notify(self):
+        self.rev.side_effect = lambda pid, ref=pg.MAIN: self.tip if ref == pg.MAIN else None
+        for base in ("no revision", REV, 123):
+            with self.subTest(base=base), self.assertRaises(pg.Refused) as error:
+                pg.save(PID, USER, {"base": base, "changes": [{"path": "One.lean", "content": ""}]})
+            self.assertEqual(error.exception.status, 409)
+        for changes in (None, [], [{"path": "X"}] * 201, ["missing path"], [{}]):
+            with self.subTest(changes=type(changes)), self.assertRaises(pg.Refused) as error:
+                pg.save(PID, USER, {"changes": changes})
+            self.assertEqual(error.exception.status, 400)
+        self.git.assert_not_called()
+        self.commit.assert_not_called()
+
+    def test_retry_of_an_unchanged_save_has_no_duplicate_activity(self):
+        changes = [{"path": name + ".lean", "content": ""} for name in ("A", "B", "C", "D")]
+        self.commit.return_value = self.tip, False
+        self.assertEqual(pg.save(PID, USER, {"base": self.tip, "changes": changes}), {"head": self.tip, "changed": False})
+        self.assertEqual(self.commit.call_args.args[2], "Edit A.lean, B.lean, C.lean and 1 more")
+        self.git.assert_not_called()
+        self.moved.assert_not_called()
+        self.event.assert_not_called()
+
+    def test_initialization_keeps_all_legacy_files_and_reuses_an_existing_repository(self):
+        rows = [{"engine_files": {"name": "my proof.lean", "content": "first"}},
+                {"engine_files": {"name": "My proof.LEAN", "content": "second"}},
+                {"engine_files": {"name": "2/Intro.lean", "content": "third"}}, {"engine_files": None}]
+        with patch.object(pg, "create"), patch.object(pg, "rest", return_value=rows) as rest:
+            self.rev.side_effect = [None, self.tip]
+            self.assertEqual(pg.init(PID, USER), "c" * 40)
+            self.assertEqual(self.commit.call_args.args[1], [
+                {"path": "My_proof.lean", "content": "first"}, {"path": "My_proof_.lean", "content": "second"},
+                {"path": "F2/Intro.lean", "content": "third"}, {"path": "File.lean", "content": ""}])
+            self.assertEqual(pg.init(PID, USER), self.tip)
+            rest.assert_called_once()
+            self.commit.assert_called_once()
+            self.moved.assert_called_once_with(PID, "c" * 40)
+
+    def test_new_empty_project_gets_one_importable_starting_file(self):
+        self.rev.side_effect = None
+        self.rev.return_value = None
+        with patch.object(pg, "create"), patch.object(pg, "rest", return_value=[]):
+            pg.init(PID, USER)
+        self.assertEqual(self.commit.call_args.args[1], [{"path": "Main.lean", "content": "import Mathlib\n"}])
+
+
+class ProjectReadContract(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(pg, "HERE", Path(self.enterContext(TemporaryDirectory()))))
+        self.proj = {"id": PID, "user_id": USER["id"], "is_public": True}
+        self.enterContext(patch.object(pg, "project", return_value=self.proj))
+        self.exists = self.enterContext(patch.object(pg, "exists", return_value=True))
+        self.rev = self.enterContext(patch.object(pg, "rev", return_value=REV))
+
+    def get(self, action, **query):
+        return pg.dispatch("GET", PID, [action], USER, {}, query)
+
+    def test_new_repository_returns_empty_tree_files_and_history(self):
+        self.exists.return_value = False
+        for action in ("tree", "files"):
+            self.assertEqual(self.get(action), {"head": None, "files": [], "paths": [], "role": "owner", "owner": USER["id"]})
+        self.assertEqual(self.get("log"), {"commits": []})
+
+    def test_listing_includes_paths_outside_the_display_budget_but_never_exposes_object_ids(self):
+        visible = [{"path": "A.lean", "content": "first"}]
+        entries = [{"path": "A.lean", "size": 5, "blob": "first-object"}, {"path": "large.txt", "size": pg.MAX_FILE + 1, "blob": "large-object"}]
+        with patch.object(pg, "tree", return_value=(REV, entries)) as tree, patch.object(pg, "files", return_value=(REV, visible)) as files:
+            listing = self.get("files", ref="historical")
+            files.assert_called_once_with(PID, "historical")
+            tree.assert_called_once_with(PID, REV)
+            summary = self.get("tree", ref="historical")
+            self.assertEqual(listing["files"], visible)
+            self.assertEqual(listing["paths"], summary["files"])
+            self.assertEqual(listing["paths"], [{"path": e["path"], "size": e["size"]} for e in entries])
+            self.assertEqual(listing["head"], summary["head"])
+
+    def test_file_read_preserves_empty_text_and_reports_missing_files(self):
+        with patch.object(pg, "read", side_effect=["", None]) as read:
+            got = self.get("file", ref="snapshot", path="A.lean")
+            self.assertEqual((got["head"], got["content"], got["path"]), (REV, "", "A.lean"))
+            read.assert_called_once_with(PID, "A.lean", REV)
+            with self.assertRaises(pg.Refused) as error:
+                self.get("file", path="gone.lean")
+            self.assertEqual(error.exception.status, 404)
+
+    def test_history_uses_the_selected_reference_path_and_page_size(self):
+        with patch.object(pg, "log", return_value=[{"commit": REV}]) as log:
+            self.assertEqual(self.get("log", ref="snapshot", path="A.lean", limit="8"), {"commits": [{"commit": REV}]})
+            log.assert_called_once_with(PID, "snapshot", "A.lean", 8)
