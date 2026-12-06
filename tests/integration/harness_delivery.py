@@ -13,26 +13,90 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from urllib.error import HTTPError
+from uuid import uuid4
 
 from signed_in import authenticated_portal, local_supabase, ports, SITE
 
 
+def check_account_transactions(request, job, account, counters_query):
+    """Exercise rollback and concurrent commits through PostgREST with one shared account."""
+    def running():
+        row, = request("/rest/v1/jobs", body={**job, "user_id": account, "status": "running", "provider": "own"})
+        return row["id"]
+
+    job_id = running()
+    before, = request(counters_query)
+    usage = {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "reasoning_tokens": 1}
+    result = {"status": "cancelled", "finished_at": "2026-01-01T12:00:00Z", "log": "stopped",
+              "cost_usd": 0.125, "usage": usage}
+    endpoint = "/rest/v1/rpc/finish_personal_job"
+
+    def delivery():
+        return {"job_id": job_id, "delivery_id": str(uuid4()), "result": result, "model_error": None}
+
+    invalid = delivery()
+    invalid["result"] = {**result, "usage": {**usage, "input_tokens": "invalid"}}
+    try:
+        request(endpoint, body=invalid)
+    except HTTPError as error:
+        assert json.load(error)["code"] == "22P02"
+    else:
+        raise AssertionError("Invalid usage must roll back the terminal job write")
+    stored, = request(f"/rest/v1/jobs?id=eq.{job_id}")
+    assert stored["status"] == "running" and stored["finished_at"] is None
+    assert request(counters_query) == [before]
+
+    first, second = delivery(), delivery()
+    second["result"] = {**result, "status": "failed", "log": "alternate result"}
+    barrier = Barrier(2)
+    def commit(body):
+        barrier.wait(timeout=10)
+        return request(endpoint, body=body)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        answers = list(pool.map(commit, (first, second)))
+    assert sorted(answers) == [False, True]
+    winner = first if answers[0] else second
+    assert request(endpoint, body=winner) is True
+    stored, = request(f"/rest/v1/jobs?id=eq.{job_id}")
+    assert stored["usage_delivery_id"] == winner["delivery_id"] and stored["log"] == winner["result"]["log"]
+    after, = request(counters_query)
+    for field, amount in usage.items():
+        assert after[field] == before[field] + amount
+    assert after["jobs_run"] == before["jobs_run"] + 1
+    assert round(after["spent_usd"] - before["spent_usd"], 6) == result["cost_usd"]
+
+    job_id = running()
+    request(f"/rest/v1/model_keys?user_id=eq.{account}", method="DELETE")
+    assert request(endpoint, body=delivery()) is True
+    stored, = request(f"/rest/v1/jobs?id=eq.{job_id}")
+    assert stored["usage"] == usage and stored["cost_usd"] == result["cost_usd"]
+    assert request(counters_query) == []
+
+
 def deliver(root, settings, fixtures):
     api = settings["API_URL"]
-    def request(path, *, body=None):
+    def request(path, *, body=None, method=None):
         data = json.dumps(body).encode() if body is not None else None
         headers = {"apikey": settings["SECRET_KEY"], "Content-Type": "application/json", "Prefer": "return=representation"}
-        with urllib.request.urlopen(urllib.request.Request(api + path, data=data, headers=headers), timeout=20) as reply:
+        with urllib.request.urlopen(urllib.request.Request(api + path, data=data, headers=headers, method=method), timeout=20) as reply:
             return json.load(reply)
 
     account = request("/auth/v1/admin/users", body={"email": "proof-reader@example.test", "email_confirm": True})
+    request("/rest/v1/model_keys", body={"user_id": account["id"], "model": "fixture", "base_url": "https://example.test/v1",
+            "api_key": "local-integration-fixture-only", "spend_limit_usd": 1, "price_input": 2, "price_output": 4})
+    counters_query = (f"/rest/v1/model_keys?user_id=eq.{account['id']}"
+                      "&select=jobs_run,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,spent_usd")
     env = {**{k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}, "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(root / "service-key"),
            "BUILD_CACHE_DIR": str(root / "cache"), "EUREKA_ROOT": str(root / "offline-controller")}
     cases = []
     for case in ("autoprove", "multi-file"):
         source = fixtures / case
         expected = json.loads((source / "expected.json").read_text())
-        row, = request("/rest/v1/jobs", body={**expected["job"],
+        personal = case == "multi-file"
+        row, = request("/rest/v1/jobs", body={**expected["job"], "provider": "own" if personal else "vista",
                        "status": "running", "user_id": account["id"], "cancel_requested_at": "2026-01-01T00:00:00Z"})
         job_id = row["id"]
         launch = root / "runs" / job_id / "launch"
@@ -52,12 +116,34 @@ def deliver(root, settings, fixtures):
         events_query = f"/rest/v1/job_events?job_id=eq.{job_id}&select=seq,event&order=seq"
         events = request(events_query)
         assert any(e["event"] == "submit" for e in events)
-        subprocess.run(command, check=True, timeout=30, env=env)
+        if personal:
+            before, = request(counters_query)
+            assert before["jobs_run"] == 0 and before["spent_usd"] == 0
+            lost = subprocess.run([*command, "--lose-receipt"], timeout=30, env=env)
+            assert lost.returncode == 76
+            settled, = request(job_query)
+            charged, = request(counters_query)
+            assert settled["status"] == "verified" and charged["jobs_run"] == 1, (settled["status"], charged)
+            usage = settled["usage"]
+            final_tokens = next(event["usage"] for event in map(json.loads, (launch / "run/trace.jsonl").read_text().splitlines())
+                                if event["event"] == "run_end")
+            for field, amount in final_tokens.items():
+                assert charged[field] == usage[field] == amount
+            cost = round((2 * final_tokens["input_tokens"] + 4 * final_tokens["output_tokens"]) / 1e6, 6)
+            assert cost > 0 and charged["spent_usd"] == settled["cost_usd"] == cost
+            # Two replacement workers both have access to the saved run.
+            with subprocess.Popen(command, env=env) as first, subprocess.Popen(command, env=env) as second:
+                assert first.wait(timeout=30) == second.wait(timeout=30) == 0
+            assert request(counters_query) == [charged]
+            assert request(job_query)[0]["finished_at"] == settled["finished_at"]
+        else:
+            subprocess.run(command, check=True, timeout=30, env=env)
         saved, = request(job_query)
         assert saved["status"] == "verified" and saved["finished_at"]
         assert saved["proof"] == expected["files"][0]["content"] and saved["result_files"] == expected["files"]
         assert request(events_query) == events, "Replaying the trace must preserve the original events"
         cases.append({"id": job_id, "files": expected["files"]})
+    check_account_transactions(request, expected["job"], account["id"], counters_query)
     return cases
 
 

@@ -87,6 +87,7 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
   VERIFY_SHIM    auto (default): use verify-shim/ when the host's bwrap cannot run; 1; 0
 """
 
+import http.client
 import ipaddress
 import json
 import os
@@ -482,8 +483,17 @@ def shared_price() -> dict | None:
                      "price_output": env.get("SHARED_PRICE_OUTPUT"), "price_cached": env.get("SHARED_PRICE_CACHED")})
 
 
-def job_price(job: dict) -> dict | None:
-    """The price a job's tokens are counted at (None: unknown, or VISTA, which costs nothing here)."""
+def job_price(job: dict, base: Path) -> dict | None:
+    """Use the launch price, including an unknown price. Older runs use the current setting."""
+    if "price" in job:
+        return job["price"]
+    try:
+        price = json.loads((base / "meta.json").read_text())["price"]
+        if price is None or (isinstance(price, dict) and isinstance(price.get("note"), str)
+                             and all(isinstance(price.get(k), (int, float)) for k in ("input", "cached", "output"))):
+            return price
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     if job.get("provider") == SHARED:
         return shared_price()
     if job.get("provider") == OWN:
@@ -1181,14 +1191,36 @@ def claim(online: bool, keys: dict) -> dict | None:
     return None
 
 
+class DeliveryRefused(Exception):
+    """PostgREST refused the saved result. Leave it available for recovery."""
+
+
 def finish(job: dict, status: str, log: str, proof: str | None = None, usage: dict | None = None,
-           report: str | None = None, files: list | None = None) -> None:
+           report: str | None = None, files: list | None = None, model_error: str | None = None) -> None:
     body = {"status": status, "finished_at": now(), "log": log[-20000:], "proof": proof,
             "report": report[:60000] if report else None, "result_files": files or None, "harness": f"{HARNESS} · {LEAN}".strip(" ·")}
     if usage is not None:
         body["usage"] = usage
         body["cost_usd"] = usage.get("cost_usd")
-    api("PATCH", f"?id=eq.{job['id']}", body)
+    if job.get("provider") == OWN and usage is not None:
+        # Retry the identical result if the database was unavailable or its acknowledgement was lost.
+        delivery = {"job_id": job["id"], "delivery_id": str(uuid.uuid4()), "result": body, "model_error": model_error}
+        delay = 2
+        while True:
+            try:
+                written = rest("rpc/finish_personal_job", "POST", "", delivery)
+                break
+            except (OSError, http.client.HTTPException, json.JSONDecodeError) as error:
+                if isinstance(error, urllib.error.HTTPError) and 400 <= error.code < 500 and error.code not in (408, 409, 429):
+                    raise DeliveryRefused(f"database returned HTTP {error.code}") from error
+                print("job", job["id"], "retrying result and usage delivery:", error, flush=True)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+        if not written:
+            return
+    else:
+        if not api("PATCH", f"?id=eq.{job['id']}&status=eq.running", body):
+            return
     if job.get("request_id"):
         # The work goes to the request's branch in the project's repository, to be accepted there.
         try:
@@ -1277,7 +1309,7 @@ def run(job: dict) -> None:
         args += ["--tapis-backend", str(EUREKA / "scripts/tapis-pod.py"), "--cpus", POD_CPUS, "--memory-mib", POD_MEMORY_MIB]
     (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": job.get("workflow"),
                                                 "provider": provider, "model": model, "pool": job.get("pool"),
-                                                "paper": built["paper"]}) + "\n")
+                                                "paper": built["paper"], "price": job.get("price")}) + "\n")
     api("PATCH", f"?id=eq.{job['id']}", {"provider": provider, "model": model, "pool": job.get("pool"), "retrieval": job["retrieval"],
                                         "harness": f"{HARNESS} · {LEAN}".strip(" ·")})
     try:
@@ -1315,8 +1347,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
     provider, model = job.get("provider") or "vista", job.get("model")
     metered = provider == OWN
     on_service = provider == SHARED
-    # What its tokens cost (a job picked up after a restart asks again).
-    price = job["price"] if "price" in job else job_price(job)
+    price = job_price(job, out.parent)
     note = f" ({price['note']})" if price else ""
     started = datetime.fromisoformat(job["started_at"]).timestamp() if job.get("started_at") else time.time()
     launched = (out / "pid").stat().st_mtime
@@ -1415,21 +1446,16 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
                 result = {"status": "verified", "files": files, "report": result["report"]}
                 log += "\nThe candidate submitted before the stop was re-verified afterwards: Lean accepts it."
         files = result["files"]
-        if result["status"] == "verified":
-            finish(job, "verified", log, files[0]["content"], usage=usage, report=result["report"], files=files)
-        elif result["status"] == "reported" and not cancelled:
-            finish(job, "reported", log, usage=usage, report=result["report"], files=files)
-        else:
-            finish(job, "cancelled" if cancelled else "failed", log, usage=usage, report=result["report"], files=files)
-        if metered:
-            error = None
-            if result["status"] == "none":
-                # What stopped the run, for the key panel: a model error ("model request failed ...
-                # 401") or a startup failure before any model call.
-                failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
-                if failed:
-                    error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
-            account(job, provider, usage, error)
+        error = None
+        if metered and result["status"] == "none":
+            failed = re.search(r"model request failed[^\n]*", log) or re.search(r"attempt-\d+: (.+)", log)
+            if failed:
+                error = (failed.group(1) if failed.lastindex else failed.group(0))[:300]
+        status = result["status"]
+        if status != "verified" and (status != "reported" or cancelled):
+            status = "cancelled" if cancelled else "failed"
+        proof = files[0]["content"] if status == "verified" else None
+        finish(job, status, log, proof, usage=usage, report=result["report"], files=files, model_error=error)
     finally:
         dropped = evict_build_caches()
         if dropped:
@@ -1440,18 +1466,6 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
             shared["spent"] += done
             live_users.pop((job["user_id"], job["id"]), None)
             shared["by_user"][job["user_id"]] = shared["by_user"].get(job["user_id"], 0.0) + done
-
-
-def account(job: dict, provider: str, usage: dict, error: str | None) -> None:
-    """Add a finished job's tokens and cost to the user's key counters."""
-    try:
-        rest("rpc/model_key_add_usage", "POST", "", {
-            "uid": job["user_id"], "prov": provider, "input": usage["input_tokens"],
-            "cached": usage["cached_input_tokens"], "output": usage["output_tokens"],
-            "reasoning": usage["reasoning_tokens"], "cost": usage.get("cost_usd", 0), "error": error,
-        }, prefer="return=minimal")
-    except Exception as err:
-        print("job", job["id"], "usage accounting failed:", err, flush=True)
 
 
 EXEC_GRACE = 120  # seconds a fresh PID may still be the launch shell before it exec's the harness
@@ -1557,7 +1571,7 @@ def resume(job: dict) -> None:
     attempts = sorted((HERE / "runs" / job["id"]).glob("*/run/pid"))
     if not attempts:
         # Claimed, but the harness never started: run it again.
-        api("PATCH", f"?id=eq.{job['id']}", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
+        api("PATCH", f"?id=eq.{job['id']}&status=eq.running", {"status": "queued", "started_at": None, "provider": None, "model": None, "pool": None})
         print("job", job["id"], "requeued (never started)", flush=True)
         return
     print("job", job["id"], "resumed", flush=True)
@@ -1570,6 +1584,9 @@ def guarded(action, job: dict) -> None:
     """Run one job in its own thread, recording a crash as a failed job."""
     try:
         action(job)
+    except DeliveryRefused as error:
+        local_jobs.discard(job["id"])
+        print("job", job["id"], "result remains on disk; correct the database and restart the worker:", error, flush=True)
     except Exception as error:
         local_jobs.discard(job["id"])
         print("job", job["id"], "crashed:", repr(error), flush=True)

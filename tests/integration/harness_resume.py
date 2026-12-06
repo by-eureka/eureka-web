@@ -40,14 +40,18 @@ def restart_before_delivery(here, controller, job_id, candidate, expected_files)
             self.reply([])
 
         def do_PATCH(self):
-            assert self.path == "/rest/v1/jobs?id=eq." + job_id, self.path
             update = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if "finished_at" in update:
+                assert self.path == f"/rest/v1/jobs?id=eq.{job_id}&status=eq.running", self.path
+                if row["status"] != "running":
+                    return self.reply([])
                 writes.append(update)
                 if len(writes) == 1:
                     first_write.set()
                     disconnected.wait(timeout=30)
                     return  # The worker died before this write committed.
+            else:
+                assert self.path == "/rest/v1/jobs?id=eq." + job_id, self.path
             row.update(update)
             self.reply([row])
 
@@ -86,14 +90,19 @@ if __name__ == "__main__":
     import worker
 
     worker.HERE = Path(sys.argv[1])
-    if "--interrupt-delivery" in sys.argv[3:]:
-        original = worker.api
+    if "--interrupt-delivery" in sys.argv[3:] or "--lose-receipt" in sys.argv[3:]:
+        original = worker.rest
 
-        def interrupt_terminal_write(method, query, body=None):
-            if method == "PATCH" and body is not None and "finished_at" in body:
+        def interrupt_terminal_write(table, method, query="", body=None, **kwargs):
+            terminal = (table == "jobs" and method == "PATCH" and "finished_at" in body
+                        or table == "rpc/finish_personal_job")
+            if terminal and "--interrupt-delivery" in sys.argv:
                 os._exit(75)
-            return original(method, query, body)
+            result = original(table, method, query, body, **kwargs)
+            if terminal:
+                os._exit(76)  # Postgres committed, but the caller never handled the response.
+            return result
 
-        worker.api = interrupt_terminal_write
+        worker.rest = interrupt_terminal_write
     job, = worker.api("GET", "?id=eq." + sys.argv[2])
     worker.resume(job)

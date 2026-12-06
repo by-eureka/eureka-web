@@ -72,6 +72,8 @@ Compare the recovered history with the project record before replacing a live re
 
 ## Change the database
 
+Before upgrading the prover worker, apply the [job usage migration](../schema-job-usage.sql) after the model and workflow schemas. The worker saves a personal-key job's result and token counters in one transaction. Running jobs resume from their saved traces when the worker restarts.
+
 The root SQL files are grouped by feature. [schema.sql](../schema.sql) defines jobs. [Workflow](../schema-workflows.sql) and [live event](../schema-live.sql) tables support runs and reports. [Model settings](../schema-models.sql) build on [per-account keys](../schema-byok.sql). Engine uses [API keys](../schema-engine.sql) and [workbench history](../schema-workbench.sql). Projects use [project metadata](../schema-projects.sql), [collaboration](../schema-collaboration.sql) and [repository requests](../schema-repos.sql).
 
 Apply migrations through the configured Supabase connection, then reapply [the access policies](../schema-lockdown.sql) after adding tables. The TACC identity records come from [schema-tapis.sql](../schema-tapis.sql). On the configured host, `python3 scripts/lockdown.py` checks the authentication settings and reports drift. Its `apply` subcommand changes those settings. [Authentication settings tool](../scripts/lockdown.py)
