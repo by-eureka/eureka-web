@@ -19,7 +19,7 @@ export function parseMessage(raw, severityHint = "info") {
     const col = Number(m[2]);
     const endLine = m[3] != null ? Number(m[3]) : line;
     const endCol = m[4] != null ? Number(m[4]) : col + 1;
-    let severity = m[5] === "information" ? "info" : m[5];
+    const severity = m[5] === "information" ? "info" : m[5];
     return { line, col, endLine, endCol, severity, text: text.slice(m[0].length).trimEnd(), raw: text };
 }
 
@@ -47,22 +47,16 @@ export function lineOffset(editorText, returnedContent) {
     if (typeof returnedContent !== "string" || returnedContent === editorText) return 0;
     const editor = lines(editorText);
     const returned = lines(returnedContent);
-    // Skip the editor's own header: import lines and the blank lines around them.
-    let skipped = 0;
-    while (skipped < editor.length && (/^\s*import\b/.test(editor[skipped]) || (editor[skipped].trim() === "" && skipped < editor.length - 1))) skipped++;
-    const body = editor.slice(skipped);
-    if (!body.length || body.every((l) => l.trim() === "")) return 0;
-    // Find the body's first non-blank line in the returned content, then check
-    // the lines after it agree; take the first position that does.
-    const firstIndex = body.findIndex((l) => l.trim() !== "");
-    const first = body[firstIndex];
-    for (let i = 0; i < returned.length; i++) {
-        if (returned[i] !== first) continue;
-        let ok = true;
-        for (let j = firstIndex; j < body.length && i + j - firstIndex < returned.length; j++) {
-            if (returned[i + j - firstIndex] !== body[j]) { ok = false; break; }
-        }
-        if (ok) return i - firstIndex - skipped;
+    // The worker may replace imports and discard leading line comments when it applies the environment header.
+    const header = /^\s*(?:(?:(?:public|private)\s+)?import\b|module\s*$|--)/;
+    const start = editor.findIndex(line => line.trim() && !header.test(line));
+    if (start === -1) return 0;
+    let end = editor.length;
+    while (!editor[end - 1].trim()) end--;
+    const body = editor.slice(start, end);
+    // Imported modules come first. Match the whole active file, searching from the end.
+    for (let i = returned.length - body.length; i >= 0; i--) {
+        if (body.every((line, j) => returned[i + j] === line)) return i - start;
     }
     return 0;
 }
@@ -81,7 +75,7 @@ export function toEditor(message, offset, lineCount) {
 // error:" and friends ending in "(no goals)" when nothing follows the colon.
 export function summary(text) {
     const lines = String(text ?? "").split("\n");
-    const first = lines[0] ?? "";
+    const first = lines[0];
     const rest = lines.slice(1).some((l) => l.trim());
     return /:\s*$/.test(first) && !rest ? first.replace(/:\s*$/, " (no goals)") : first;
 }

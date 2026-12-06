@@ -35,6 +35,23 @@ function cleanDocstring(text) {
     return [body[0], ...body.slice(1).map((l) => l.slice(indent))].join("\n").trim();
 }
 
+// The compiled worker can report the opening doc comment as the declaration's first line.
+function leadingDoc(doc) {
+    const declaration = doc.declaration;
+    if (!declaration?.startsWith("/--")) return null;
+    let depth = 0;
+    for (const marker of declaration.matchAll(/\/-|-\//g)) {
+        if (marker[0] === "/-") depth++;
+        else if (--depth === 0) {
+            const end = marker.index + 2;
+            const signature = doc.signature ? declaration.indexOf(doc.signature, end) : -1;
+            const lines = signature < 0 ? 0 : declaration.slice(0, signature).split("\n").length - 1;
+            return { lines, text: cleanDocstring(declaration.slice(3, end)) };
+        }
+    }
+    return null;
+}
+
 // proved | sorry | error, from the extract_decls document and the messages.
 export function declarationStatus(doc) {
     const errors = doc.declaration_messages?.errors?.length ?? 0;
@@ -45,17 +62,27 @@ export function declarationStatus(doc) {
 
 // Build the snapshot's declarations for one file from the tool responses.
 // `decls` is the extract_decls response, `check` the check response (may be null).
-export function declarationsFromResponses(file, source, decls, check) {
+export function declarationsFromResponses(file, source, decls, check, expanded) {
     const out = [];
+    const sourceLines = String(source ?? "").split(/\r\n?|\n/);
     const documents = decls?.documents && typeof decls.documents === "object" ? decls.documents : {};
-    const offset = lineOffset(source, decls?.content);
+    // Lean may prepend the environment header after the local imports were expanded.
+    const requestSource = expanded?.content ?? source;
+    const expansionOffset = expanded?.lineOffset ?? 0;
+    const offset = expansionOffset + lineOffset(requestSource, decls?.content);
     // Messages from check, per declaration, by line ranges.
-    const checkMessages = check ? flatten(check.lean_messages, "lean").map((m) => ({ ...m, line: m.line == null ? null : m.line - lineOffset(source, check.content) })) : [];
+    const checkOffset = expansionOffset + lineOffset(requestSource, check?.content);
+    const checkMessages = check ? flatten(check.lean_messages, "lean").map((m) => ({ ...m, line: m.line == null ? null : m.line - checkOffset })) : [];
     const axiomWarnings = check ? flatten(check.tool_messages, "tool").filter((m) => /axiom/i.test(m.text)) : [];
     for (const [name, doc] of Object.entries(documents)) {
         const line = doc.line_pos != null ? doc.line_pos - offset : null;
-        const endLine = doc.end_line_pos != null ? doc.end_line_pos - offset : line;
-        const own = checkMessages.filter((m) => m.line != null && line != null && m.line >= line && m.line <= (endLine ?? line));
+        // Each dependency has its own analysis and must appear only under its original file.
+        if (expanded?.firstBodyLine && (line == null || line < expanded.firstBodyLine)) continue;
+        const comment = leadingDoc(doc);
+        const startsAtDoc = comment && line != null && sourceLines[line - 1]?.trimStart().startsWith("/--");
+        const signatureLine = startsAtDoc ? line + comment.lines : line;
+        const endLine = doc.end_line_pos != null ? doc.end_line_pos - offset : signatureLine;
+        const own = checkMessages.filter((m) => m.line != null && line != null && m.line >= line && m.line <= endLine);
         const errors = (doc.declaration_messages?.errors?.length ?? 0) + (doc.theorem_messages?.errors?.length ?? 0) || own.filter((m) => m.severity === "error").length;
         const warnings = (doc.declaration_messages?.warnings?.length ?? 0) + (doc.theorem_messages?.warnings?.length ?? 0) || own.filter((m) => m.severity === "warning").length;
         const axioms = axiomWarnings.find((m) => m.text.includes(`'${name}'`))?.text ?? null;
@@ -64,13 +91,13 @@ export function declarationsFromResponses(file, source, decls, check) {
             kind: doc.kind ?? "def",
             file: file.name,
             file_id: file.id,
-            line,
+            line: signatureLine,
             end_line: endLine,
             signature: doc.signature ?? "",
             type: doc.type ?? "",
             declaration: doc.declaration ?? "",
             is_sorry: !!doc.is_sorry,
-            docstring: line != null ? docstringBefore(source, line) : "",
+            docstring: comment?.text ?? (line != null ? docstringBefore(source, line) : ""),
             local_type_dependencies: doc.local_type_dependencies ?? [],
             local_value_dependencies: doc.local_value_dependencies ?? [],
             errors,
@@ -170,16 +197,18 @@ export function layoutGraph(declarations, { nodeWidth = 160, nodeHeight = 28, ga
     for (const d of declarations) depth(d.name);
     const layers = [];
     for (const d of declarations) {
-        const l = layer.get(d.name) ?? 0;
+        const l = layer.get(d.name);
         (layers[l] ??= []).push(d.name);
     }
     const pos = new Map();
+    // Nodes above layer zero have dependencies. A back edge can point to a node we have yet to place.
+    function dependencyCenter(name) {
+        const dependencies = deps.get(name);
+        return dependencies.reduce((total, dep) => total + (pos.get(dep)?.x ?? 0), 0) / dependencies.length;
+    }
     layers.forEach((row, li) => {
         if (li > 0) {
-            row.sort((a, b) => {
-                const mean = (n) => { const xs = deps.get(n).map((x) => pos.get(x)?.x ?? 0); return xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : 0; };
-                return mean(a) - mean(b) || a.localeCompare(b);
-            });
+            row.sort((a, b) => dependencyCenter(a) - dependencyCenter(b) || a.localeCompare(b));
         } else row.sort((a, b) => a.localeCompare(b));
         row.forEach((name, i) => pos.set(name, { x: i * (nodeWidth + gapX), y: li * (nodeHeight + gapY), layer: li }));
     });

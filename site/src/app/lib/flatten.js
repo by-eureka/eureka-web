@@ -16,7 +16,7 @@ function split(text) {
         if (m) imports.push(m[1]);
         else if (lines[i].trim() !== "" && !/^\s*--/.test(lines[i]) && !/^\s*module\s*$/.test(lines[i])) break;
     }
-    return { imports, body: lines.slice(i).join("\n") };
+    return { imports, body: lines.slice(i).join("\n"), firstBodyLine: i + 1 };
 }
 
 // Keep the file's own body intact so Lean diagnostics still point into the editor.
@@ -52,5 +52,9 @@ export function flattenImports(text, modules, ownModule) {
     if (problem) return { content: text, inlined: [], problem };
     const head = [...external].map((m) => `import ${m}`).join("\n");
     const deps = order.map(([name, body]) => `-- ── ${name} (from the project) ──\n${body.trim()}\n`).join("\n");
-    return { content: `${head}\n\n${deps}\n${own.body}`, inlined: order.map(([name]) => name) };
+    const prefix = `${head}\n\n${deps}\n`;
+    return {
+        content: prefix + own.body, inlined: order.map(([name]) => name),
+        firstBodyLine: own.firstBodyLine, lineOffset: prefix.split("\n").length - own.firstBodyLine,
+    };
 }

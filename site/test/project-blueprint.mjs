@@ -17,17 +17,18 @@ export async function checkProjectBlueprint(page, origin, environment) {
     const init = await page.request.post(repository + "/init", { headers, data: {} });
     assert.equal(init.status(), 200);
     let { head } = await init.json();
-    async function saveAndAnalyze(proof, alreadyAnalyzed) {
-        const declarations = ["theorem helper : True := True.intro"];
-        if (proof) declarations.push("theorem result : True := by\n  " + proof);
-        const source = ["namespace Snapshot", ...declarations, "end Snapshot"].join("\n\n");
+    const helperSource = "namespace Snapshot\n\n/-- A proved building block. -/\ntheorem helper : True := True.intro\n\nend Snapshot";
+    async function saveAndAnalyze(proof, alreadyAnalyzed, helper = helperSource) {
+        const header = "-- Application module\nimport Lib.Helper\n";
+        const source = proof ? [header, "namespace Snapshot", "/-- The result shown in the blueprint. -/\ntheorem result : True := by\n  " + proof,
+            "end Snapshot"].join("\n\n") : header;
         const saved = await page.request.post(repository + "/commit", { headers, data: {
-            base: head, message: "Update the proof", changes: [{ path: "Main.lean", content: source }],
+            base: head, message: "Update the proof", changes: [{ path: "Main.lean", content: source }, { path: "Lib/Helper.lean", content: helper }],
         } });
         assert.equal(saved.status(), 200);
         head = (await saved.json()).head;
         await page.goto(origin + "/app/projects/" + pid);
-        await page.getByRole("tab", { name: "Files · 1" }).waitFor();
+        await page.getByRole("tab", { name: "Files · 2" }).waitFor();
         const inserted = page.waitForResponse(r => r.request().method() === "POST" &&
             new URL(r.url()).pathname === "/rest/v1/engine_project_snapshots");
         await page.getByRole("button", { name: alreadyAnalyzed ? "Analyze again" : "Analyze now", exact: true }).first().click();
@@ -44,6 +45,11 @@ export async function checkProjectBlueprint(page, origin, environment) {
     assert.equal(unfinished.declarations.find(d => d.name === "Snapshot.result").status, "sorry");
     const complete = await saveAndAnalyze("exact helper", true);
     assert.equal(complete.summary.proved, 2);
+    assert.deepEqual(complete.summary.problems, []);
+    assert.deepEqual(complete.declarations.map(d => [d.name, d.file, d.line, d.docstring]).sort(), [
+        ["Snapshot.helper", "Lib/Helper.lean", 4, "A proved building block."],
+        ["Snapshot.result", "Main.lean", 8, "The result shown in the blueprint."],
+    ]);
     assert.deepEqual(complete.declarations.find(d => d.name === "Snapshot.result").local_value_dependencies, ["Snapshot.helper"]);
 
     await page.reload();
@@ -98,5 +104,10 @@ export async function checkProjectBlueprint(page, origin, environment) {
     const markdown = await exported("Blueprint .md");
     assert.ok(markdown.includes("2 proved") && markdown.includes("## Main.lean"));
     assert.ok(markdown.includes("Depends on: `Snapshot.helper`"));
-    console.log("Passed three Git revisions through compiled Lean, saved snapshots, graph navigation, out-of-order comparisons and exports");
+    const cycle = await saveAndAnalyze("exact helper", true, "import Main\n\n" + helperSource);
+    assert.deepEqual(cycle.declarations, []);
+    assert.deepEqual(cycle.summary.problems.map(p => p.file).sort(), ["Lib/Helper.lean", "Main.lean"]);
+    await page.getByText("2 analysis problems", { exact: true }).click();
+    await page.getByText(/Circular project import: Main → Lib.Helper → Main\./).waitFor();
+    console.log("Passed two-module Git revisions through compiled Lean, saved snapshot locations, graph navigation, comparisons, exports and a circular import");
 }

@@ -402,7 +402,16 @@
                         <div><dt class="text-rose-300">errors</dt><dd class="font-mono text-base text-white">{summary.errors}</dd></div>
                         <div><dt class="text-sky-300">claimed</dt><dd class="font-mono text-base text-white">{claimsByDecl.size}</dd></div>
                     </dl>
-                    {#if summary.problems?.length}<p class="mt-3 text-xs text-amber-300">{summary.problems.length} file(s) could not be fully analysed: {summary.problems.map((p) => `${p.file} (${p.step})`).join(", ")}.</p>{/if}
+                    {#if summary.problems?.length}
+                        <details class="mt-3 text-xs text-amber-300">
+                            <summary class={focus}>{plural(summary.problems.length, "analysis problem")}</summary>
+                            <ul class="mt-1.5 space-y-1">
+                                {#each summary.problems as problem}
+                                    <li><span class="font-mono">{problem.file}</span> ({problem.step}){#if problem.message} · {problem.message}{/if}</li>
+                                {/each}
+                            </ul>
+                        </details>
+                    {/if}
                 </div>
                 <div class="{card} p-4">
                     <h2 class="text-sm font-semibold text-white">People</h2>

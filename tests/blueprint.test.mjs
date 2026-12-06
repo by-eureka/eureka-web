@@ -16,6 +16,27 @@ test("docstrings belong to the adjacent declaration across attributes and line e
     assert.equal(docstringBefore("stray closing marker -/\ndef b := 2", 2), "");
 });
 
+test("compiled declaration ranges can start at the doc comment or at the signature", () => {
+    const signature = "theorem a : True";
+    const declaration = "/-- Read ‘theorem a : True’ here.\n    Also /- nested -/ text. -/\n@[simp]\n" + signature + " := trivial";
+    const source = "-- introduction\n" + declaration;
+    function read(doc, input = source) {
+        return declarationsFromResponses({ name: "Main.lean" }, input, { documents: { a: doc } }, null)[0];
+    }
+    for (const start of [2, 5]) {
+        const d = read({ declaration, signature, line_pos: start, end_line_pos: 5 });
+        assert.equal(d.line, 5);
+        assert.equal(d.end_line, 5);
+        assert.equal(d.docstring, "Read ‘theorem a : True’ here.\nAlso /- nested -/ text.");
+    }
+    assert.equal(read({ declaration, line_pos: 2 }).line, 2);
+    assert.equal(read({ declaration, signature, line_pos: 2 }).end_line, 5);
+    assert.equal(read({ declaration, signature: "missing", line_pos: 2 }).line, 2);
+    assert.equal(read({ declaration, signature }).line, null);
+    assert.equal(read({ declaration, line_pos: 8 }, null).line, 8);
+    assert.equal(read({ declaration: "/-- unfinished", line_pos: 2 }).docstring, "");
+});
+
 test("compiler reports become ordered source declarations with the right diagnostics and axiom owner", () => {
     const source = "/-- First. -/\nlemma first : True := by\n  sorry\n\ndef second := 2";
     const file = { name: "Proof.lean", id: "proof" };
@@ -103,6 +124,15 @@ test("cyclic declaration dependencies still produce finite drawable coordinates"
     const empty = layoutGraph([]);
     assert.deepEqual(empty.nodes, []);
     assert.ok(empty.height >= 0);
+    const sharedLayer = layoutGraph([
+        { name: "a", local_value_dependencies: ["b"] }, { name: "b", local_value_dependencies: ["c"] },
+        { name: "c", local_value_dependencies: ["a", "root"] }, { name: "peer", local_value_dependencies: ["root"] },
+        { name: "root" },
+    ]);
+    const positions = new Map(sharedLayer.nodes.map(node => [node.name, node]));
+    assert.equal(positions.get("peer").layer, positions.get("c").layer);
+    assert.ok(positions.get("peer").x > positions.get("c").x);
+    assert.ok(sharedLayer.edges.some(edge => edge.from === "a" && edge.to === "c"));
 });
 
 test("snapshot comparisons distinguish status changes and same-named declarations in separate files", () => {

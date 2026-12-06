@@ -28,6 +28,8 @@ Open a project and choose **Analyze now** to save its declarations and proof sta
 
 Choose **Graph** to follow a declaration to the proofs that use it. **Blueprint .md** exports the current declarations and dependencies. **Snapshot .json** includes their saved source locations and diagnostics.
 
+Local imports use the saved Lean files in the project. If a file could not be analysed, expand **analysis problems** under **Theorems** to see the file and the reason.
+
 ## Submit a prover job
 
 1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.

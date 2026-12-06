@@ -295,6 +295,18 @@ test("a project without declarations shows an empty graph", async () => {
     await expect.element(page.getByText("Nothing to draw yet.", { exact: true })).toBeVisible();
 });
 
+test("the snapshot lists the import chain and earlier checks that recorded only a file and step", async () => {
+    latestSnapshot.mockResolvedValue({ ...snapshot, summary: { ...snapshot.summary, problems: [
+        { file: "Main.lean", step: "imports", message: "Circular project import: Main → Lib.Helper → Main." },
+        { file: "Legacy.lean", step: "check" },
+    ] } });
+    show();
+    await page.getByText("2 analysis problems", { exact: true }).click();
+    const progress = page.getByRole("region", { name: "Progress" });
+    await expect.element(progress.getByText(/Circular project import/)).toBeVisible();
+    expect(progress.getByRole("listitem").filter({ hasText: "Legacy.lean" }).element().textContent.trim()).toBe("Legacy.lean (check)");
+});
+
 test("a file event refreshes the project files and activity of the currently subscribed project", async () => {
     show(); await tab(/^Files/).click();
     const callback = subscribeProject.mock.calls[0][1];

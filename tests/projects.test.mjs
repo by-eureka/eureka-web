@@ -208,6 +208,47 @@ test("analysis records the checked revision, progress and newly proved declarati
     ]);
 });
 
+test("snapshot analysis resolves local imports and attributes declarations and messages to their original files", async t => {
+    const helper = { id: "lib", name: "Lib/Helper.lean", content: "theorem helper : True := True.intro" };
+    const main = { id: "main", name: "Main.lean", content: "-- application\r\npublic import Lib.Helper\r\n\r\n/-- The application. -/\r\ntheorem answer : True := helper" };
+    const cycle = { id: "cycle", name: "Cycle.lean", content: "import Cycle\nexample : True := trivial" };
+    const headersOnly = { id: "imports", name: "Imports.lean", content: "import Lib.Helper\n" };
+    const calls = transport(t, ({ path, method, body }) => {
+        if (path.startsWith("/api/")) {
+            const content = "import Init\n" + body.content.replaceAll("\r\n", "\n");
+            const documents = {};
+            for (const [index, line] of content.split("\n").entries()) {
+                if (line.startsWith("theorem ")) {
+                    const name = line.split(" ")[1];
+                    documents[name] = { kind: "theorem", line_pos: index + 1, end_line_pos: index + 1,
+                        local_value_dependencies: name === "answer" ? ["helper"] : [] };
+                }
+            }
+            if (path.endsWith("/extract_decls")) return Response.json({ content, documents });
+            const line = documents.answer?.line_pos;
+            return Response.json({ content, lean_messages: { warnings: line ? [`-:${line}:0: warning: unused in proof`] : [] } });
+        }
+        if (path.endsWith("/engine_project_snapshots")) return Response.json(method === "GET" ? [] : { ...body, id: "blueprint" });
+        if (method === "PATCH") return Response.json(project);
+        return new Response(null, { status: 204 });
+    });
+    const result = await p.analyzeProject(project, [main, helper, cycle, headersOnly], "core");
+    const toolCalls = calls.filter(c => c.path.startsWith("/api/"));
+    assert.equal(toolCalls.length, 6);
+    for (const call of toolCalls.slice(0, 2)) {
+        assert.ok(call.body.content.includes(helper.content));
+        assert.ok(!call.body.content.includes("import Lib.Helper"));
+    }
+    assert.deepEqual(result.declarations.map(d => [d.name, d.file_id, d.line, d.end_line, d.warnings]), [
+        ["answer", "main", 5, 5, 1], ["helper", "lib", 1, 1, 0],
+    ]);
+    assert.equal(result.declarations[0].docstring, "The application.");
+    assert.deepEqual(result.declarations[0].local_value_dependencies, ["helper"]);
+    assert.equal(result.summary.theorems, 2);
+    assert.equal(result.summary.by_file["Imports.lean"].declarations, 0);
+    assert.deepEqual(result.summary.problems, [{ file: "Cycle.lean", step: "imports", message: "Circular project import: Cycle → Cycle." }]);
+});
+
 test("analysis preserves per-file engine failures and propagates snapshot storage failures", async t => {
     let writable = true;
     const files = ["Bad.lean", "Offline.lean"].map(name => ({ id: name, name, content: name }));

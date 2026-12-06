@@ -5,6 +5,7 @@
 import { db } from "../../lib/supabase.js";
 import { runTool, fatal } from "../../lib/engine.js";
 import { declarationsFromResponses, summarize, diffSnapshots } from "../lib/blueprint.js";
+import { flattenImports, moduleOfPath } from "../lib/flatten.js";
 import { logEvent } from "./collab.js";
 import { repoFiles, repoInit, repoCommit, repoFile, asFile, isLean } from "./repo.js";
 
@@ -173,15 +174,22 @@ export async function analyzeProject(project, files, environment, onProgress, { 
     signal?.throwIfAborted();
     const declarations = [];
     const problems = [];
+    const modules = new Map(files.filter(f => isLean(f.name)).map(f => [moduleOfPath(f.name), f.content]));
     for (let i = 0; i < files.length; i++) {
         const file = files[i];
         onProgress?.({ index: i, total: files.length, file: file.name, step: "extract_decls" });
-        const decls = await runTool("extract_decls", { content: file.content, environment }, { signal });
+        const expanded = flattenImports(file.content, modules, moduleOfPath(file.name));
+        if (expanded.problem) {
+            problems.push({ file: file.name, step: "imports", message: expanded.problem });
+            continue;
+        }
+        const body = { content: expanded.content, environment };
+        const decls = await runTool("extract_decls", body, { signal });
         const fatalDecls = fatal(decls);
         onProgress?.({ index: i, total: files.length, file: file.name, step: "check" });
         let check = null;
         try {
-            check = await runTool("check", { content: file.content, environment }, { signal });
+            check = await runTool("check", body, { signal });
             const failure = fatal(check);
             if (failure) { problems.push({ file: file.name, step: "check", message: failure.message }); check = null; }
         } catch (error) {
@@ -189,7 +197,7 @@ export async function analyzeProject(project, files, environment, onProgress, { 
             problems.push({ file: file.name, step: "check", message: error.message });
         }
         if (fatalDecls) { problems.push({ file: file.name, step: "extract_decls", message: fatalDecls.message }); continue; }
-        declarations.push(...declarationsFromResponses(file, file.content, decls, check));
+        declarations.push(...declarationsFromResponses(file, file.content, decls, check, expanded));
     }
     const summary = summarize(declarations, files, environment);
     summary.problems = problems;
