@@ -6,14 +6,18 @@ import { checkProjectCreation } from "./project-creation.mjs";
 export async function checkStarterProject(page, origin) {
     await page.goto(origin + "/app/");
     const welcome = page.getByRole("region", { name: "Start your first project" });
-    const committed = page.waitForResponse(r => r.request().method() === "POST" && /^\/repo\/[\da-f-]+\/commit$/.test(new URL(r.url()).pathname));
+    // Capture the real Git reply before the workbench navigates and Chromium releases its body.
+    let head, project;
+    await page.route(/\/repo\/[\da-f-]+\/commit$/, async route => {
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        ({ head } = await response.json());
+        project = new URL(response.url()).pathname.split("/")[2];
+        await route.fulfill({ response });
+    }, { times: 1 });
     await welcome.getByRole("button", { name: /Try a small example/ }).click();
-    const response = await committed;
-    assert.equal(response.status(), 200);
-    const { head } = await response.json();
+    await page.waitForURL(url => Boolean(project) && url.searchParams.get("project") === project && url.searchParams.get("eureka") === "1");
     assert.match(head, /^[a-f0-9]{40}$/);
-    const project = new URL(response.url()).pathname.split("/")[2];
-    await page.waitForURL(url => url.searchParams.get("project") === project && url.searchParams.get("eureka") === "1");
     const snapshot = await reloadProjectFiles(page, "/repo/" + project);
     assert.equal(snapshot.head, head);
     const files = Object.fromEntries(snapshot.files.map(f => [f.path, f.content]));
