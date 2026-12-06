@@ -13,8 +13,8 @@
     import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
     import { auth, toast, prefs, catalog, loadCatalog, handoff } from "../lib/stores.svelte.js";
-    import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addProjectFiles, removeProjectFile } from "../data/projects.js";
-    import { listFileNames, createFile } from "../data/files.js";
+    import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addSelectedFiles, createAttachedFile, createProjectFile, removeProjectFile } from "../data/projects.js";
+    import { listFileNames, deleteFile } from "../data/files.js";
     import { listMembers, inviteMember, setMemberRole, removeMember, roleOf, listNotes, addNote, setNoteStatus, deleteNote, listEvents, subscribeProject, me, myEmail } from "../data/collab.js";
     import { dependents as dependentsOf, blueprintMarkdown, diffSnapshots } from "../lib/blueprint.js";
     import { href, navigate } from "../lib/router.js";
@@ -229,31 +229,46 @@
         }
     }
     async function addChosen() {
-        if (!adding?.chosen.size) return;
+        const dialog = adding, target = project;
+        if (!dialog?.chosen.size || dialog.saving) return;
+        dialog.saving = true;
         try {
-            await addProjectFiles(project.id, [...adding.chosen], new Map(adding.files.map((f) => [f.id, f.name])));
-            files = await projectFiles(project.id); events = await listEvents(project.id);
-            toast(`Added ${adding.chosen.size} file${adding.chosen.size === 1 ? "" : "s"}; analyse again to include them.`, { tone: "emerald" });
-            adding = null;
+            const selected = dialog.files.filter(f => dialog.chosen.has(f.id));
+            await addSelectedFiles(target, selected);
+            const [updatedFiles, updatedEvents] = await Promise.all([projectFiles(target.id), listEvents(target.id)]);
+            if (project?.id === target.id) { files = updatedFiles; events = updatedEvents; }
+            toast(`Added ${selected.length} file${selected.length === 1 ? "" : "s"} to ${target.name}.`, { tone: "emerald" });
+            if (adding === dialog) adding = null;
         } catch (e) { toast(e.message, { tone: "rose" }); }
+        finally { dialog.saving = false; }
     }
     async function createInProject(event) {
         event?.preventDefault();
-        const name = adding?.newName.trim();
-        if (!name) return;
+        const dialog = adding, target = project;
+        const name = dialog?.newName.trim();
+        if (!name || dialog.saving) return;
+        dialog.saving = true;
         try {
-            const env = project.environment && catalog.environments?.some((e) => e.name === project.environment) ? project.environment : prefs.environment;
+            const env = target.environment && catalog.environments?.some((e) => e.name === target.environment) ? target.environment : prefs.environment;
             const header = catalog.environments?.find((e) => e.name === env)?.imports ?? "import Mathlib";
-            const f = await createFile({ name: name.endsWith(".lean") ? name : `${name}.lean`, content: `${header}\n\n`, environment: env });
-            await addProjectFiles(project.id, [f.id], new Map([[f.id, f.name]]));
-            adding = null;
-            navigate(href("file", { id: f.id }) + `?project=${project.id}`);
+            const path = name.endsWith(".lean") ? name : `${name}.lean`;
+            const content = `${header}\n\n`;
+            const f = target.repo_ready ? await createProjectFile(target.id, path, content)
+                : await createAttachedFile(target.id, { name: path, content, environment: env });
+            if (adding === dialog) { adding = null; navigate(href("file", { id: f.id }) + `?project=${target.id}`); }
         } catch (e) { toast(e.message, { tone: "rose" }); }
+        finally { dialog.saving = false; }
     }
     async function detach(f) {
-        if (!confirm(`Remove ${f.name} from the project? The file itself stays in its owner's files.`)) return;
-        try { await removeProjectFile(project.id, f.id, f.name); files = files.filter((x) => x.id !== f.id); events = await listEvents(project.id); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const id = project.id;
+        const detail = f.repo ? "Earlier versions remain in the project history." : "The file itself stays in its owner's files.";
+        if (!confirm(`Remove ${f.name} from the project? ${detail}`)) return;
+        try {
+            if (f.repo) await deleteFile(f.id, f.repo.head);
+            else await removeProjectFile(id, f.id, f.name);
+            const updatedEvents = await listEvents(id);
+            if (project?.id === id) { files = files.filter(x => x.id !== f.id); events = updatedEvents; }
+        } catch (e) { toast(e.message, { tone: "rose" }); }
     }
     function statusOf(fileName) {
         const c = summary?.by_file?.[fileName];
@@ -597,8 +612,8 @@
     <Modal title="Add a file to {project?.name}" onclose={() => (adding = null)}>
         <form onsubmit={createInProject} class="rounded-md border border-white/10 p-3">
             <label for="new-project-file" class="block text-sm font-medium text-zinc-200">New file in this project</label>
-            <p class="mt-0.5 text-xs text-zinc-500">Created in your files with the environment's default header, attached here, and opened in the workbench.</p>
-            <div class="mt-2 flex gap-2"><input id="new-project-file" type="text" bind:value={adding.newName} placeholder="Basic/Defs.lean" class="{inputClass} font-mono" /><button type="submit" disabled={!adding.newName.trim()} class={primary}>Create</button></div>
+            <p class="mt-0.5 text-xs text-zinc-500">{project.repo_ready ? "Saved to the project repository" : "Saved to your files and attached here"} with the environment's default header, then opened in the workbench.</p>
+            <div class="mt-2 flex gap-2"><input id="new-project-file" type="text" bind:value={adding.newName} placeholder="Basic/Defs.lean" class="{inputClass} font-mono" /><button type="submit" disabled={adding.saving || !adding.newName.trim()} class={primary}>Create</button></div>
         </form>
         <div class="mt-4">
             <div class="flex items-center justify-between"><p class="text-sm font-medium text-zinc-200">From your saved files</p><input type="search" bind:value={adding.q} placeholder="Filter" class="{inputClass} w-40" aria-label="Filter files" /></div>
@@ -614,7 +629,7 @@
                         {/each}
                     </ul>
                 {/if}
-                <div class="mt-3 flex justify-end gap-2"><button type="button" onclick={() => (adding = null)} class={btn}>Cancel</button><button type="button" onclick={addChosen} disabled={!adding.chosen.size} class={primary}>Add {adding.chosen.size || ""} file{adding.chosen.size === 1 ? "" : "s"}</button></div>
+                <div class="mt-3 flex justify-end gap-2"><button type="button" onclick={() => (adding = null)} class={btn}>Cancel</button><button type="button" onclick={addChosen} disabled={adding.saving || !adding.chosen.size} class={primary}>Add {adding.chosen.size || ""} file{adding.chosen.size === 1 ? "" : "s"}</button></div>
             {/if}
         </div>
     </Modal>

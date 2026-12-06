@@ -24,7 +24,7 @@ WEB = Path(__file__).resolve().parents[2]
 SITE = WEB / "site"
 SCHEMAS = ("schema", "schema-byok", "schema-live", "schema-workflows", "schema-models", "schema-engine",
            "schema-workbench", "schema-projects", "schema-collaboration", "schema-repos", "schema-tapis",
-           "schema-job-usage", "schema-lockdown")
+           "schema-job-usage", "schema-project-file-edits", "schema-lockdown")
 
 
 def ports(count):

@@ -199,6 +199,7 @@ async function checkFileHistorySave(page, repo, base, original) {
     assert.equal((await fromGit.json()).content, otherDraft);
     console.log("Passed file history readback, subsequent save and same-file Git conflict with an intact draft");
     await checkProjectFileNames(page, repo, pid, authorization);
+    await checkProjectPageFiles(page, repo, pid, authorization);
 }
 
 async function checkProjectFileNames(page, repo, pid, authorization) {
@@ -249,4 +250,161 @@ async function checkProjectFileNames(page, repo, pid, authorization) {
     const after = Object.fromEntries((await snapshot()).files.map(f => [f.path, f.content]));
     assert.deepEqual(after, { "Main.lean": saved["Main.lean"], "Renamed.lean": draft });
     console.log("Passed signed-in filename collisions, draft recovery after rename and saving at the renamed Git revision");
+}
+
+async function checkProjectPageFiles(page, repo, pid, authorization) {
+    const origin = new URL(repo).origin;
+    const projectUrl = origin + "/app/projects/" + pid;
+    const filesTab = page.getByRole("tab", { name: /^Files ·/ });
+    const add = page.getByRole("button", { name: "Add file", exact: true }).first();
+    const dialog = page.getByRole("dialog");
+    const headers = { authorization };
+    const snapshot = async () => (await page.request.get(repo + "/files", { headers })).json();
+    const before = await snapshot();
+    await page.goto(projectUrl);
+    await filesTab.click();
+    const pickerRequest = page.waitForRequest(r => new URL(r.url()).pathname === "/rest/v1/engine_files");
+    await add.click();
+    const read = await pickerRequest;
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    const rest = new URL(read.url());
+    assert.equal(rest.hostname, "127.0.0.1");
+    const tableUrl = rest.origin + rest.pathname;
+    const apiHeaders = { authorization, apikey: await read.headerValue("apikey"), Prefer: "return=representation" };
+    const samples = [{ name: "Imported.lean", content: "theorem imported : True := by trivial" },
+        { name: "Main.lean", content: "-- name collision" }, { name: "FromExplorer.lean", content: "#check Nat" }];
+    const fixture = await page.request.post(tableUrl, { headers: apiHeaders, data: samples });
+    assert.equal(fixture.status(), 201);
+    const records = await fixture.json();
+    const select = name => dialog.locator("label").filter({ has: page.getByText(name, { exact: true }) }).getByRole("checkbox");
+    await add.click();
+    await select("Imported.lean").check(); await select("Main.lean").check();
+    const commit = () => page.waitForResponse(r => r.url() === repo + "/commit" && r.request().method() === "POST", { timeout: 8000 });
+    const collision = commit();
+    await dialog.getByRole("button", { name: "Add 2 files" }).click();
+    assert.equal((await collision).status(), 409);
+    assert.equal((await snapshot()).head, before.head);
+    await select("Main.lean").uncheck();
+    const accepted = commit();
+    await dialog.getByRole("button", { name: "Add 1 file" }).click();
+    assert.equal((await accepted).status(), 200);
+    await dialog.waitFor({ state: "hidden" });
+
+    await add.click();
+    await dialog.getByLabel("New file in this project").fill("More/New");
+    const created = commit();
+    await dialog.getByRole("button", { name: "Create", exact: true }).click();
+    assert.equal((await created).status(), 200);
+    await page.getByRole("tab", { name: "More/New.lean", exact: true }).waitFor();
+    const explorer = page.getByRole("navigation", { name: "Explorer" });
+    await explorer.getByRole("button", { name: "Actions for FromExplorer.lean", exact: true }).click();
+    const copied = commit();
+    await page.getByRole("menuitem", { name: "Proof pair", exact: true }).click();
+    assert.equal((await copied).status(), 200);
+    await checkExplorerSelection(page, repo, explorer);
+
+    await page.goto(projectUrl);
+    await filesTab.click();
+    for (const name of ["Imported.lean", "More/New.lean", "FromExplorer.lean"]) {
+        await page.getByRole("link", { name, exact: true }).waitFor();
+    }
+    const imported = page.getByRole("listitem").filter({ has: page.getByRole("link", { name: "Imported.lean", exact: true }) });
+    page.once("dialog", prompt => prompt.accept());
+    const removed = commit();
+    await imported.getByRole("button", { name: "Remove from project" }).click();
+    assert.equal((await removed).status(), 200);
+    const after = Object.fromEntries((await snapshot()).files.map(f => [f.path, f.content]));
+    assert.equal(after["FromExplorer.lean"], samples[2].content);
+    assert.equal(after["Imported.lean"], undefined);
+    for (const file of before.files) assert.equal(after[file.path], file.content);
+    const original = await page.request.get(tableUrl + "?id=eq." + records[0].id, { headers: apiHeaders });
+    assert.equal((await original.json())[0].content, samples[0].content);
+    console.log("Passed atomic Git imports, file creation and removal on the project page and copying from the Explorer");
+    await checkSavedFileProject(page, origin, rest.origin, apiHeaders, records, pid);
+}
+
+async function checkExplorerSelection(page, repo, explorer) {
+    const slow = Promise.withResolvers(), release = Promise.withResolvers();
+    const pattern = repo + "/file?**";
+    const listener = async route => {
+        if (new URL(route.request().url()).searchParams.get("path") !== "Imported.lean") return route.continue();
+        const response = await route.fetch();
+        slow.resolve();
+        await release.promise;
+        await route.fulfill({ response });
+    };
+    await page.route(pattern, listener);
+    const open = name => explorer.getByRole("tree", { name: "Projects" }).getByRole("treeitem", { name, exact: true }).getByRole("button", { name, exact: true }).click();
+    try {
+        await open("Imported.lean");
+        await slow.promise;
+        await open("FromExplorer.lean");
+        await page.getByRole("tab", { name: "FromExplorer.lean", selected: true }).waitFor();
+        const finished = page.waitForResponse(r => r.url().startsWith(repo + "/file?") && new URL(r.url()).searchParams.get("path") === "Imported.lean");
+        release.resolve();
+        const response = await finished; await response.finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await page.getByRole("tab", { name: "FromExplorer.lean", selected: true }).count(), 1);
+        assert.equal(await page.getByRole("tab", { name: "Imported.lean" }).count(), 0);
+    } finally {
+        release.resolve();
+        await page.unroute(pattern, listener);
+    }
+}
+
+async function checkSavedFileProject(page, origin, database, headers, records, gitProject) {
+    const api = database + "/rest/v1";
+    const created = await page.request.post(api + "/engine_projects", { headers, data: { name: "Saved-file project" } });
+    assert.equal(created.status(), 201);
+    const [{ id }] = await created.json();
+    const edit = (entries, replace = false) => page.request.post(api + "/rpc/engine_edit_project_files", {
+        headers, data: { pid: id, entries, replace_selection: replace } });
+    const rows = async table => {
+        const response = await page.request.get(api + "/" + table + "?project_id=eq." + id +
+            (table === "engine_project_files" ? "&order=position" : "&order=id"), { headers });
+        assert.equal(response.status(), 200); return response.json();
+    };
+    const attachments = () => rows("engine_project_files");
+    const ids = records.map(f => f.id);
+    assert.ok((await edit([{ id: ids[0] }], true)).ok());
+    const changes = await Promise.all([edit([{ id: ids[1] }]), edit([{ id: ids[2] }])]);
+    assert.ok(changes.every(r => r.ok()));
+    assert.deepEqual((await attachments()).map(r => r.position), [0, 1, 2]);
+    assert.ok((await edit([{ id: ids[2] }, { id: ids[2] }, { id: ids[0] }], true)).ok());
+    const ordered = await attachments(), events = await rows("engine_project_events");
+    assert.deepEqual(ordered.map(r => [r.file_id, r.position]), [[ids[2], 0], [ids[0], 1]]);
+    // A deleted picker entry makes the entire replacement fail, including its events.
+    assert.equal((await edit([{ id: ids[1] }, { id: "00000000-0000-4000-8000-000000000000" }], true)).ok(), false);
+    assert.deepEqual(await attachments(), ordered);
+    assert.deepEqual(await rows("engine_project_events"), events);
+
+    // A Git file attached to a saved-file project becomes one personal file, even on retry.
+    await page.goto(origin + "/app/?project=" + gitProject);
+    const explorer = page.getByRole("navigation", { name: "Explorer" });
+    const source = explorer.getByRole("tree", { name: "Projects" }).getByRole("treeitem", { name: "FromExplorer.lean", exact: true });
+    for (let i = 0; i < 2; i++) {
+        await source.getByRole("button", { name: "Actions for FromExplorer.lean" }).click();
+        const saved = page.waitForResponse(r => new URL(r.url()).pathname === "/rest/v1/rpc/engine_edit_project_files");
+        await page.getByRole("menuitem", { name: "Saved-file project", exact: true }).click();
+        assert.ok((await saved).ok());
+    }
+    const copies = (await attachments()).filter(f => f.source_repo_file === "repo:" + gitProject + ":FromExplorer.lean");
+    assert.equal(copies.length, 1);
+    const copy = await page.request.get(api + "/engine_files?id=eq." + copies[0].file_id, { headers });
+    assert.equal((await copy.json())[0].content, "#check Nat");
+    await page.goto(origin + "/app/projects/" + id);
+    await page.getByRole("tab", { name: /^Files ·/ }).click();
+    await page.getByRole("button", { name: "Add file", exact: true }).first().click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("New file in this project").fill("FirstSaved");
+    const saved = page.waitForResponse(r => new URL(r.url()).pathname === "/rest/v1/rpc/engine_create_attached_file");
+    await dialog.getByRole("button", { name: "Create", exact: true }).click();
+    const savedResponse = await saved;
+    assert.ok(savedResponse.ok());
+    const newFile = await savedResponse.json();
+    await page.getByRole("tab", { name: "FirstSaved.lean", exact: true }).waitFor();
+    assert.ok((await attachments()).some(r => r.file_id === newFile.id));
+    const versions = await page.request.get(api + "/engine_file_versions?file_id=eq." + newFile.id, { headers });
+    assert.equal((await versions.json())[0].content, newFile.content);
+    console.log("Passed concurrent appends, ordered replacement, rollback, Git copy retries and initial versions for saved-file projects");
 }

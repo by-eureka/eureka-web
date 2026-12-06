@@ -4,16 +4,17 @@ import { mount, tick, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import Project from "../src/app/routes/Project.svelte";
 import { auth, catalog, prefs } from "../src/app/lib/stores.svelte.js";
-import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject } from "../src/app/data/projects.js";
-import { listFileNames } from "../src/app/data/files.js";
+import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, addSelectedFiles, createProjectFile, createAttachedFile, removeProjectFile } from "../src/app/data/projects.js";
+import { listFileNames, deleteFile } from "../src/app/data/files.js";
 import { addNote, inviteMember, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
 
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 vi.mock(import("../src/app/data/projects.js"), async original => ({ ...await original(),
-    getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn() }));
+    getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn(), addSelectedFiles: vi.fn(),
+    createProjectFile: vi.fn(), createAttachedFile: vi.fn(), removeProjectFile: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listEvents: vi.fn(), listMembers: vi.fn(),
     listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), inviteMember: vi.fn() }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), listFileNames: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), listFileNames: vi.fn(), deleteFile: vi.fn() }));
 
 const owner = { id: "owner", email: "owner@example.test" };
 const repo = id => ({ id, name: id, user_id: owner.id, environment: "lean-core" });
@@ -142,4 +143,42 @@ test("a file event refreshes the project files and activity of the currently sub
     await expect.element(tab("Files · 2")).toBeVisible();
     await tab(/^Activity/).click();
     await expect.element(page.getByRole("tabpanel").getByText(/added/i).first()).toBeVisible();
+});
+
+test("a failed import leaves the selection available for retry and updates the Files tab on success", async () => {
+    const chosen = { id: "saved", name: "Two.lean" };
+    listFileNames.mockResolvedValue([...files, chosen]);
+    addSelectedFiles.mockRejectedValueOnce(new Error("File already exists")).mockResolvedValueOnce(undefined);
+    show(); await tab(/^Files/).click(); await button("Add file").click();
+    const dialog = page.getByRole("dialog");
+    const choice = dialog.getByRole("checkbox", { name: /Two\.lean/ });
+    await choice.click(); await dialog.getByRole("button", { name: "Add 1 file" }).click();
+    await expect.element(choice).toBeChecked();
+    projectFiles.mockResolvedValue([...files, chosen]);
+    await dialog.getByRole("button", { name: "Add 1 file" }).click();
+    await expect.element(tab("Files · 2")).toBeVisible();
+    expect(addSelectedFiles.mock.calls).toEqual([[repo("Algebra"), [chosen]], [repo("Algebra"), [chosen]]]);
+});
+
+test.each([false, true])("creating and removing files uses the project's storage (Git = %s)", async git => {
+    const target = { ...repo("Algebra"), repo_ready: git };
+    const file = { ...files[0], ...(git ? { repo: { head: "commit" } } : {}) };
+    getProject.mockResolvedValue(target); projectFiles.mockResolvedValue([file]); listFileNames.mockResolvedValue([]);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    show(); await tab(/^Files/).click();
+    const remove = button("Remove from project");
+    await remove.click(); await expect.element(remove).toBeVisible();
+    await remove.click(); await expect.element(tab("Files · 0")).toBeVisible();
+    if (git) expect(deleteFile).toHaveBeenCalledWith(file.id, "commit");
+    else expect(removeProjectFile).toHaveBeenCalledWith("Algebra", file.id, file.name);
+
+    await page.getByRole("tabpanel").getByRole("button", { name: "Add file", exact: true }).last().click();
+    const create = git ? createProjectFile : createAttachedFile;
+    create.mockRejectedValueOnce(new Error("Name already exists")).mockResolvedValueOnce({ id: "new-file" });
+    const name = page.getByRole("textbox", { name: "New file in this project" });
+    await name.fill("Lib/New"); await button("Create").click(); await expect.element(name).toHaveValue("Lib/New");
+    await name.fill("Lib/Free.lean"); await button("Create").click();
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    if (git) expect(create).toHaveBeenLastCalledWith("Algebra", "Lib/Free.lean", "import Mathlib\n\n");
+    else expect(create).toHaveBeenLastCalledWith("Algebra", { name: "Lib/Free.lean", content: "import Mathlib\n\n", environment: "lean-core" });
 });

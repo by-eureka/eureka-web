@@ -71,7 +71,7 @@
             else p = await createProject({ name, description: editing.description, environment: editing.environment }, { init: false });
             const created = !editing.id;
             // The files of a project live in its repository; the picker only seeds a new one.
-            if (created) { await setProjectFiles(p.id, editing.fileIds, new Map(allFiles.map((f) => [f.id, f.name]))); await startRepository(p); }
+            if (created) { await setProjectFiles(p.id, editing.fileIds); await startRepository(p); }
             editing = null;
             await load();
             if (created) toast("Project created. Open it in the workbench to work in it.", { tone: "emerald", timeout: 6000, action: { label: "Open", run: () => navigate(`${href("workbench")}?project=${p.id}`) } });

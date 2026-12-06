@@ -5,7 +5,7 @@
     // double click pins it; "…" (or right-click) on a row opens its actions.
     // Loads its own data (data/explorer.js) and tells the parent through
     // callbacks; the parent owns the tabs.
-    import { onMount } from "svelte";
+    import { onDestroy, untrack } from "svelte";
     import Menu from "./Menu.svelte";
     import { loadExplorer, fileStatus, toTree, fuzzy } from "../data/explorer.js";
     import { href } from "../lib/router.js";
@@ -30,21 +30,42 @@
     let folders = $state(new Set(stored().folders ?? [])); // collapsed folders, "project:path"
     function persist() { try { localStorage.setItem(STORE, JSON.stringify({ sections, expanded: [...expanded], folders: [...folders] })); } catch { /* storage unavailable */ } }
 
-    export async function refresh() {
-        if (!auth.session) { data = { projects: [], files: [] }; return; }
-        loading = true;
-        try { data = await loadExplorer(); error = ""; onloaded?.(data); }
-        catch (e) { error = e.message || String(e); }
-        finally { loading = false; }
-    }
+    let request = 0;
     let loadedFor = null;
+    onDestroy(() => { request++; });
+    export async function refresh() {
+        const mine = ++request;
+        const user = auth.session?.user?.id;
+        if (!user) return;
+        const current = () => mine === request && auth.session?.user?.id === user;
+        loading = true;
+        try {
+            const next = await loadExplorer();
+            if (current()) { data = next; error = ""; onloaded?.(next); }
+        } catch (e) {
+            if (current()) error = e.message || String(e);
+        } finally {
+            if (current()) loading = false;
+        }
+    }
     $effect(() => {
         const id = auth.session?.user?.id ?? null;
         if (id === loadedFor) return;
+        const previous = loadedFor;
         loadedFor = id;
-        refresh();
+        untrack(() => {
+            request++;
+            data = { projects: [], files: [] }; error = ""; loading = false;
+            if (previous) onloaded?.(data);
+            if (id) refresh();
+        });
     });
-    $effect(() => { if (expandProject && !expanded.has(expandProject)) { expanded = new Set([...expanded, expandProject]); persist(); } });
+    $effect(() => {
+        const id = expandProject;
+        if (id) untrack(() => {
+            if (!expanded.has(id)) { expanded = new Set([...expanded, id]); persist(); }
+        });
+    });
 
     function toggleProject(id) { const s = new Set(expanded); s.has(id) ? s.delete(id) : s.add(id); expanded = s; persist(); }
     function toggleFolder(key) { const s = new Set(folders); s.has(key) ? s.delete(key) : s.add(key); folders = s; persist(); }
@@ -65,13 +86,6 @@
         const more = row.querySelector("[data-more]");
         if (more) { event.preventDefault(); more.click(); }
     }
-    let clickTimer = null;
-    function clickFile(f, project) {
-        // A single click previews; a second click within the double-click window pins.
-        if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; onopen?.(f, { preview: false, project }); return; }
-        onopen?.(f, { preview: true, project });
-        clickTimer = setTimeout(() => (clickTimer = null), 350);
-    }
 </script>
 
 {#snippet fileRow(f, project, depth)}
@@ -79,7 +93,7 @@
     {@const open = openTab(f)}
     {@const active = open?.key === activeKey}
     <li role="treeitem" aria-selected={active} aria-label={f.name} data-file-id={f.id} data-project-id={project?.id ?? ""} class="group relative" oncontextmenu={contextMenu}>
-        <button type="button" onclick={() => clickFile(f, project)} ondblclick={() => onopen?.(f, { preview: false, project })}
+        <button type="button" onclick={(event) => onopen?.(f, { preview: event.detail < 2, project })}
             class="flex h-7 w-full items-center gap-1.5 pr-7 text-left text-[13px] hover:bg-white/[0.06] {active ? 'bg-white/10 text-white' : open ? 'text-zinc-100' : 'text-zinc-400'} {focus}" style="padding-left: {10 + depth * 12}px" title="{f.name}{st ? ` · ${st.label}` : ''}">
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" class="size-3.5 shrink-0 text-zinc-500" aria-hidden="true"><path d="M4 2.5h5l3 3v8H4z"/><path d="M9 2.5v3h3"/></svg>
             <span class="min-w-0 flex-1 truncate font-mono {open?.preview ? 'italic' : ''}">{filtering ? f.name : f.name.split("/").pop()}</span>

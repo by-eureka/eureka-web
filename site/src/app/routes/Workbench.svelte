@@ -6,7 +6,7 @@
     // project and opens its first file. Requests go to the engine; the
     // gateway records them for signed-in users, and this browser tab keeps its
     // own last 50 results (stores.sessionRuns).
-    import { onMount, untrack } from "svelte";
+    import { onDestroy, onMount, untrack } from "svelte";
     import LeanEditor from "../editor/LeanEditor.svelte";
     import GoalPanel from "../components/GoalPanel.svelte";
     import Problems from "../components/Problems.svelte";
@@ -24,7 +24,7 @@
     import { flatten, lineOffset, toEditor } from "../lib/messages.js";
     import { href, navigate } from "../lib/router.js";
     import { getFile, createFile, saveFile, deleteFile, listFileNames, listVersions, forkFile, loadDraft, saveDraft, loadDrafts, saveDrafts } from "../data/files.js";
-    import { getProject, projectFiles, latestSnapshot, addProjectFiles, analyzeProject } from "../data/projects.js";
+    import { getProject, projectFiles, latestSnapshot, createAttachedFile, addSelectedFiles, analyzeProject } from "../data/projects.js";
     import { fuzzy, fileStatus as statusOf } from "../data/explorer.js";
     import { optionLabel, describeEnvironment } from "../lib/environment.js";
     import { EXAMPLES, DEFAULT_CONTENT } from "../lib/examples.js";
@@ -80,7 +80,11 @@
         t.text = text; t.file = file; t.name = fileName; t.diag = diag;
         if (editor) { t.state = editor.getState(); t.scroll = editor.getScroll(); }
     }
+    let selection = 0;
+    let disposed = false;
+    onDestroy(() => { disposed = true; });
     function activate(key) {
+        selection++;
         if (key === activeKey) return;
         stash();
         const t = tabs.find((x) => x.key === key);
@@ -102,7 +106,7 @@
     // in italics) is replaced by the next preview; editing or a double click pins
     // it. Unsaved text from an earlier session (per-file drafts) comes back.
     function openTab(f, { line = null, draft = true, preview = false, project = null, activate: focusIt = true } = {}) {
-        if (project) currentProject = project;
+        if (project && focusIt) currentProject = project;
         const existing = tabs.find((t) => t.file?.id === f.id);
         if (existing) {
             existing.file = { ...existing.file, ...f, content: existing.file.content ?? f.content, repo: existing.file.repo ?? f.repo };
@@ -193,8 +197,17 @@
     }
     // Explorer rows carry no content: fetch the file, then open the tab.
     async function openSavedFile(f, options = {}) {
-        if (f.content != null) { openTab(f, options); return; }
-        try { const full = await getFile(f.id); if (full) openTab(full, options); } catch (error) { toast(error.message, { tone: "rose" }); }
+        const ticket = options.activate === false ? selection : ++selection;
+        const user = auth.session?.user?.id;
+        try {
+            const full = f.content != null ? f : await getFile(f.id);
+            if (!full || disposed || user !== auth.session?.user?.id) return;
+            const superseded = ticket !== selection;
+            if (superseded && options.preview) return;
+            openTab(full, superseded ? { ...options, activate: false } : options);
+        } catch (error) {
+            if (!disposed && ticket === selection && user === auth.session?.user?.id) toast(error.message, { tone: "rose" });
+        }
     }
     async function loadProjectFromQuery(id) {
         // A direct ?project= link: current project, before the explorer has loaded.
@@ -218,7 +231,7 @@
         } catch (error) { toast(`Analysis failed: ${error.message}`, { tone: "rose" }); }
     }
     async function addToProject(f, p) {
-        try { await addProjectFiles(p.id, [f.id], new Map([[f.id, f.name]])); toast(`Added to ${p.name}`, { tone: "emerald", timeout: 1500 }); explorer?.refresh(); }
+        try { await addSelectedFiles(p, [f]); toast(`Added to ${p.name}`, { tone: "emerald", timeout: 1500 }); explorer?.refresh(); }
         catch (error) { toast(error.message, { tone: "rose" }); }
     }
     async function deleteFromExplorer(f) {
@@ -801,19 +814,19 @@
                 const header = environments.find((e) => e.name === env)?.imports ?? "import Mathlib";
                 const fileName_ = /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`;
                 const created = p.repo ? await createProjectFile(p.id, fileName_, fileName_.endsWith(".lean") ? `${header}\n\n` : "")
-                    : await createFile({ name: fileName_, content: `${header}\n\n`, environment: env });
-                if (!p.repo) await addProjectFiles(p.id, [created.id], new Map([[created.id, created.name]]));
-                else loadRepo(p.id);
+                    : await createAttachedFile(p.id, { name: fileName_, content: `${header}\n\n`, environment: env });
+                if (p.repo) loadRepo(p.id);
                 if (saveAs === dialog) openTab(created, { draft: false, project: p });
                 toast(`File created in ${p.name}`, { tone: "emerald", timeout: 1500 });
                 explorer?.refresh();
             } else {
-                const intoRepo = dialog.mode === "project" && project?.repo;
-                const created = intoRepo ? await createProjectFile(project.id, /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`, text)
-                    : await createFile({ name, content: text, environment: prefs.environment });
-                if (intoRepo) loadRepo(project.id);
-                else if (dialog.mode === "project" && project) {
-                    await addProjectFiles(project.id, [created.id], new Map([[created.id, created.name]]));
+                let created;
+                if (dialog.mode === "project" && project?.repo) {
+                    created = await createProjectFile(project.id, /\.[A-Za-z]+$/.test(name) ? name : `${name}.lean`, text);
+                    loadRepo(project.id);
+                } else {
+                    const copy = { name, content: text, environment: prefs.environment };
+                    created = dialog.mode === "project" && project ? await createAttachedFile(project.id, copy) : await createFile(copy);
                 }
                 explorer?.refresh();
                 attachSavedFile(tab, created, dialog.mode === "project" ? project?.id : null);

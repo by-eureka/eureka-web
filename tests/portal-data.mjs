@@ -9,11 +9,16 @@ export const db = createClient("http://127.0.0.1:1", "local-test-only", {
     global: { fetch: (...args) => globalThis.fetch(...args) },
 });
 
+export const auth = { session: null };
+
 export async function loadPortalModule(relative) {
     const browserDb = new URL("../site/src/lib/supabase.js", import.meta.url).href;
+    const browserStores = new URL("../site/src/app/lib/stores.svelte.js", import.meta.url).href;
     const hooks = registerHooks({
         resolve(specifier, context, next) {
             if (specifier.endsWith("supabase.js") && new URL(specifier, context.parentURL).href === browserDb)
+                return { url: import.meta.url, shortCircuit: true };
+            if (specifier.endsWith("stores.svelte.js") && new URL(specifier, context.parentURL).href === browserStores)
                 return { url: import.meta.url, shortCircuit: true };
             return next(specifier, context);
         },
