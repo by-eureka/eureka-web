@@ -64,10 +64,13 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         }
         if (result.disproved_theorems) {
             const verdict = page.getByRole("heading", { name: /^Disprove/ }).locator("..");
-            for (const name of result.disproved_theorems) {
-                await verdict.getByText(name, { exact: true }).waitFor();
-                await verdict.getByText(result.negated[name], { exact: true }).waitFor();
-                assert.equal(await verdict.locator("pre").textContent(), result.results[name]);
+            assert.deepEqual(result.disproved_theorems, sample.expected.disproved_theorems);
+            for (const [name, message] of Object.entries(sample.expected.results)) {
+                const row = verdict.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+                const label = result.disproved_theorems.includes(name) ? "disproved" : "not disproved";
+                await row.getByText(label, { exact: true }).waitFor();
+                await row.getByText(sample.expected.negated[name], { exact: true }).waitFor();
+                assert.equal(await row.locator("pre").textContent(), message);
             }
         }
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
