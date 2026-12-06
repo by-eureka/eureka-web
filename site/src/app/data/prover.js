@@ -41,8 +41,9 @@ export function watchProverStatus(onchange) {
 //   sandboxes: "tapis" = a TACC pod per proof agent, "local" = a container per agent on our server
 export const SERVICE_KEY = "shared";
 export function proverState(status, now = Date.now()) {
-    if (!status) return { kind: "unknown", label: "Prover status unknown", detail: "The prover has not reported yet." };
-    const age = now - new Date(status.worker_alive_at ?? status.checked_at).getTime();
+    const heartbeat = Date.parse(status?.worker_alive_at ?? status?.checked_at);
+    if (!Number.isFinite(heartbeat)) return { kind: "unknown", label: "Prover status unknown", detail: "No worker heartbeat is available." };
+    const age = now - heartbeat;
     if (age > 5 * 60 * 1000) return { kind: "down", label: "Prover worker not running", detail: `Last heard from ${Math.round(age / 60000)} min ago.` };
     const sandboxes = status.pool === "local" ? "on our server" : status.pool === "tapis" ? "TACC pods, one per agent" : "";
     const fallback = status.pool === "local";
@@ -104,7 +105,7 @@ export async function saveModelKey({ gateway, baseUrl, model, apiKey, spendLimit
     const name = (model ?? "").trim();
     if (!name || /\s/.test(name) || name.length > 200) throw new Error("Give the model's id exactly as the gateway lists it (no spaces).");
     const limit = Number(spendLimit);
-    if (!(limit > 0 && limit <= 1000)) throw new Error("Set a spend limit between $0.01 and $1000.");
+    if (!(limit >= 0.01 && limit <= 1000)) throw new Error("Set a spend limit between $0.01 and $1000.");
     if (!["offline", "always"].includes(useWhen)) throw new Error("Choose when your model is used.");
     const key = (apiKey ?? "").trim();
     if (!existing && key.length < 20) throw new Error("Paste your API key for this gateway.");
