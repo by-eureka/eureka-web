@@ -221,6 +221,7 @@ test("Ask stops before handing off the project if the open file failed to save",
 });
 
 test("a newer edit stays dirty after the submitted text is saved", async () => {
+    await openSecondFile(); await activateFile("Helper.lean");
     const sent = helper + "\n-- first revision";
     const newer = sent + "\n-- next revision";
     const pending = Promise.withResolvers();
@@ -228,8 +229,11 @@ test("a newer edit stays dirty after the submitted text is saved", async () => {
     await sourceEditor().fill(sent);
     await saveCurrent();
     await sourceEditor().fill(newer);
+    await activateFile("Main.lean");
+    expect(loadDrafts()[files[0].id]).toMatchObject({ text: newer, base: "opened" });
+    await activateFile("Helper.lean");
     pending.resolve({ ...files[0], content: sent, repo: { ...files[0].repo, head: "first-save" } });
-    await vi.waitFor(() => expect(loadDrafts()[files[0].id]?.text).toBe(newer));
+    await vi.waitFor(() => expect(loadDrafts()[files[0].id]).toMatchObject({ text: newer, base: "first-save" }));
     expect(sourceEditor().element().innerText).toBe(newer);
     await saveCurrent();
     expect(saveFile.mock.calls[1]).toEqual([files[0].id, { content: newer, environment: project.environment, base: "first-save" }, sent]);
@@ -733,4 +737,152 @@ test("result actions follow the submitted file and its revision across tab switc
     await sourceEditor().fill(helper);
     await replace.click();
     await vi.waitFor(() => expect(editorText()).toBe("import Init\n" + helper));
+});
+
+function shortcut(target, key, modifiers = {}) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...modifiers });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+}
+
+test("switching files and leaving the workbench flushes each draft with its original Git revision", async () => {
+    await openSecondFile();
+    const draftMain = main + "\n-- edited before switching";
+    await sourceEditor().fill(draftMain);
+    await activateFile("Helper.lean");
+    expect(loadDrafts()[files[1].id]).toMatchObject({ text: draftMain, base: "opened" });
+    const draftHelper = helper + "\n-- edited before leaving";
+    await sourceEditor().fill(draftHelper);
+    await unmount(workbench); workbench = null;
+    expect(loadDrafts()[files[0].id]).toMatchObject({ text: draftHelper, base: "opened" });
+    expect(loadDrafts()[files[1].id].text).toBe(draftMain);
+    expect(saveFile).not.toHaveBeenCalled();
+});
+
+test("file history keeps keyboard shortcuts inside the dialog and restores only to the selected source", async () => {
+    await openSecondFile();
+    await activateFile("Helper.lean");
+    const previous = "theorem helper : True := True.intro";
+    listVersions.mockResolvedValue([{ id: "old", created_at: "2026-01-01T00:00:00Z", content: previous }]);
+    await fileAction("Version history…");
+    const version = page.getByRole("dialog", { name: "Version history · Helper.lean" });
+    await version.getByText(/B · latest/).click();
+    const restore = version.getByRole("button", { name: "Restore into editor" });
+    shortcut(restore.element(), "ArrowRight", { altKey: true });
+    shortcut(restore.element(), "Enter", { ctrlKey: true });
+    shortcut(restore.element(), "s", { ctrlKey: true });
+    await tick();
+    await expect.element(page.getByRole("tab", { name: "Helper.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(runTool).not.toHaveBeenCalled(); expect(saveFile).not.toHaveBeenCalled();
+    await restore.click();
+    expect(editorText()).toBe(previous);
+    await activateFile("Main.lean");
+    expect(editorText()).toBe(main);
+});
+
+test("a collapsed Explorer can quick-open a shared file in either project and keep the selected project on returning", async () => {
+    const shared = { id: "shared", name: "Shared.lean", user_id: "tester" };
+    const twin = { id: "twin", name: "Twin", role: "owner", files: [shared] };
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, role: "owner", repo: true, files: [...files, shared] }, twin], files: [] });
+    getFile.mockResolvedValue({ ...shared, content: "theorem shared : True := trivial" });
+    await expect.element(sourceEditor()).toBeVisible();
+    shortcut(sourceEditor().element(), "p", { ctrlKey: true });
+    const picker = page.getByRole("dialog", { name: "Open a project file" });
+    const query = picker.getByRole("textbox");
+    await query.fill("Shared");
+    const options = picker.getByRole("option");
+    await expect.poll(() => options.elements().length).toBe(2);
+    shortcut(query.element(), "ArrowDown"); await tick();
+    await expect.element(options.nth(1)).toHaveAttribute("aria-selected", "true");
+    shortcut(query.element(), "Enter");
+    await expect.element(page.getByRole("tab", { name: "Shared.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(new URL(location.href).searchParams.get("project")).toBe("twin");
+    await activateFile("Helper.lean"); expect(new URL(location.href).searchParams.get("project")).toBe("algebra");
+    await activateFile("Shared.lean"); expect(new URL(location.href).searchParams.get("project")).toBe("twin");
+    shortcut(sourceEditor().element(), "p", { ctrlKey: true });
+    await picker.getByRole("textbox").fill("Shared");
+    await picker.getByRole("option").filter({ hasText: "Algebra" }).getByRole("button").click();
+    expect(new URL(location.href).searchParams.get("project")).toBe("algebra");
+    expect(page.getByRole("tab", { name: "Shared.lean", exact: true }).elements()).toHaveLength(1);
+});
+
+test("leaving a clean tab preserves a different draft written for that file in another workbench", async () => {
+    await openSecondFile(); await activateFile("Helper.lean");
+    const elsewhere = { text: helper + "\n-- other browser tab", savedAt: 1, base: "other-revision" };
+    localStorage.setItem("wb.drafts", JSON.stringify({ [files[0].id]: elsewhere }));
+    await activateFile("Main.lean");
+    expect(loadDrafts()[files[0].id]).toEqual(elsewhere);
+    const changed = main + "\n-- local change";
+    await sourceEditor().fill(changed);
+    await activateFile("Helper.lean");
+    expect(loadDrafts()[files[1].id].text).toBe(changed);
+    await activateFile("Main.lean"); await sourceEditor().fill(main);
+    await activateFile("Helper.lean");
+    expect(loadDrafts()[files[1].id]).toBeUndefined();
+});
+
+test("a dismissed quick search cannot replace the reopened index and search recovers from a read failure", async () => {
+    const old = Promise.withResolvers();
+    const other = asFile(project.id, "Exact.lean", "#check Nat", { head: "same", owner: "tester" });
+    loadExplorer.mockReturnValueOnce(old.promise).mockRejectedValueOnce(new Error("index offline"))
+        .mockResolvedValueOnce({ projects: [{ ...project, files: [other] }], files: [] });
+    const open = () => shortcut(window, "p", { ctrlKey: true });
+    const picker = page.getByRole("dialog", { name: "Open a project file" });
+    open(); await expect.element(picker.getByText("Loading files…")).toBeVisible();
+    shortcut(picker.getByRole("textbox").element(), "Escape");
+    open(); await expect.element(picker.getByRole("alert")).toHaveTextContent("index offline");
+    shortcut(picker.getByRole("textbox").element(), "Escape");
+    open(); await expect.element(picker.getByRole("option").getByText("Exact.lean", { exact: true })).toBeVisible();
+    old.resolve({ projects: [], files: [files[1]] }); await old.promise; await tick();
+    const input = picker.getByRole("textbox");
+    await input.fill("absent");
+    shortcut(input.element(), "ArrowDown"); shortcut(input.element(), "Enter");
+    await expect.element(picker.getByText("No file matches.")).toBeVisible();
+    await input.fill("exact"); shortcut(input.element(), "ArrowUp"); shortcut(input.element(), "Enter");
+    await expect.element(page.getByRole("tab", { name: "Exact.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe("#check Nat");
+});
+
+test("quick keyboard navigation wraps around, pins edited previews and preserves the contents of each editor", async () => {
+    const extra = asFile(project.id, "Third.lean", "#check Bool", { owner: "tester", head: "same" });
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, repo: true, role: "owner", files: [...files, extra] }], files: [] });
+    await expect.element(sourceEditor()).toBeVisible();
+    shortcut(window, "b", { ctrlKey: true });
+    const row = name => page.getByRole("treeitem", { name, exact: true }).getByRole("button", { name, exact: true });
+    await row("Main.lean").click(); await row("Third.lean").click();
+    expect(page.getByRole("tab", { name: "Main.lean", exact: true }).elements()).toHaveLength(0);
+    const draft = "#check Bool\n-- pin this preview";
+    await sourceEditor().fill(draft);
+    await row("Main.lean").click();
+    const tab = name => page.getByRole("tab", { name, exact: true });
+    await expect.element(tab("Third.lean")).toBeVisible();
+    const press = (key, mods) => shortcut(sourceEditor().element(), key, mods);
+    press("ArrowRight", { altKey: true });
+    await expect.element(tab("Helper.lean")).toHaveAttribute("aria-selected", "true");
+    press("Tab", { ctrlKey: true, shiftKey: true });
+    await expect.element(tab("Main.lean")).toHaveAttribute("aria-selected", "true");
+    press("2", { altKey: true });
+    await expect.element(tab("Third.lean")).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(draft);
+    press("w", { ctrlKey: true });
+    expect(loadDrafts()[extra.id]).toMatchObject({ text: draft, base: "same" });
+    await expect.element(tab("Main.lean")).toHaveAttribute("aria-selected", "true");
+});
+
+test("a failed version read can be retried without changing the file or its unsaved draft", async () => {
+    const draft = helper + "\n-- keep the editor";
+    await sourceEditor().fill(draft);
+    listVersions.mockRejectedValueOnce(new Error("Snapshot unavailable")).mockResolvedValueOnce([
+        { id: "old", created_at: "2026-01-01T00:00:00Z", content: "old proof" },
+    ]);
+    await fileAction("Version history…");
+    const dialog = page.getByRole("dialog", { name: "Version history · Helper.lean" });
+    await expect.element(dialog.getByRole("alert")).toHaveTextContent("Snapshot unavailable");
+    expect(dialog.getByText(/No versions yet/).elements()).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Retry" }).click();
+    await dialog.getByText(/B · latest/).click();
+    await expect.element(dialog.getByText("old proof", { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Close" }).click();
+    expect(editorText()).toBe(draft);
+    expect(listVersions.mock.calls).toEqual([[files[0].id], [files[0].id]]);
 });

@@ -255,3 +255,18 @@ test("a late file read keeps its original content and cannot rewind a successful
     assert.equal(file.content, "saved draft");
     assert.equal(repo.headOf(pid), "written");
 });
+
+test("file history distinguishes a missing path at an old revision from an interrupted Git read", async t => {
+    let offline = true;
+    transport(t, ({ path, query }) => {
+        if (path.endsWith("/log")) return Response.json({ commits: ["before-rename", "latest"].map(commit => ({ commit, files: [] })) });
+        assert.equal(path, "/repo/history-errors/file");
+        if (query.get("ref") === "before-rename") return Response.json({ error: "no such file" }, { status: 404 });
+        if (offline) return Response.json({ error: "Snapshot unavailable" }, { status: 503 });
+        return Response.json({ head: "latest", content: "#check Nat" });
+    });
+    const id = repo.repoId("history-errors", "Main.lean");
+    await assert.rejects(listVersions(id), { message: "Snapshot unavailable", status: 503 });
+    offline = false;
+    assert.deepEqual((await listVersions(id)).map(v => [v.id, v.content]), [["latest", "#check Nat"]]);
+});

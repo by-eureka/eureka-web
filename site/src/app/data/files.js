@@ -70,7 +70,13 @@ export async function listVersions(fileId) {
         // A project file's versions are the commits that touched it.
         const { pid, path } = parseRepoId(fileId);
         const commits = (await repoLog(pid, { path, limit: 40 })).filter((c) => !c.files.some((f) => f.path === path && f.status === "D"));
-        const texts = await Promise.all(commits.map((c) => repoFile(pid, path, c.commit).then((f) => f.content).catch(() => null)));
+        const texts = await Promise.all(commits.map(async c => {
+            try { return (await repoFile(pid, path, c.commit)).content; }
+            catch (error) {
+                if (error.status === 404) return null;
+                throw error;
+            }
+        }));
         return commits.map((c, i) => ({ id: c.commit, created_at: c.date, content: texts[i], subject: c.subject, author: c.author })).filter((v) => v.content != null);
     }
     const { data, error } = await db.from("engine_file_versions").select("id, created_at, content").eq("file_id", fileId).order("created_at", { ascending: false }).limit(100);

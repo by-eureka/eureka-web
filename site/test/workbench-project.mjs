@@ -300,10 +300,36 @@ async function checkFileHistorySave(page, repo, base, original) {
         await page.getByRole("menuitem", { name: /^Save\s/ }).first().click();
         return reply;
     };
+    const quickOpen = async path => {
+        await page.keyboard.press("Control+p");
+        const picker = page.getByRole("dialog", { name: "Open a project file" });
+        const search = picker.getByRole("textbox");
+        await search.fill(path);
+        const match = picker.getByRole("option").filter({ hasText: "Proof pair" });
+        await match.getByText(path, { exact: true }).waitFor();
+        assert.equal(await match.getAttribute("aria-selected"), "true");
+        await search.press("Enter");
+        await page.getByRole("tab", { name: path, selected: true, exact: true }).waitFor();
+        await page.waitForURL(url => decodeURIComponent(url.pathname).endsWith(":" + path) && url.searchParams.get("project") === pid);
+    };
+    const sidebar = page.getByRole("button", { name: "Toggle Explorer" });
+    if (await sidebar.getAttribute("aria-pressed") === "true") await sidebar.click();
+    await quickOpen("Helper.lean");
+    await quickOpen("Main.lean");
+    await page.route(url => url.pathname === pathname + "/file" && url.searchParams.has("ref"),
+        route => route.fulfill({ status: 503, json: { error: "Snapshot interrupted" } }), { times: 1 });
     const dialog = await history();
+    await dialog.getByRole("alert").filter({ hasText: "Snapshot interrupted" }).waitFor();
+    await dialog.getByRole("button", { name: "Retry", exact: true }).click();
     await dialog.getByText(/ · latest$/).waitFor();
     assert.ok(await dialog.getByRole("listitem").count() > 1);
-    await dialog.getByRole("button", { name: "Close" }).click();
+    await dialog.getByRole("listitem").nth(1).getByRole("button").click();
+    const prior = await dialog.locator("pre code").textContent();
+    const restore = dialog.getByRole("button", { name: "Restore into editor" });
+    await restore.press("Alt+ArrowRight");
+    await page.getByRole("tab", { name: "Main.lean", selected: true, exact: true }).waitFor();
+    await restore.click();
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), prior);
     const savedText = original + "\n-- saved after reading history";
     await editor.fill(savedText);
     const saved = await save();
@@ -315,13 +341,19 @@ async function checkFileHistorySave(page, repo, base, original) {
     const localDraft = savedText + "\n-- my unsaved change";
     const otherDraft = savedText + "\n-- saved by another editor";
     await editor.fill(localDraft);
+    await page.keyboard.press("Alt+ArrowLeft");
+    await page.getByRole("tab", { name: "Helper.lean", selected: true, exact: true }).waitFor();
+    await page.reload();
+    await editor.locator(".cm-line").filter({ hasText: "helper" }).first().waitFor();
     const authorization = await saved.request().headerValue("authorization");
     const other = await page.request.post(repo + "/commit", { headers: { authorization },
         data: { base: head, changes: [{ path: "Main.lean", content: otherDraft }] } });
     assert.equal(other.status(), 200);
     const remote = (await other.json()).head;
+    await quickOpen("Main.lean");
+    await editor.locator(".cm-line").filter({ hasText: "my unsaved change" }).waitFor();
     const tree = page.waitForResponse(r => new URL(r.url()).pathname === pathname + "/tree" && r.ok());
-    await page.getByRole("navigation", { name: "Explorer" }).getByRole("button", { name: "Refresh" }).click();
+    await sidebar.click();
     assert.equal((await (await tree).json()).head, remote);
     const conflict = await save();
     assert.equal(conflict.request().postDataJSON().base, head);
@@ -555,4 +587,35 @@ async function checkSavedFileProject(page, origin, database, headers, records, g
     const versions = await page.request.get(api + "/engine_file_versions?file_id=eq." + newFile.id, { headers });
     assert.equal((await versions.json())[0].content, newFile.content);
     console.log("Passed concurrent appends, ordered replacement, rollback, Git copy retries and initial versions for saved-file projects");
+    await checkSharedQuickOpen(page, origin, api, headers, id, newFile);
+
+}
+
+async function checkSharedQuickOpen(page, origin, api, headers, first, file) {
+    const second = crypto.randomUUID();
+    const response = await page.request.post(api + "/rpc/engine_create_project", { headers, data: {
+        pid: second, project_name: "Second proof collection", details: "", env: null, file_ids: [file.id],
+    } });
+    assert.ok(response.ok());
+    await page.goto(origin + "/app/?project=" + first);
+    const explorer = page.getByRole("button", { name: "Toggle Explorer" });
+    await explorer.waitFor();
+    if (await explorer.getAttribute("aria-pressed") === "true") await explorer.click();
+    for (const [id, label] of [[second, "Second proof collection"], [first, "Saved-file project"]]) {
+        await page.keyboard.press("Control+p");
+        const picker = page.getByRole("dialog", { name: "Open a project file" });
+        await picker.getByRole("textbox").fill(file.name);
+        const options = picker.getByRole("option");
+        const chosen = options.filter({ has: page.getByText(label, { exact: true }) });
+        await chosen.getByRole("button").waitFor();
+        assert.equal(await options.count(), 2);
+        await chosen.getByRole("button").click();
+        await page.waitForURL(url => url.pathname.endsWith("/" + file.id) && url.searchParams.get("project") === id);
+        await page.getByRole("button", { name: "New tab", exact: true }).click();
+        const tab = page.getByRole("tab", { name: file.name, exact: true });
+        await tab.getByRole("button").first().click();
+        assert.equal(new URL(page.url()).searchParams.get("project"), id);
+        assert.equal((await page.getByRole("textbox", { name: "Lean source" }).locator(".cm-line").allTextContents()).join("\n"), file.content);
+    }
+    console.log("Passed keyboard file search and tab return for a saved file attached to two projects");
 }

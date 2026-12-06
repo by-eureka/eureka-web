@@ -26,7 +26,7 @@
     import { href, navigate } from "../lib/router.js";
     import { getFile, createFile, saveFile, deleteFile, listFileNames, listVersions, forkFile, loadDraft, saveDraft, loadDrafts, saveDrafts } from "../data/files.js";
     import { getProject, projectFiles, latestSnapshot, createAttachedFile, addSelectedFiles, analyzeProject } from "../data/projects.js";
-    import { fuzzy, fileStatus as statusOf } from "../data/explorer.js";
+    import { loadExplorer, fuzzy, fileStatus as statusOf } from "../data/explorer.js";
     import { optionLabel, describeEnvironment } from "../lib/environment.js";
     import { EXAMPLES, DEFAULT_CONTENT } from "../lib/examples.js";
     import { ms, when, ago, byteLength, bytes, declaredNames, download, copyText, outcome } from "../lib/format.js";
@@ -95,20 +95,24 @@
     onDestroy(() => { disposed = true; });
     function activate(key) {
         selection++; openingFile = null;
-        if (key === activeKey) return;
-        stash();
         const t = tabs.find((x) => x.key === key);
         if (!t) return;
-        activeKey = key;
-        file = t.file; fileName = t.name; text = t.text;
-        diag = t.diag ?? { problems: [], states: null, offset: 0, text: null };
-        multi = null;
-        if (editor) {
-            editor.swap(t.state ?? editor.createState(t.text), t.scroll ?? 0);
-            editor.setDiagnostics(diag.problems.filter((p) => p.line != null));
+        if (key !== activeKey) {
+            flushFileDraft();
+            stash();
+            activeKey = key;
+            file = t.file; fileName = t.name; text = t.text;
+            diag = t.diag ?? { problems: [], states: null, offset: 0, text: null };
+            multi = null;
+            if (editor) {
+                editor.swap(t.state ?? editor.createState(t.text), t.scroll ?? 0);
+                editor.setDiagnostics(diag.problems.filter((p) => p.line != null));
+            }
         }
-        // The project this file belongs to becomes the current one (check all, save into…).
-        if (t.file) { const owner = projectOf(t.file.id); if (owner) currentProject = owner; }
+        if (t.file) {
+            const project = t.project ? explorerData.projects.find(p => p.id === t.project.id) ?? t.project : projectOf(t.file.id);
+            if (project) currentProject = project;
+        }
         if (t.file) history.replaceState(null, "", href("file", { id: t.file.id }) + (currentProject ? `?project=${currentProject.id}` : "") + location.hash);
         else if (currentProject) history.replaceState(null, "", href("workbench") + `?project=${currentProject.id}`);
     }
@@ -116,10 +120,11 @@
     // in italics) is replaced by the next preview; editing or a double click pins
     // it. Unsaved text from an earlier session (per-file drafts) comes back.
     function openTab(f, { line = null, draft = true, preview = false, project = null, activate: focusIt = true } = {}) {
-        if (project && focusIt) currentProject = project;
         const existing = tabs.find((t) => t.file?.id === f.id);
         if (existing) {
             existing.file = { ...existing.file, ...f, content: existing.file.content ?? f.content, repo: existing.file.repo ?? f.repo };
+            if (project && focusIt) existing.project = project;
+            if (existing.key === activeKey) file = existing.file;
             if (!preview) existing.preview = false;
             if (focusIt) activate(existing.key);
         } else {
@@ -132,18 +137,20 @@
                     toast(`Restored unsaved changes to ${f.name}`, { timeout: 2500 });
                 }
             }
+            const tab = { key: f.id, file: f, project, name: f.name, text: content, savedDraft: content !== f.content ? content : null,
+                state: null, scroll: 0, diag: null, preview };
             const previewTab = preview ? tabs.find((t) => t.preview && !tabDirty(t)) : null;
             if (previewTab) {
                 if (previewTab.key === activeKey) stash();
-                Object.assign(previewTab, { key: f.id, file: f, name: f.name, text: content, state: null, scroll: 0, diag: null, preview: true });
+                Object.assign(previewTab, tab);
                 tabs = [...tabs];
                 if (focusIt) { activeKey = null; activate(f.id); }
             } else {
-                tabs = [...tabs, { key: f.id, file: f, name: f.name, text: content, state: null, scroll: 0, diag: null, preview }];
+                tabs = [...tabs, tab];
                 if (focusIt) activate(f.id);
             }
         }
-        if (line) pendingLine = line;
+        if (line && focusIt) pendingLine = line;
     }
     function pinTab(key) { const t = tabs.find((x) => x.key === key); if (t?.preview) { t.preview = false; } }
     // Editing a preview tab pins it.
@@ -159,7 +166,7 @@
         const isActive = key === activeKey;
         if (isActive) stash();
         if (tabDirty(t) && !t.file && !confirm(`Close ${t.name}? Its unsaved text has nowhere to go.`)) return;
-        if (tabDirty(t) && t.file) rememberDraft(t); // the draft survives the tab
+        if (auth.session && t.file) rememberDraft(t); // the draft survives the tab
         const index = tabs.indexOf(t);
         tabs = tabs.filter((x) => x.key !== key);
         if (isActive) {
@@ -406,14 +413,24 @@
         openSavedFile({ id: `repo:${repoProject.id}:${l.path}`, name: l.path }, { project: repoProject, line: line >= 0 ? line + 1 : null });
     }
 
-    let quickOpen = $state(null); // null | {q, index}
+    let quickOpen = $state(null);
+    async function showQuickOpen() {
+        quickOpen = { q: "", index: 0, loading: !explorerOpen, error: "" };
+        if (explorerOpen) return;
+        const dialog = quickOpen, user = auth.session?.user?.id;
+        try {
+            const data = await loadExplorer();
+            if (!disposed && quickOpen === dialog && auth.session?.user?.id === user) explorerData = data;
+        } catch (error) { dialog.error = error.message || String(error); }
+        finally { dialog.loading = false; }
+    }
     const quickMatches = $derived.by(() => {
-        if (!quickOpen) return [];
+        if (!quickOpen || quickOpen.loading || quickOpen.error) return [];
         return allFiles.map((x) => ({ ...x, s: fuzzy(x.f.name, quickOpen.q) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s || a.f.name.localeCompare(b.f.name)).slice(0, 20);
     });
     function quickKeydown(event) {
         if (event.key === "Escape") { event.preventDefault(); quickOpen = null; }
-        else if (event.key === "ArrowDown") { event.preventDefault(); quickOpen.index = Math.min(quickMatches.length - 1, quickOpen.index + 1); }
+        else if (event.key === "ArrowDown") { event.preventDefault(); quickOpen.index = Math.min(Math.max(0, quickMatches.length - 1), quickOpen.index + 1); }
         else if (event.key === "ArrowUp") { event.preventDefault(); quickOpen.index = Math.max(0, quickOpen.index - 1); }
         else if (event.key === "Enter") { event.preventDefault(); const m = quickMatches[quickOpen.index]; if (m) { quickOpen = null; openSavedFile(m.f, { project: m.project }); } }
     }
@@ -905,13 +922,15 @@
     let versions = $state(null); // null | {list, selected, loading}
     async function showVersions() {
         if (!file) return;
-        versions = { list: [], selected: null, loading: true };
+        versions = { fileId: file.id, list: [], selected: null, loading: true, error: "" };
         const dialog = versions;
         try { dialog.list = await listVersions(file.id); }
-        catch (error) { if (versions === dialog) toast(error.message, { tone: "rose" }); }
+        catch (error) { dialog.error = error.message || String(error); }
         finally { dialog.loading = false; }
     }
+    $effect(() => { if (versions && versions.fileId !== file?.id) versions = null; });
     function restoreVersion(v) {
+        if (file?.id !== versions?.fileId || readOnly) return;
         setText(v.content);
         versions = null;
         toast("Version restored into the editor; save to keep it.");
@@ -946,9 +965,10 @@
 
     // -- shortcuts --------------------------------------------------------------------------
     function keydown(event) {
+        if (event.defaultPrevented || event.target.closest?.('[role="dialog"][aria-modal="true"]')) return;
         const mod = event.ctrlKey || event.metaKey;
         // Tabs and quick-open work from anywhere, the editor included.
-        if (auth.session && mod && (event.key === "p" || event.key === "P") && !event.shiftKey) { event.preventDefault(); quickOpen = { q: "", index: 0 }; return; }
+        if (auth.session && mod && (event.key === "p" || event.key === "P") && !event.shiftKey) { event.preventDefault(); showQuickOpen(); return; }
         if (mod && (event.key === "b" || event.key === "B") && !event.shiftKey && !event.altKey) { event.preventDefault(); toggleExplorer(); return; }
         if (mod && (event.key === "i" || event.key === "I") && !event.shiftKey && !event.altKey) { event.preventDefault(); openAsk(); return; }
         if (showTabs) {
@@ -968,9 +988,23 @@
     function rememberDraft(t) {
         if (!t.file) return;
         const drafts = loadDrafts();
-        if (tabDirty(t)) drafts[t.file.id] = { text: t.key === activeKey ? text : t.text, savedAt: Date.now(), base: t.file.repo?.head ?? undefined };
-        else delete drafts[t.file.id];
+        const value = t.key === activeKey ? text : t.text;
+        const stored = drafts[t.file.id];
+        if (tabDirty(t)) {
+            const base = t.file.repo?.head ?? undefined;
+            if (stored && t.savedDraft === value && (stored.text !== value || stored.base === base)) return;
+            drafts[t.file.id] = { text: value, savedAt: Date.now(), base };
+            t.savedDraft = value;
+        } else {
+            // A clean tab must not remove a different draft written by another workbench.
+            if (!stored || (stored.text !== t.savedDraft && stored.text !== value)) { t.savedDraft = null; return; }
+            delete drafts[t.file.id];
+            t.savedDraft = null;
+        }
         saveDrafts(drafts);
+    }
+    function flushFileDraft() {
+        if (auth.session && activeTab?.file) rememberDraft(activeTab);
     }
     function forgetDraft(fileId) { const drafts = loadDrafts(); if (drafts[fileId]) { delete drafts[fileId]; saveDrafts(drafts); } }
     $effect(() => {
@@ -1024,10 +1058,9 @@
         untrack(() => initialise());
     });
     onMount(() => {
-        window.addEventListener("keydown", keydown);
-        const unload = () => { const t = tabs.find((x) => x.key === activeKey); if (auth.session && t?.file) rememberDraft(t); };
-        window.addEventListener("beforeunload", unload);
-        return () => { window.removeEventListener("keydown", keydown); window.removeEventListener("beforeunload", unload); cancel(); clearTimeout(draftTimer); };
+        window.addEventListener("keydown", keydown, true);
+        window.addEventListener("beforeunload", flushFileDraft);
+        return () => { window.removeEventListener("keydown", keydown, true); window.removeEventListener("beforeunload", flushFileDraft); flushFileDraft(); cancel(); clearTimeout(draftTimer); };
     });
     // Route changes while mounted: a different file, or back to the plain workbench.
     $effect(() => {
@@ -1311,8 +1344,10 @@
                 <span class={kbd}>esc</span>
             </div>
             <ul class="wb-scroll max-h-[50vh] overflow-y-auto p-1" role="listbox">
-                {#if !quickMatches.length}<li class="px-3 py-4 text-center text-sm text-zinc-500">No file matches.</li>{/if}
-                {#each quickMatches as m, i (m.f.id)}
+                {#if quickOpen.loading}<li class="px-2 py-2 text-sm text-zinc-500">Loading files…</li>
+                {:else if quickOpen.error}<li role="alert" class="px-2 py-2 text-sm text-rose-300">{quickOpen.error}</li>
+                {:else if !quickMatches.length}<li class="px-3 py-4 text-center text-sm text-zinc-500">No file matches.</li>{/if}
+                {#each quickMatches as m, i (JSON.stringify([m.project?.id, m.f.id]))}
                     {@const st = m.project ? statusOf(m.project.summary, m.f.name) : null}
                     <li role="option" aria-selected={i === quickOpen.index}>
                         <button type="button" onclick={() => { quickOpen = null; openSavedFile(m.f, { project: m.project }); }} onmousemove={() => (quickOpen.index = i)} class="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left font-mono text-sm {i === quickOpen.index ? 'bg-white/10 text-white' : 'text-zinc-300'}">
@@ -1359,6 +1394,9 @@
     <Modal title="Version history · {fileName}" onclose={() => (versions = null)} wide>
         {#if versions.loading}
             <div class="space-y-2">{#each [1, 2, 3] as _}<div class="wb-skeleton h-8"></div>{/each}</div>
+        {:else if versions.error}
+            <p role="alert" class="text-sm text-rose-300">{versions.error}</p>
+            <button type="button" onclick={showVersions} class={small}>Retry</button>
         {:else if !versions.list.length}
             <p class="text-sm text-zinc-500">No versions yet. A version is kept each time a save changes the content.</p>
         {:else}
@@ -1376,7 +1414,7 @@
                 <div>
                     {#if versions.selected}
                         <CodeBlock code={versions.selected.content} label={when(versions.selected.created_at)} tall>
-                            {#snippet actions()}<button type="button" onclick={() => restoreVersion(versions.selected)} class={small}>Restore into editor</button>{/snippet}
+                            {#snippet actions()}<button type="button" onclick={() => restoreVersion(versions.selected)} disabled={readOnly} class={small}>Restore into editor</button>{/snippet}
                         </CodeBlock>
                     {:else}
                         <p class="text-sm text-zinc-500">Pick a version to read it. Restoring puts it in the editor; nothing is saved until you save.</p>
