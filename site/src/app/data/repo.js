@@ -72,15 +72,18 @@ export async function repoCommit(pid, changes, { message = "", base = undefined 
     noteHead(pid, out.head);
     return out;
 }
-export async function repoLog(pid, { path = null, limit = 100 } = {}) {
-    return (await repo(pid, "log", { query: { path, limit } })).commits;
+export async function repoHistory(pid, { path = null, limit = 100 } = {}) {
+    return repo(pid, "log", { query: { path, limit } });
+}
+export async function repoLog(pid, options) {
+    return (await repoHistory(pid, options)).commits;
 }
 // What one commit changed, or the difference between two.
 export async function repoDiff(pid, { from = null, to = null, parent = false } = {}) {
     return repo(pid, "diff", { query: { from, to, parent: parent ? 1 : null } });
 }
-export async function repoRestore(pid, commit) {
-    return repo(pid, "restore", { method: "POST", body: { commit } });
+export async function repoRestore(pid, commit, base) {
+    return repo(pid, "restore", { method: "POST", body: { commit, base } });
 }
 export async function repoInit(pid) {
     return repo(pid, "init", { method: "POST", body: {} });

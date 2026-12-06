@@ -287,7 +287,15 @@ class ProjectReadContract(unittest.TestCase):
         self.exists.return_value = False
         for action in ("tree", "files"):
             self.assertEqual(self.get(action), {"head": None, "files": [], "paths": [], "role": "owner", "owner": USER["id"]})
-        self.assertEqual(self.get("log"), {"commits": []})
+        self.assertEqual(self.get("log"), {"head": None, "commits": []})
+
+    def test_filtered_history_uses_the_revision_returned_to_the_reader(self):
+        commits = [{"commit": "previous"}]
+        self.rev.side_effect = [REV, REV, REV, None]
+        with patch.object(pg, "log", return_value=commits) as log:
+            self.assertEqual(self.get("log", path="A.lean", limit="3"), {"head": REV, "commits": commits})
+            self.assertEqual(self.get("log", ref="missing"), {"head": None, "commits": []})
+            log.assert_called_once_with(PID, REV, "A.lean", 3)
 
     def test_listing_includes_paths_outside_the_display_budget_but_never_exposes_object_ids(self):
         visible = [{"path": "A.lean", "content": "first"}]
@@ -313,8 +321,9 @@ class ProjectReadContract(unittest.TestCase):
 
     def test_history_uses_the_selected_reference_path_and_page_size(self):
         with patch.object(pg, "log", return_value=[{"commit": REV}]) as log:
-            self.assertEqual(self.get("log", ref="snapshot", path="A.lean", limit="8"), {"commits": [{"commit": REV}]})
-            log.assert_called_once_with(PID, "snapshot", "A.lean", 8)
+            self.assertEqual(self.get("log", ref="snapshot", path="A.lean", limit="8"), {"head": REV, "commits": [{"commit": REV}]})
+            self.rev.assert_called_with(PID, "snapshot")
+            log.assert_called_once_with(PID, REV, "A.lean", 8)
 
     def test_unknown_comparison_target_never_looks_like_a_deleted_project(self):
         self.rev.side_effect = lambda pid, ref=pg.MAIN: None if ref == "unknown" else REV

@@ -99,7 +99,7 @@
             if (load !== refresh) return;
             const at = commits.findIndex((c) => c.commit === r.accepted_commit);
             if (at < 0 || !commits[at + 1]) { toast("That commit is no longer in the history.", { tone: "amber" }); return; }
-            const out = await repoRestore(id, commits[at + 1].commit);
+            const out = await repoRestore(id, commits[at + 1].commit, commits[0].commit);
             if (load !== refresh) return;
             toast("Undone. The project is as it was before.", { tone: "emerald" });
             onmoved?.(out.head);

@@ -56,7 +56,9 @@ To share one proof separately, choose **File → Save a copy…**. The personal 
 
 Select a declaration, passage or file and choose **Ask Eureka** in the workbench. The job starts from the project revision you saw. Its edits go to a thread branch. Open **Review** to compare the suggestion with the current project, inspect any changed statement, and choose which changes to accept. Accepting writes a new commit. If the project owner enables automatic acceptance, qualifying verified proofs and golfs can be committed when the affected files still match.
 
-For a paper, add it under **Sources**, select a passage and choose **Formalize this**. The dialog shows the selected source blocks. If someone edits the passage before you send it, reload the source and select it again. Check that the proposed statement expresses the passage before accepting it. Project history lets you inspect earlier versions and restore one as a new commit.
+For a paper, add it under **Sources**, select a passage and choose **Formalize this**. The dialog shows the selected source blocks. If someone edits the passage before you send it, reload the source and select it again. Check that the proposed statement expresses the passage before accepting it.
+
+Open **Versions** to inspect Git history. The file checkbox narrows the list to commits that changed the selected file. **Restore this version** restores the whole project as a new commit. If someone saves first, Eureka refreshes the history so you can review the new revision before retrying.
 
 ## Get help
 

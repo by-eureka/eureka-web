@@ -138,7 +138,7 @@ test("undo restores the preceding commit and reports when the accepted commit is
     await expect.poll(() => toast.mock.calls.at(-1)?.[0]).toMatch(/no longer in the history/);
     await button("Undo").click();
     await expect.poll(() => moved.mock.calls).toEqual([["restored"]]);
-    expect(repoRestore.mock.calls).toEqual([["one", "before"]]); expect(confirm).toHaveBeenCalledTimes(3);
+    expect(repoRestore.mock.calls).toEqual([["one", "before", "newest"]]); expect(confirm).toHaveBeenCalledTimes(3);
     await button("See what it changed").click(); expect(review.mock.calls[0][1]).toBe(true);
 });
 

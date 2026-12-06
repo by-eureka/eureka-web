@@ -50,6 +50,7 @@ export default defineConfig({
                 "src/app/components/SourcePane.svelte": { lines: 100 },
                 "src/app/components/Review.svelte": { lines: 100 },
                 "src/app/components/EurekaRail.svelte": { lines: 100, functions: 100 },
+                "src/app/components/ProjectHistory.svelte": { lines: 100, functions: 100, branches: 85 },
                 "src/app/components/AskBox.svelte": { lines: 100 },
                 "src/app/components/ModelKey.svelte": { lines: 100 },
                 "src/app/routes/Status.svelte": { lines: 100, functions: 100 },

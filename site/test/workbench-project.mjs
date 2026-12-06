@@ -253,27 +253,56 @@ async function reloadProjectFiles(page, repoPath) {
 }
 
 async function restoreProjectVersion(page, repo, earlier, previous, expected) {
-    const repoPath = new URL(repo).pathname;
-    const log = page.waitForResponse(r => new URL(r.url()).pathname === repoPath + "/log" && r.ok());
+    const { origin, pathname: repoPath } = new URL(repo);
+    const pid = repoPath.split("/")[2];
+    await page.goto(origin + "/app/files/" + encodeURIComponent("repo:" + pid + ":Helper.lean") + "?project=" + pid);
+    const historyReply = response => new URL(response.url()).pathname === repoPath + "/log" && response.ok();
+    const filteredReply = response => historyReply(response) && new URL(response.url()).searchParams.get("path") === "Helper.lean";
     await page.getByRole("tab", { name: "Versions", exact: true }).click();
-    const { commits } = await (await log).json();
-    assert.equal(commits[0].commit, previous);
-    const index = commits.findIndex(c => c.commit === earlier);
-    assert.ok(index > 0, "the earlier version should be available to restore");
+    const filtered = page.waitForResponse(filteredReply);
+    await page.getByRole("checkbox", { name: /only Helper\.lean/ }).check();
+    const response = await filtered;
+    const { head: seen, commits } = await response.json();
+    assert.equal(seen, previous);
+    assert.equal(commits[0].commit, earlier);
+    const authorization = await response.request().headerValue("authorization");
     const versions = page.getByRole("listitem").filter({ has: page.getByRole("button", { name: "See what changed" }) });
-    const restore = page.waitForResponse(r => r.url() === repo + "/restore" && r.request().method() === "POST");
-    page.once("dialog", dialog => dialog.accept());
-    await versions.nth(index).getByRole("button", { name: "Restore this version" }).click();
-    const restored = await restore;
+    const restoreUrl = repo + "/restore";
+    const clickRestore = async () => {
+        const reply = page.waitForResponse(r => r.url() === restoreUrl && r.request().method() === "POST");
+        page.once("dialog", dialog => dialog.accept());
+        await versions.first().getByRole("button", { name: "Restore this version" }).click();
+        return reply;
+    };
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    await page.route(restoreUrl, async route => { entered.resolve(); await release.promise; await route.continue(); }, { times: 1 });
+    const stale = clickRestore();
+    let concurrent, refreshed;
+    try {
+        await Promise.race([entered.promise, stale]);
+        const edit = await page.request.post(repo + "/commit", { headers: { authorization },
+            data: { base: seen, changes: [{ path: "Main.lean", content: "-- saved during review\n" }] } });
+        assert.equal(edit.status(), 200);
+        concurrent = (await edit.json()).head;
+        refreshed = page.waitForResponse(async r => filteredReply(r) && (await r.json()).head === concurrent);
+    } finally { release.resolve(); }
+    const conflict = await stale;
+    assert.equal(conflict.request().postDataJSON().base, seen);
+    assert.equal(conflict.status(), 409);
+    const file = await page.request.get(repo + "/file?path=Main.lean", { headers: { authorization } });
+    assert.equal((await file.json()).content, "-- saved during review\n");
+    await refreshed;
+    const restored = await clickRestore();
     assert.equal(restored.status(), 200);
-    assert.equal(restored.request().postDataJSON().commit, earlier);
+    assert.deepEqual(restored.request().postDataJSON(), { commit: earlier, base: concurrent });
     const { head, changed } = await restored.json();
     assert.ok(changed && head !== earlier && head !== previous);
+    await page.getByRole("checkbox", { name: /only Helper\.lean/ }).uncheck();
     await page.getByText("Restore the version of " + earlier.slice(0, 10), { exact: true }).waitFor();
     const snapshot = await reloadProjectFiles(page, repoPath);
     assert.equal(snapshot.head, head);
     assert.deepEqual(Object.fromEntries(snapshot.files.map(f => [f.path, f.content])), expected);
-    console.log("Passed signed-in project version restore and reopened both files at the restored head");
+    console.log("Passed signed-in filtered history, concurrent restore conflict, retry and both restored files");
     await checkFileHistorySave(page, repo, head, expected["Main.lean"]);
 }
 

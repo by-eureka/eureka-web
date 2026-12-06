@@ -135,6 +135,24 @@ class Git(Base):
 
 
 class Saving(Base):
+    def test_filtered_history_pins_the_project_tip_and_restore_refuses_a_later_writer(self):
+        self.tables["engine_projects"] = [{"id": PID, "user_id": ALICE["id"]}]
+        target = self.start()
+        base = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "main v2"}]})["head"]
+        history = pg.dispatch("GET", PID, ["log"], ALICE, {}, {"path": "Demo/Basic.lean"})
+        self.assertEqual([entry["commit"] for entry in history["commits"]], [target])
+        current = pg.save(PID, ALICE, {"changes": [{"path": "Demo/Main.lean", "content": "main v3"}]})["head"]
+        with self.assertRaises(pg.Refused) as conflict:
+            pg.restore(PID, ALICE, {"commit": target, "base": base})
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(history["head"], base)
+        self.assertEqual(pg.rev(PID), current)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), "main v3")
+        restored = pg.restore(PID, ALICE, {"commit": target, "base": current})
+        self.assertTrue(restored["changed"])
+        self.assertEqual(pg.read(PID, "Demo/Main.lean"), B)
+        self.assertEqual(pg.read(PID, "Demo/Main.lean", current), "main v3")
+
     def test_save_restores_and_conflicts(self):
         first = self.start()
         result = pg.save(PID, ALICE, {"base": first, "changes": [{"path": "Demo/Basic.lean", "content": "v2"}]})

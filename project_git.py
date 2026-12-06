@@ -21,7 +21,7 @@ may do: owner and editor write, viewer and (for public projects) anyone read.
   POST /repo/<id>/init                 create the repository (from the project's saved files)
   POST /repo/<id>/commit               {message, base, changes: [{path, content} | {path, delete} |
                                         {path, rename}]}: one commit on main
-  POST /repo/<id>/restore              {commit}: a new commit that puts that version back
+  POST /repo/<id>/restore              {commit, base?}: restore that tree if the reviewed tip still matches
   POST /repo/<id>/sources              {arxiv} or {name, text}: add an informal source
   POST /repo/<id>/requests             {workflow, scope, prompt, theorems, parent_id}: ask Eureka
   GET  /repo/<id>/requests/<rid>       its suggestion: [{path, before, after}] against main now
@@ -506,7 +506,8 @@ def restore(pid: str, user: dict, body: dict) -> dict:
     if not target:
         raise Refused("no such version", 404)
     with lock(pid):
-        sha, changed = commit(pid, [], f"Restore the version of {target[:10]}", author_of(user), tree_from=target)
+        sha, changed = commit(pid, [], f"Restore the version of {target[:10]}", author_of(user),
+                              tree_from=target, expected_head=body.get("base"))
     if changed:
         moved(pid, sha)
         event(pid, user, "restored", {"commit": sha, "to": target})
@@ -1006,7 +1007,7 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
             if action in ("tree", "files"):
                 return {"head": None, "files": [], "paths": [], "role": role, "owner": proj["user_id"]}
             if action == "log":
-                return {"commits": []}
+                return {"head": None, "commits": []}
         ref = query.get("ref") or MAIN
         if action == "file":
             head = rev(pid, ref)
@@ -1022,7 +1023,9 @@ def dispatch(method: str, pid: str, rest_of: list[str], user: dict | None, body:
             listed = tree(pid, head)[1] if head else []
             return {"head": head, "role": role, "owner": proj["user_id"], "files": entries, "paths": [{"path": e["path"], "size": e["size"]} for e in listed]}
         if action == "log":
-            return {"commits": log(pid, ref, query.get("path") or None, int(query.get("limit") or 100))}
+            head = rev(pid, ref)
+            commits = log(pid, head, query.get("path") or None, int(query.get("limit") or 100)) if head else []
+            return {"head": head, "commits": commits}
         if action == "diff":
             old = rev(pid, query["from"]) if query.get("from") else None
             new = rev(pid, query.get("to") or MAIN)
