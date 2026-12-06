@@ -85,6 +85,9 @@ jobs:
         run: |
           elan toolchain install "$(cat examples/simple/lean-toolchain)"
           cargo build --locked --manifest-path harness/Cargo.toml
+      - name: Resolve the portal's submitted theorem names with the harness compiler
+        working-directory: web
+        run: python3 tests/contracts/harness_jobs_contract.py ../controller --check-lean
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
         with:
           node-version: 22

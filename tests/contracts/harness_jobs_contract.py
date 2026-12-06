@@ -1,5 +1,7 @@
-"""Check the job builder against a real harness checkout: python3 tests/contracts/harness_jobs_contract.py PATH."""
+"""Run with a harness checkout path. Add --check-lean to compile both input modules with its toolchain."""
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +31,20 @@ class HarnessJobContract(unittest.TestCase):
             for f in files:
                 self.assertEqual((template / f["path"]).read_text(), f["content"])
                 self.assertIn("import " + jobs.module(f["path"]), (template / "Proofs/Challenge.lean").read_text())
+
+            if CHECK_LEAN:
+                # Solve the fixture's holes and ask the real compiler for each name the portal submits.
+                env = {**os.environ, "LEAN_PATH": str(template)}
+                for f in files:
+                    path = template / f["path"]
+                    path.write_text(f["content"].replace("by sorry", "by trivial"))
+                    compiled = subprocess.run(["lean", "-DwarningAsError=true", "-o", str(path.with_suffix(".olean")), f["path"]],
+                                              cwd=template, env=env, capture_output=True, text=True)
+                    self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                challenge = (template / "Proofs/Challenge.lean").read_text()
+                checked = subprocess.run(["lean", "--stdin"], input=challenge + "\n".join("#check @" + n for n in names),
+                                         cwd=template, env=env, capture_output=True, text=True)
+                self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
 
         full = [{"path": f"M{i}.lean", "content": "𝔸" * jobs.MAX_FILE}
                 for i in range(jobs.MAX_PROJECT // jobs.MAX_FILE)]
@@ -63,6 +79,9 @@ class HarnessJobContract(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    CHECK_LEAN = "--check-lean" in sys.argv
+    if CHECK_LEAN:
+        sys.argv.remove("--check-lean")
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     HARNESS = Path(sys.argv.pop()).resolve()
