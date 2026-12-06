@@ -76,7 +76,7 @@ async function checkPersonalFileSharing(page, origin) {
             assert.deepEqual(rows.map(row => row.content), visible ? [source] : []);
             if (visible) {
                 await visitor.waitForFunction(expected => document.querySelector(".cm-content")?.textContent.includes(expected), "signed-in sharing check");
-                assert.equal(await visitor.getByRole("textbox", { name: "Lean source" }).innerText(), source);
+                await checkReaderEditor(visitor, source);
             }
         }
         await readSharedFile(false);
@@ -99,6 +99,35 @@ async function checkPersonalFileSharing(page, origin) {
         }
         console.log("Passed private, public and revoked personal-file reads with two TACC accounts and a signed-out session");
     } finally { await reader.close(); }
+}
+
+async function checkReaderEditor(page, sharedSource) {
+    const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
+    await page.getByText("read-only", { exact: true }).waitFor();
+    assert.equal(await editor.getAttribute("contenteditable"), "false");
+    assert.equal(await editor.innerText(), sharedSource);
+    const symbols = page.getByRole("button", { name: "Ω symbols", exact: true });
+    if (await symbols.getAttribute("aria-pressed") !== "true") await symbols.click();
+    const insert = page.getByRole("button", { name: /^Insert / }).first();
+    assert.ok(await insert.isDisabled());
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await page.getByRole("menuitem", { name: "New", exact: true }).click();
+    await editor.fill("example : True := trivial");
+    await editor.press("End");
+    await insert.click();
+    const draft = await editor.innerText();
+    assert.ok(draft.startsWith("example : True := trivial") && draft.length > "example : True := trivial".length);
+    const wrap = page.getByRole("button", { name: "wrap", exact: true });
+    const wasWrapped = await wrap.getAttribute("aria-pressed") === "true";
+    await wrap.click();
+    await page.getByRole("tab", { name: "Sharing check.lean", exact: true }).getByRole("button").first().click();
+    assert.equal(await editor.getAttribute("contenteditable"), "false");
+    assert.equal(await editor.innerText(), sharedSource);
+    assert.ok(await insert.isDisabled());
+    assert.equal(await editor.evaluate(el => el.classList.contains("cm-lineWrapping")), !wasWrapped);
+    await page.getByRole("tab", { name: "Untitled.lean", exact: true }).getByRole("button").first().click();
+    assert.equal(await editor.innerText(), draft);
+    assert.equal(await editor.getAttribute("contenteditable"), "true");
 }
 
 async function checkProjectWithEngine(page, origin, environment, source, helper) {

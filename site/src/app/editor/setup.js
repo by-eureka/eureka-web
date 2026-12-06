@@ -113,12 +113,19 @@ export function createEditor({
             const head = Math.min(view.state.selection.main.head, text.length);
             view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, selection: keepCursor ? { anchor: head } : { anchor: 0 } });
         },
-        setWrap(on) { view.dispatch({ effects: wrapComp.reconfigure(on ? EditorView.lineWrapping : []) }); },
-        setReadOnly(on) { view.dispatch({ effects: readOnlyComp.reconfigure([EditorState.readOnly.of(on), EditorView.editable.of(!on)]) }); },
+        setWrap(on) {
+            if ((wrapComp.get(view.state) === EditorView.lineWrapping) !== on)
+                view.dispatch({ effects: wrapComp.reconfigure(on ? EditorView.lineWrapping : []) });
+        },
+        setReadOnly(on) {
+            if (view.state.readOnly !== on)
+                view.dispatch({ effects: readOnlyComp.reconfigure([EditorState.readOnly.of(on), EditorView.editable.of(!on)]) });
+        },
         setDiagnostics(messages) { applyDiagnostics(view, messages); },
         setGoalLine(line) { view.dispatch({ effects: setGoalLine.of(line) }); },
         // Insert text at the cursor (replacing a selection), optionally placing the cursor `cursorOffset` into it.
         insert(text, cursorOffset = text.length) {
+            if (view.state.readOnly) return;
             const { from, to } = view.state.selection.main;
             view.dispatch({ changes: { from, to, insert: text }, selection: EditorSelection.cursor(from + cursorOffset), userEvent: "input.palette" });
             view.focus();

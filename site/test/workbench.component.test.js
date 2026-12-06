@@ -4,16 +4,16 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { createFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
-import { listMembers } from "../src/app/data/collab.js";
+import { createFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
+import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
 import { repoFiles, asFile } from "../src/app/data/repo.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
-vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listMembers: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
+vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
@@ -527,4 +527,25 @@ test("renaming a file keeps a sharing change confirmed during the rename", async
     await page.getByRole("button", { name: "File", exact: true }).click();
     await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
     expect(editorText()).toBe(helper);
+});
+
+test.each(["viewer", "editor"])("an unrelated open project leaves a shared file's %s role intact", async role => {
+    await unmount(workbench);
+    workbench = null;
+    history.replaceState(null, "", "/app/files/public-proof?project=algebra");
+    getFile.mockResolvedValue({ id: "public-proof", name: "Public.lean", content: helper, user_id: "another", is_public: true });
+    fileProjects.mockResolvedValue([{ id: "shared-project", name: "Reading group", user_id: "another" }]);
+    myMemberships.mockResolvedValue(new Map([["shared-project", role]]));
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "file", params: { id: "public-proof" } } } });
+    await expect.element(page.getByRole("link", { name: "Reading group", exact: true })).toBeVisible();
+    await expect.element(sourceEditor()).toHaveAttribute("contenteditable", String(role === "editor"));
+    await fileAction("New");
+    await sourceEditor().fill("personal draft");
+    await activateFile("Public.lean");
+    await expect.element(sourceEditor()).toHaveAttribute("contenteditable", String(role === "editor"));
+    expect(editorText()).toBe(helper);
+    if (role === "editor") await sourceEditor().fill(helper + "\n-- shared draft");
+    await activateFile("Untitled.lean");
+    await expect.element(sourceEditor()).toHaveAttribute("contenteditable", "true");
+    expect(editorText()).toBe("personal draft");
 });

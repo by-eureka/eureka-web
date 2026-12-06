@@ -21,10 +21,14 @@ export default defineConfig({
         },
         coverage: {
             provider: "v8",
-            include: ["src/**/*.svelte", "src/**/*.svelte.js"],
+            include: ["src/**/*.svelte", "src/**/*.svelte.js", "src/app/editor/{setup,abbreviation-ext,completion}.js"],
             thresholds: {
+                "src/app/editor/abbreviation-ext.js": { lines: 100, functions: 100 },
+                "src/app/editor/setup.js": { lines: 100, functions: 100 },
+                "src/app/editor/completion.js": { lines: 100, functions: 100 },
+                "src/app/editor/LeanEditor.svelte": { lines: 100, functions: 100 },
                 "src/app/routes/Files.svelte": { lines: 100, functions: 100 },
-                "src/app/routes/Workbench.svelte": { lines: 67 },
+                "src/app/routes/Workbench.svelte": { lines: 70 },
                 "src/app/components/Explorer.svelte": { lines: 96 },
                 "src/app/components/SourcePane.svelte": { lines: 100 },
                 "src/app/components/Review.svelte": { lines: 100 },

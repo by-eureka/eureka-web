@@ -15,5 +15,8 @@ export async function checkEditorInput(page) {
     await editor.press("Escape");
     await editor.pressSequentially(" stays literal");
     assert.match(await editor.innerText(), /-- \\al stays literal$/);
-    console.log("Passed Unicode proof entry, cursor placement and Escape in the signed-in editor");
+    await editor.press("Shift+Home");
+    await editor.pressSequentially("\\alpha");
+    assert.match(await editor.innerText(), /\n\s*α$/);
+    console.log("Passed Unicode proof entry, selected-text replacement, cursor placement and Escape in the signed-in editor");
 }

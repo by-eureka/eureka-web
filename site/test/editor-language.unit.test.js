@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EditorState } from "@codemirror/state";
+import { CompletionContext } from "@codemirror/autocomplete";
+import { leanCompletions, leanCompletion } from "../src/app/editor/completion.js";
 import { foldable, syntaxTree } from "@codemirror/language";
 import { forEachDiagnostic } from "@codemirror/lint";
 import { lean } from "../src/app/editor/lean.js";
@@ -75,4 +77,32 @@ test("Lean diagnostics keep source ranges inside the document, including an empt
     assert.deepEqual(actual.sort(byRange), [...expected].sort(byRange));
     applyDiagnostics(view, []);
     forEachDiagnostic(state, () => assert.fail("Clearing diagnostics retained a previous marker"));
+});
+
+test("Lean completion keeps local declarations, tactics, snippets and qualified names distinct", () => {
+    function complete(doc, explicit = false) {
+        const state = EditorState.create({ doc, extensions: [leanCompletion()] });
+        return leanCompletions(new CompletionContext(state, doc.length, explicit));
+    }
+    assert.equal(complete(""), null);
+    assert.equal(complete("by "), null);
+    assert.equal(complete("x"), null);
+    assert.ok(complete("x", true));
+    assert.equal(complete("by \\al", true), null);
+    const code = "theorem local_name : True := trivial\nlemma local_name : True := trivial\ndef helper := Nat.succ 0\nlemma alt := helper\nlocal";
+    const result = complete(code);
+    assert.equal(result.from, code.lastIndexOf("local"));
+    const matching = label => result.options.filter(o => o.label === label);
+    assert.deepEqual(matching("local_name"), [{ label: "local_name", type: "property", detail: "theorem", boost: 3 }]);
+    assert.equal(matching("helper")[0].detail, "def");
+    assert.equal(matching("alt")[0].detail, "lemma");
+    assert.equal(matching("Nat.succ")[0].type, "text");
+    assert.equal(matching("simp")[0].detail, "tactic");
+    assert.ok(matching("theorem").some(o => o.apply?.includes("sorry")));
+    assert.deepEqual(matching("local"), []);
+    assert.equal(result.validFor.test("α₁.helper'"), true);
+    assert.equal(result.validFor.test("α helper"), false);
+    const large = complete("def keeps := Other.identifier\n-- " + "x".repeat(200000) + "\nke");
+    assert.ok(large.options.some(o => o.label === "keeps"));
+    assert.ok(!large.options.some(o => o.label === "Other.identifier"));
 });

@@ -7,7 +7,7 @@
     // gateway records them for signed-in users, and this browser tab keeps its
     // own last 50 results (stores.sessionRuns).
     import { onDestroy, onMount, untrack } from "svelte";
-    import { SvelteSet } from "svelte/reactivity";
+    import { SvelteMap, SvelteSet } from "svelte/reactivity";
     import LeanEditor from "../editor/LeanEditor.svelte";
     import GoalPanel from "../components/GoalPanel.svelte";
     import Problems from "../components/Problems.svelte";
@@ -54,9 +54,18 @@
     let fileName = $state("Untitled.lean");
     let loadingFile = $state(false);
     const owned = $derived(!file || (auth.session && file.user_id === auth.session.user.id));
-    // Projects this file belongs to, with my role in each ("shared via project …").
-    let shared = $state([]); // [{id, name, user_id, role}]
-    const editorRole = $derived(shared.some((p) => p.role === "owner" || p.role === "editor") || currentProject?.role === "owner" || currentProject?.role === "editor");
+    const fileRoles = new SvelteMap();
+    const mayWrite = (p) => p?.role === "owner" || p?.role === "editor";
+    function projectsFor(f) {
+        if (!f) return [];
+        const projects = new Map((fileRoles.get(f.id) ?? []).map(p => [p.id, p]));
+        for (const p of [...explorerData.projects, currentProject]) {
+            if (p && (f.repo?.pid === p.id || p.files?.some(row => row.id === f.id))) projects.set(p.id, p);
+        }
+        return [...projects.values()];
+    }
+    const shared = $derived(projectsFor(file));
+    const editorRole = $derived(shared.some(mayWrite));
     const readOnly = $derived(!!file && !owned && !editorRole);
     let pendingLine = $state(null); // from a #L<n> hash: jump once the editor is ready
     const dirty = $derived(file ? text !== file.content : text.trim() !== "" && text !== DEFAULT_CONTENT);
@@ -664,15 +673,14 @@
             if (!f) { toast("That file does not exist or is private.", { tone: "rose" }); navigate(href("workbench"), { replace: true }); return; }
             const m = /^#L(\d+)/.exec(location.hash);
             const line = m ? Number(m[1]) : null;
-            shared = [];
             let roles = [];
             if (auth.session) {
                 try {
                     const [projects, memberships] = await Promise.all([fileProjects(id), myMemberships()]);
                     roles = projects.map((p) => ({ ...p, role: p.user_id === auth.session.user.id ? "owner" : memberships.get(p.id) ?? null }));
-                    shared = roles;
                 } catch { /* not shared with me */ }
             }
+            fileRoles.set(id, roles);
             // A file inside one of my projects makes that the current project (the Explorer expands it).
             const pid = projectHint ?? roles.find((p) => p.role)?.id ?? null;
             if (pid && currentProject?.id !== pid) { const known = explorerData.projects.find((p) => p.id === pid); if (known) currentProject = known; else await loadProjectFromQuery(pid); }
@@ -710,7 +718,7 @@
     }
     async function saveTab(tab) {
         if (!auth.session) throw new Error("Sign in to save files.");
-        if (tab.key === activeKey && readOnly) throw new Error("Save a copy to keep edits to this read-only file.");
+        if (tab.file && tab.file.user_id !== auth.session.user.id && !projectsFor(tab.file).some(mayWrite)) throw new Error("Save a copy to keep edits to this read-only file.");
         const original = tab.file;
         const active = tab.key === activeKey;
         const submitted = active ? text : tab.text;
@@ -1040,7 +1048,7 @@
             {/snippet}
             {#snippet children({ close })}
                 <button type="button" role="menuitem" class={menuItem} onclick={() => newFile()}>New</button>
-                {#if currentProject && editorRole}<button type="button" role="menuitem" class={menuItem} onclick={() => (saveAs = { name: "", mode: "newInProject", project: currentProject })}>New file in {currentProject.name}…</button>{/if}
+                {#if mayWrite(currentProject)}<button type="button" role="menuitem" class={menuItem} onclick={() => (saveAs = { name: "", mode: "newInProject", project: currentProject })}>New file in {currentProject.name}…</button>{/if}
                 <button type="button" role="menuitem" class={menuItem} onclick={showOpen}>Open…</button>
                 <button type="button" role="menuitem" class={menuItem} onclick={save} disabled={saving}>Save <span class="ml-auto {kbd}">⌘S</span></button>
                 {#if showTabs}<button type="button" role="menuitem" class={menuItem} onclick={saveAll} disabled={saving}>Save all <span class="ml-auto {kbd}">⌘⇧S</span></button>{/if}
@@ -1118,9 +1126,9 @@
             The engine isn't reachable: {catalog.error}. <button type="button" class="underline" onclick={() => loadCatalog(true)}>Retry</button>
         </div>
     {/if}
-    {#if file && !owned && (shared.length || currentProject)}
+    {#if file && !owned && shared.length}
         <div class="flex flex-wrap items-center gap-3 border-b px-3 py-1.5 text-sm {editorRole ? 'border-sky-400/20 bg-sky-400/[0.05] text-sky-200' : 'border-amber-300/20 bg-amber-300/[0.05] text-amber-200'}">
-            Shared via project {#each (shared.length ? shared : [currentProject]) as p, i}<a href={href("project", { id: p.id })} class="font-medium underline">{p.name}</a>{i < (shared.length ? shared : [currentProject]).length - 1 ? ", " : ""}{/each}
+            Shared via project {#each shared as p, i}<a href={href("project", { id: p.id })} class="font-medium underline">{p.name}</a>{i < shared.length - 1 ? ", " : ""}{/each}
             {#if editorRole}· you can edit and save it; versions are kept under your account.{:else}· read-only for you (viewer); fork it to edit.{/if}
             {#if !editorRole}<button type="button" onclick={fork} class="{btn} h-7 text-xs">Fork to my files</button>{/if}
         </div>
@@ -1172,13 +1180,13 @@
                     {/key}
                 </div>
             {/if}
-            <div class="min-h-0 flex-1 {welcome || (reviewing && repoProject) ? 'hidden' : ''}">
+            <div class="min-h-[24rem] flex-1 lg:min-h-0 {welcome || (reviewing && repoProject) ? 'hidden' : ''}">
                 <LeanEditor bind:value={text} bind:editor {readOnly} placeholder="-- Type Lean here. \alpha gives α, \to gives →. Ctrl+Enter checks the file."
-                    minHeight="24rem"
+                    minHeight="0"
                     onrun={() => execute("check")} onrungoals={() => execute("extract_proof_states")} onsave={save}
                     oncursor={(c) => (cursor = c)} onabbreviation={(a) => (abbreviation = a)} />
             </div>
-            {#if prefs.palette}<SymbolPalette oninsert={insertSymbol} onclose={() => (prefs.palette = false)} />{/if}
+            {#if prefs.palette}<SymbolPalette {readOnly} oninsert={insertSymbol} onclose={() => (prefs.palette = false)} />{/if}
             <Problems problems={multi ? multi.problems : diag.problems} onjump={jump} stale={multi ? false : stale} bind:open={prefs.problemsOpen} />
             <!-- Status bar -->
             <div class="flex h-7 items-center gap-3 border-t border-white/10 px-3 font-mono text-[11px] text-zinc-500">
