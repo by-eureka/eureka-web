@@ -19,6 +19,25 @@ afterEach(() => {
     document.body.replaceChildren();
 });
 
+test("the rendered proof-hole and comment highlights follow the active palette", async () => {
+    const source = "example : True := by sorry\n-- sorry";
+    const view = open(source);
+    view.dom.style.setProperty("--color-rose-300", "rgb(180, 10, 40)");
+    view.dom.style.setProperty("--color-zinc-500", "rgb(100, 110, 120)");
+    const colorOf = text => {
+        const span = [...view.contentDOM.querySelectorAll(".cm-line span")].find(node => node.textContent === text);
+        return span && getComputedStyle(span).color;
+    };
+    await vi.waitFor(() => expect(colorOf("sorry")).toBe("rgb(180, 10, 40)"));
+    expect(colorOf("-- sorry")).toBe("rgb(100, 110, 120)");
+    editor.goTo(1, source.indexOf("sorry"));
+    view.dom.style.setProperty("--color-rose-300", "rgb(122, 32, 58)");
+    expect(colorOf("sorry")).toBe("rgb(122, 32, 58)");
+    expect(colorOf("-- sorry")).toBe("rgb(100, 110, 120)");
+    expect(view.state.selection.main.head).toBe(source.indexOf("sorry"));
+    expect(editor.getDoc()).toBe(source);
+});
+
 test("typing in the real Lean editor converts symbols, places the cursor inside brackets and respects Escape", async () => {
     const view = open();
     await userEvent.keyboard("\\forall x, \\<>p");

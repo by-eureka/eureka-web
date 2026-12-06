@@ -214,6 +214,26 @@ test.each(["guest", "account"])("opening a shared line link as a %s selects its 
     expect(location.hash).toBe("#L3");
 });
 
+test("the symbol palette inserts at the editor selection and keeps the cursor after a supplementary character", async () => {
+    const previous = prefs.palette;
+    try {
+        await sourceEditor().fill("");
+        prefs.palette = true;
+        const picker = page.getByRole("region", { name: "Symbol palette" });
+        await picker.getByRole("tab", { name: "Sets", exact: true }).click();
+        const powerSet = picker.getByRole("button", { name: /^Insert 𝒫,/ });
+        await expect.element(powerSet).toHaveAttribute("title", "\\McP");
+        await powerSet.click();
+        await expect.element(page.getByText("Ln 1, Col 3", { exact: true })).toBeVisible();
+        await picker.getByRole("button", { name: /^Insert ∈,/ }).click();
+        expect(editorText()).toBe("𝒫∈");
+        await expect.element(page.getByText("Ln 1, Col 4", { exact: true })).toBeVisible();
+        await picker.getByRole("button", { name: "Hide palette" }).click();
+        await expect.element(picker).not.toBeInTheDocument();
+        expect(editorText()).toBe("𝒫∈");
+    } finally { prefs.palette = previous; }
+});
+
 test("the API tab copies each language using the same unsaved project sources as a run", async () => {
     await openSecondFile();
     await activateFile("Helper.lean");

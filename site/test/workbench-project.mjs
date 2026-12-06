@@ -134,7 +134,19 @@ async function checkReaderEditor(page, sharedSource) {
 }
 
 async function checkProjectWithEngine(page, origin, environment, source, helper) {
-    await source.fill(helper);
+    const prefix = helper + "\n\nexample : ", suffix = " n : Nat, n = n := fun _ => rfl";
+    const quantified = prefix + "∀" + suffix;
+    await source.fill("");
+    await page.keyboard.insertText(prefix);
+    const symbols = page.getByRole("button", { name: "Ω symbols", exact: true });
+    const alreadyOpen = await symbols.getAttribute("aria-pressed") === "true";
+    if (!alreadyOpen) await symbols.click();
+    const picker = page.getByRole("region", { name: "Symbol palette" });
+    await picker.getByRole("tab", { name: "Logic", exact: true }).click();
+    await picker.getByRole("button", { name: /^Insert ∀,/ }).click();
+    await page.keyboard.insertText(suffix);
+    assert.equal((await source.locator(".cm-line").allTextContents()).join("\n"), quantified);
+    if (!alreadyOpen) await picker.getByRole("button", { name: "Hide palette" }).click();
     const check = origin + "/api/v1/check";
     async function checkBoth(draft) {
         const mainReply = page.waitForResponse(r => r.url() === check && r.request().postDataJSON()?.content?.includes("theorem project_result"));
@@ -147,13 +159,14 @@ async function checkProjectWithEngine(page, origin, environment, source, helper)
         return Promise.all([checkedMain.json(), checkedHelper.json()]);
     }
 
-    for (const result of await checkBoth(helper)) {
+    for (const result of await checkBoth(quantified)) {
         assert.equal(result.okay, true, "Lean should accept both files, including the module that imports the open draft");
         assert.deepEqual(result.failed_declarations, []);
         assert.equal(result.info.environment, environment);
     }
     await page.getByText("All 2 files check", { exact: true }).waitFor();
-    assert.equal(await source.innerText(), helper);
+    assert.equal((await source.locator(".cm-line").allTextContents()).join("\n"), quantified);
+    console.log("Passed the palette-inserted quantifier through both real Lean project checks");
 
     const broken = "theorem helper_result : False := by trivial";
     await source.fill(broken);

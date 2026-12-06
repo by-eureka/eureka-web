@@ -3,10 +3,55 @@ import test from "node:test";
 import { EditorState } from "@codemirror/state";
 import { CompletionContext } from "@codemirror/autocomplete";
 import { leanCompletions, leanCompletion } from "../src/app/editor/completion.js";
-import { foldable, syntaxTree } from "@codemirror/language";
+import { foldable, highlightingFor, syntaxTree } from "@codemirror/language";
 import { forEachDiagnostic } from "@codemirror/lint";
 import { lean } from "../src/app/editor/lean.js";
 import { applyDiagnostics, toDiagnostics } from "../src/app/editor/diagnostics.js";
+
+import { getStyleTags, tags } from "@lezer/highlight";
+import { leanHighlight, editorTheme } from "../src/app/editor/theme.js";
+import { palette } from "../src/app/editor/palette.js";
+import { replacement } from "../src/app/editor/abbreviations.js";
+import shortcuts from "../src/app/editor/abbreviations.json" with { type: "json" };
+
+test("Lean highlights proof holes distinctly from tactics, identifiers, comments and quoted text", () => {
+    const doc = 'theorem sample : True := by sorry\n-- sorry\n#check "sorry"\nexample : True := by trivial';
+    const state = EditorState.create({ doc, extensions: [lean(), editorTheme, leanHighlight] });
+    const styles = new Map();
+    syntaxTree(state).iterate({ enter(node) {
+        if (node.node.firstChild) return;
+        const rule = getStyleTags(node);
+        if (rule) styles.set(doc.slice(node.from, node.to), highlightingFor(state, rule.tags));
+    } });
+    const hole = styles.get("sorry");
+    assert.ok(hole);
+    assert.equal(hole, highlightingFor(state, [tags.invalid]));
+    for (const token of ["trivial", "sample", "-- sorry", '"sorry"']) {
+        assert.ok(styles.get(token), token);
+        assert.notEqual(styles.get(token), hole, token);
+    }
+    assert.equal(styles.get("theorem"), styles.get("example"));
+});
+
+test("each symbol-palette hint is a shortest abbreviation that inserts that exact symbol", () => {
+    const shortest = new Map();
+    for (const [shortcut, value] of Object.entries(shortcuts)) {
+        const symbol = value.replace("$CURSOR", "");
+        shortest.set(symbol, Math.min(shortest.get(symbol) ?? Infinity, shortcut.length));
+    }
+    assert.equal(new Set(palette.map(group => group.title)).size, palette.length);
+    for (const { title, items } of palette) {
+        assert.ok(items.length, title);
+        assert.equal(new Set(items.map(item => item.symbol)).size, items.length, title);
+        for (const { symbol, abbreviation } of items) {
+            if (!shortest.has(symbol)) assert.equal(abbreviation, null, symbol);
+            else {
+                assert.equal(abbreviation?.length, shortest.get(symbol), symbol);
+                assert.equal(replacement(abbreviation).text, symbol);
+            }
+        }
+    }
+});
 
 function tokens(source) {
     const state = EditorState.create({ doc: source, extensions: [lean()] });
