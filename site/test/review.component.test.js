@@ -37,7 +37,8 @@ test("after a concurrent edit the reviewer can reload and accept exactly what is
     await page.getByRole("button", { name: "Accept all" }).click();
     expect(resolveRequest).toHaveBeenLastCalledWith("project", "request", "accept",
         { base: "later", files: { "Main.lean": file.after }, whole: true });
-    expect(ondone).toHaveBeenCalledWith("accepted", { status: "accepted", head: "published" });
+    expect(ondone).toHaveBeenCalledWith("accepted", { status: "accepted", head: "published" },
+        [{ ...file, before: "theorem n : True := by decide" }]);
 });
 
 test("keeping an intact deletion removes the file and preserves decisions while switching files", async () => {
@@ -109,4 +110,5 @@ test("rejecting the addition of a new file keeps it absent when the reviewer kee
     await page.getByRole("button", { name: "Keep what I left" }).click();
     expect(resolveRequest).toHaveBeenCalledWith("project", "request", "accept",
         { base: "seen", files: { "Main.lean": file.after }, whole: false });
+    expect(ondone.mock.lastCall[2]).toEqual([file]);
 });

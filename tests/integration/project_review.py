@@ -39,18 +39,24 @@ def main():
     path = "Review.lean"
     before = "theorem reviewed : True := sorry\n"
     after = "theorem reviewed : True := trivial\n"
-    base = projects.save(pid, user, {"changes": [{"path": path, "content": before}]})["head"]
-    request = projects.ask(pid, project, user, {"workflow": "autoprove", "theorems": ["reviewed"],
-                                                "scope": {"kind": "file", "path": path}})
+    paper = r"\begin{lemma}[Unit] True.\end{lemma}"
+    source = {"path": "sources/review.tex", "start": 0, "end": len(paper), "quote": paper, "label": "Lemma (Unit)"}
+    linked = "Passage.lean"
+    existing = "namespace Existing\ntheorem claim : True := trivial\nend Existing\n"
+    formalized = existing + "\nnamespace Paper\ntheorem claim : True := trivial\nend Paper\n"
+    base = projects.save(pid, user, {"changes": [{"path": path, "content": before}, {"path": linked, "content": existing},
+                                               {"path": source["path"], "content": paper}]})["head"]
+    request = projects.ask(pid, project, user, {"workflow": "formalize", "theorems": [],
+                                                "scope": {"kind": "file", "path": path, "source": source}})
     job, = worker.api("PATCH", f"?id=eq.{request['job_id']}&status=eq.queued", {"status": "running"})
     inputs = projects.job_inputs(job)
     assert next(f["content"] for f in inputs["spec"]["files"] if f["path"] == path) == before
     worker.finish(job, "reported", "Review candidate ready", report="Review this candidate.",
-                  files=[{"path": path, "content": after}])
+                  files=[{"path": path, "content": after}, {"path": linked, "content": formalized}])
     saved = projects.request_row(pid, request["id"])
     assert saved["status"] == "suggested" and saved["verified"] is False
     print(json.dumps({"project": pid, "request": request["id"], "base": base, "result_commit": saved["result_commit"],
-                      "path": path, "before": before, "after": after}))
+                      "path": path, "before": before, "after": after, "source": source, "linked": linked, "formalized": formalized}))
 
 
 if __name__ == "__main__":

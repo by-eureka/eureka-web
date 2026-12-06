@@ -117,7 +117,7 @@ test("project subscriptions deliver deletions and live head changes, then releas
 
 test("all project data operations surface PostgREST failures", async t => {
     transport(t, () => Response.json({ code: "42501", message: "unavailable" }, { status: 403 }));
-    for (const act of [repo.listRequests, repo.jobProgress, repo.listLinks, repo.addLink, repo.removeLink,
+    for (const act of [repo.listRequests, repo.jobProgress, repo.listLinks, repo.addLink, repo.addLinks, repo.removeLink,
         files.listFiles, files.listFileNames, files.getFile, () => files.createFile({ name: "A" }),
         () => files.saveFile("a", {}), files.deleteFile, files.listVersions])
         await assert.rejects(act("a"), { code: "42501" });
@@ -269,4 +269,11 @@ test("file history distinguishes a missing path at an old revision from an inter
     await assert.rejects(listVersions(id), { message: "Snapshot unavailable", status: 503 });
     offline = false;
     assert.deepEqual((await listVersions(id)).map(v => [v.id, v.content]), [["latest", "#check Nat"]]);
+});
+
+test("all passage links from one acceptance use one PostgREST insert", async t => {
+    const requests = transport(t, () => new Response(null, { status: 201 }));
+    const links = ["Paper.first", "Paper.second"].map(decl => ({ project_id: "p", request_id: "r", path: "Proof.lean", decl }));
+    await repo.addLinks(links);
+    assert.deepEqual(requests.map(r => [r.method, r.path, r.body]), [["POST", "/rest/v1/project_links", links]]);
 });

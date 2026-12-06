@@ -22,6 +22,7 @@ export async function checkSourcePassage(page, origin, project, headers, destina
         await editor.click();
         await editor.press("ControlOrMeta+Home");
         await page.getByRole("tab", { name: "Sources", exact: true }).click();
+        await page.getByRole("tabpanel").getByRole("button", { name: "paper.tex", exact: true }).click();
         await page.getByRole("button", { name: "Formalize this", exact: true }).click();
         const quote = text.slice(text.indexOf("\\begin"), text.indexOf("\\end{lemma}") + "\\end{lemma}".length);
         assert.equal((await dialog.locator("p.whitespace-pre-wrap").textContent()).replaceAll("\r\n", "\n"), quote.replaceAll("\r\n", "\n"));

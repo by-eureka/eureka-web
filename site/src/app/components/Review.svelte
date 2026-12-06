@@ -70,19 +70,21 @@
     const untouched = (f) => finalOf(f) === f.after;
 
     async function accept(all) {
+        const done = ondone;
         keep();
         working = true;
         try {
-            const out = {};
+            const changes = [];
             for (const f of files) {
                 const text = all ? f.after : finalOf(f);
-                if (text !== f.before) out[f.path] = text;   // null deletes the file
+                if (text !== f.before) changes.push({ path: f.path, before: f.before, after: text });
             }
-            if (!Object.keys(out).length) { await resolveRequest(project.id, request.id, "reject"); toast("Nothing was kept; the suggestion is turned down.", { timeout: 3000 }); ondone?.("rejected"); return; }
+            if (!changes.length) { await resolveRequest(project.id, request.id, "reject"); toast("Nothing was kept; the suggestion is turned down.", { timeout: 3000 }); done?.("rejected"); return; }
             const whole = all || files.every(untouched);
+            const out = Object.fromEntries(changes.map(f => [f.path, f.after]));
             const r = await resolveRequest(project.id, request.id, "accept", { files: out, whole, base: reviewedHead });
             toast(whole ? "Accepted. It is in your project now." : "The changes you kept are in your project now.", { tone: "emerald", timeout: 3000 });
-            ondone?.("accepted", r);
+            done?.("accepted", r, changes);
         } catch (e) {
             if (e.status === 409) error = e.message;
             else toast(e.message || String(e), { tone: "rose" });
@@ -90,8 +92,9 @@
         finally { working = false; }
     }
     async function reject() {
+        const done = ondone;
         working = true;
-        try { await resolveRequest(project.id, request.id, "reject"); toast("Turned down. Nothing in your project changed.", { timeout: 2500 }); ondone?.("rejected"); }
+        try { await resolveRequest(project.id, request.id, "reject"); toast("Turned down. Nothing in your project changed.", { timeout: 2500 }); done?.("rejected"); }
         catch (e) { toast(e.message || String(e), { tone: "rose" }); }
         finally { working = false; }
     }

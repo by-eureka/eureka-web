@@ -6,7 +6,7 @@ import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
 import { createFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
-import { repoFiles, asFile, listRequests, watchProject } from "../src/app/data/repo.js";
+import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
 import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.js";
@@ -17,7 +17,7 @@ vi.mock(import("../src/app/data/projects.js"), async original => ({
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/explorer.js"), async original => ({ ...await original(), loadExplorer: vi.fn() }));
-vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn() }));
+vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn(), suggestionOf: vi.fn(), resolveRequest: vi.fn(), addLinks: vi.fn(), listLinks: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 
@@ -941,4 +941,116 @@ test.each([false, true])("an explicit file selection survives a delayed initial 
     expect(editorText()).toBe(expectedFile.content);
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await expect.element(page.getByRole("menuitem", { name: "Check all files of " + expectedProject.name })).toBeVisible();
+});
+
+const sourceScope = { path: "sources/paper.tex", start: 18, end: 42, quote: "A bound on x.", label: "Lemma 1" };
+const reviewRequest = { id: "request", project_id: project.id, workflow: "formalize", status: "suggested",
+    user_id: "tester", author_email: "reader@example.test", created_at: "2026-01-01T00:00:00Z",
+    scope: { source: sourceScope }, result_commit: "candidate" };
+const added = "namespace Paper\ntheorem bound : True := trivial\nend Paper";
+async function openPassageReview() {
+    listRequests.mockResolvedValue([reviewRequest]);
+    suggestionOf.mockResolvedValue({ head: "opened", files: [
+        { path: "Main.lean", before: main, after: main + "\n" + added },
+        { path: "notes.md", before: "", after: "theorem paperNote : True := trivial" },
+        { path: "Old.lean", before: helper, after: null },
+    ] });
+    await page.getByRole("tab", { name: "Eureka", exact: true }).click();
+    await page.getByRole("button", { name: "Review the changes" }).click();
+    return page.getByRole("region", { name: "Review", exact: true });
+}
+
+test("a passage records only declarations kept in that review when Git updates arrive before the acceptance reply", async () => {
+    const review = await openPassageReview();
+    const submitted = Promise.withResolvers();
+    resolveRequest.mockReturnValueOnce(submitted.promise);
+    await review.getByRole("button", { name: "Accept all" }).click();
+    expect(resolveRequest.mock.calls[0][3].files["Old.lean"]).toBeNull();
+    const changed = [{ path: "Main.lean", content: main + "\n" + added }, { path: "Helper.lean", content: helper + "\ntheorem unrelated : True := trivial" }];
+    repoFiles.mockResolvedValue({ head: "published", files: changed });
+    watchProject.mock.calls.at(-1)[1].onProject({ head: "published" });
+    await vi.waitFor(() => expect(repoFiles.mock.calls.length).toBeGreaterThan(1));
+    await tick();
+    submitted.resolve({ head: "published", status: "accepted" });
+    await vi.waitFor(() => expect(addLinks).toHaveBeenCalledOnce());
+    expect(addLinks.mock.calls[0][0]).toEqual([{ project_id: project.id, request_id: "request", source_path: sourceScope.path,
+        start_offset: 18, end_offset: 42, quote: sourceScope.quote, label: "Lemma 1", decl: "Paper.bound", path: "Main.lean" }]);
+    await expect.element(review).not.toBeInTheDocument();
+});
+
+test("an old acceptance can finish while a newer review stays open", async () => {
+    const review = await openPassageReview();
+    const submitted = Promise.withResolvers();
+    resolveRequest.mockReturnValueOnce(submitted.promise);
+    await review.getByRole("button", { name: "Accept all" }).click();
+    await review.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Review the changes" }).click();
+    await expect.element(review.getByRole("button", { name: "Accept all" })).toBeVisible();
+    submitted.resolve({ head: "accepted", status: "accepted" });
+    await vi.waitFor(() => expect(addLinks).toHaveBeenCalledOnce());
+    await expect.element(review.getByRole("button", { name: "Accept all" })).toBeVisible();
+});
+
+test("an accepted review reports a failed link write without retrying the Git decision", async () => {
+    const review = await openPassageReview();
+    resolveRequest.mockResolvedValue({ head: "accepted", status: "accepted" });
+    addLinks.mockRejectedValue(new Error("database offline"));
+    await review.getByRole("button", { name: "Accept all" }).click();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toContain("Could not save passage links: database offline"));
+    expect(resolveRequest).toHaveBeenCalledOnce();
+    expect(addLinks).toHaveBeenCalledOnce();
+    await expect.element(review).not.toBeInTheDocument();
+});
+
+test("following a passage uses the qualified declaration in the file that actually opens", async () => {
+    const source = { path: sourceScope.path, content: "\\begin{lemma}[Bound] A bound.\\end{lemma}" };
+    const previous = "namespace Other\ntheorem bound : True := trivial\nend Other\n" + added;
+    const current = "-- line added after the project snapshot\n\n" + previous;
+    const link = { ...sourceScope, id: "linked", source_path: source.path, start_offset: 0, end_offset: source.content.length,
+        decl: "Paper.bound", path: "Main.lean" };
+    listLinks.mockResolvedValue([link, { ...link, id: "missing", decl: "Paper.missing" }, { ...link, id: "deleted", decl: "Paper.deleted", path: "Gone.lean" }]);
+    repoFiles.mockResolvedValue({ head: "with-source", files: [source, { path: "Main.lean", content: previous }] });
+    await page.getByRole("tab", { name: "Eureka", exact: true }).click();
+    await vi.waitFor(() => expect(watchProject).toHaveBeenCalled());
+    watchProject.mock.calls.at(-1)[1].onProject({ head: "with-source" });
+    await page.getByRole("tab", { name: "Sources", exact: true }).click();
+    getFile.mockResolvedValue({ ...files[1], content: current });
+    await page.getByRole("button", { name: "Paper.bound", exact: true }).click();
+    await expect.element(page.getByText("Ln 7, Col 1", { exact: true })).toBeVisible();
+    expect(editorText()).toBe(current);
+    await page.getByRole("button", { name: "Paper.missing", exact: true }).click();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toContain("Paper.missing is no longer in Main.lean"));
+    await page.getByRole("button", { name: "Paper.deleted", exact: true }).click();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toContain("Gone.lean is no longer in the project"));
+});
+
+test("switching projects during an acceptance saves the passage links in the original project", async () => {
+    const oldReview = await openPassageReview();
+    const submitted = Promise.withResolvers();
+    resolveRequest.mockReturnValueOnce(submitted.promise);
+    await oldReview.getByRole("button", { name: "Accept all" }).click();
+    const geometry = { id: "geometry", name: "Geometry", repo: true, role: "owner",
+        files: [asFile("geometry", "Plane.lean", "theorem plane : True := trivial", { owner: "tester", head: "other" })] };
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, repo: true, role: "owner", files }, geometry], files: [] });
+    prefs.explorer = true;
+    const folder = page.getByRole("treeitem", { name: "Geometry", exact: true });
+    await expect.element(folder).toBeVisible();
+    if (folder.element().getAttribute("aria-expanded") === "false") await folder.getByRole("button").first().click();
+    await page.getByRole("treeitem", { name: "Plane.lean", exact: true }).getByRole("button", { name: "Plane.lean", exact: true }).click();
+    await expect.element(oldReview).not.toBeInTheDocument();
+    const selected = page.getByRole("tab", { name: "Plane.lean", selected: true });
+    await expect.element(selected).toBeVisible();
+    submitted.resolve({ status: "accepted", head: "algebra-commit" });
+    await vi.waitFor(() => expect(addLinks).toHaveBeenCalledOnce());
+    expect(addLinks.mock.lastCall[0].map(l => [l.project_id, l.decl])).toEqual([[project.id, "Paper.bound"]]);
+    await expect.element(selected).toBeVisible();
+});
+
+test("turning down a suggestion leaves its passage unlinked", async () => {
+    const review = await openPassageReview();
+    resolveRequest.mockResolvedValue({ status: "rejected" });
+    await review.getByRole("button", { name: "Turn down", exact: true }).click();
+    await expect.element(review).not.toBeInTheDocument();
+    expect(resolveRequest).toHaveBeenCalledWith(project.id, reviewRequest.id, "reject");
+    expect(addLinks).not.toHaveBeenCalled();
 });

@@ -134,6 +134,11 @@ export async function addLink(link) {
     if (error) throw error;
     return data;
 }
+// Insert the links for one accepted review together.
+export async function addLinks(links) {
+    const { error } = await db.from("project_links").insert(links);
+    if (error) throw error;
+}
 export async function removeLink(id) {
     const { error } = await db.from("project_links").delete().eq("id", id);
     if (error) throw error;

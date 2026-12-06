@@ -22,7 +22,8 @@ export async function checkProjectReview(page, origin, fixture, environment) {
         assert.equal(result.status(), 200);
         return (await result.json()).head;
     };
-    const latest = await save([{ path, content: "-- collaborator's draft\n" }]);
+    const concurrent = fixture.before + "-- collaborator's draft\n";
+    const latest = await save([{ path, content: concurrent }]);
     const accept = async () => {
         const result = page.waitForResponse(r => r.url() === endpoint + "/accept" && r.request().method() === "POST");
         await review.getByRole("button", { name: "Accept all" }).click();
@@ -31,11 +32,13 @@ export async function checkProjectReview(page, origin, fixture, environment) {
     assert.equal((await accept()).status(), 409);
     await review.getByRole("alert").filter({ hasText: path }).waitFor();
     const getFile = async name => (await (await page.request.get(repo + "/file?path=" + name, { headers })).json()).content;
-    assert.equal(await getFile(path), "-- collaborator's draft\n");
+    assert.equal(await getFile(path), concurrent);
     const reload = page.waitForResponse(r => r.url() === endpoint && r.ok());
     await review.getByRole("button", { name: "Reload review" }).click();
     assert.equal((await (await reload).json()).head, latest);
-    await save([{ path: "Other.lean", content: "-- unrelated edit\n" }]);
+    const unrelated = "theorem unrelated : True := trivial\n";
+    await save([{ path: "Other.lean", content: unrelated }]);
+    const linking = page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === "/rest/v1/project_links");
     const accepted = await accept();
     assert.equal(accepted.status(), 200);
     assert.equal(accepted.request().postDataJSON().base, latest);
@@ -53,7 +56,29 @@ export async function checkProjectReview(page, origin, fixture, environment) {
         assert.equal((await verdict.json()).okay, true);
         console.log("Compiled Lean verified the accepted Git file against the original request");
     }
-    assert.equal(await getFile("Other.lean"), "-- unrelated edit\n");
+    assert.equal(await getFile("Other.lean"), unrelated);
+    const inserted = await linking;
+    assert.equal(inserted.status(), 201);
+    const url = new URL(inserted.url());
+    url.search = new URLSearchParams({ request_id: "eq." + request, select: "project_id,source_path,start_offset,end_offset,quote,label,decl,path" });
+    const stored = await page.request.get(url.href, { headers: { ...headers, apikey: await inserted.request().headerValue("apikey") } });
+    assert.equal(stored.status(), 200);
+    assert.deepEqual(await stored.json(), [{ project_id: project, source_path: fixture.source.path,
+        start_offset: fixture.source.start, end_offset: fixture.source.end, quote: fixture.source.quote,
+        label: fixture.source.label, decl: "Paper.claim", path: fixture.linked }]);
+    await page.goto(origin + "/app/?project=" + project);
+    await page.getByRole("tab", { name: "Sources", exact: true }).click();
+    await page.getByRole("tabpanel").getByRole("button", { name: "review.tex", exact: true }).click();
+    await page.getByRole("button", { name: "Paper.claim", exact: true }).click();
+    await page.getByRole("tab", { name: fixture.linked, selected: true }).waitFor();
+    const expectedLine = fixture.formalized.split("\n").lastIndexOf("theorem claim : True := trivial") + 1;
+    await page.getByText("Ln " + expectedLine + ", Col 1", { exact: true }).waitFor();
+    if (environment) {
+        const compiled = await page.request.post(origin + "/api/v1/check", { headers, data: { environment, content: await getFile(fixture.linked) } });
+        assert.equal(compiled.status(), 200);
+        assert.equal((await compiled.json()).okay, true);
+    }
+    console.log("Passed persisted passage link, same-name declaration navigation and accepted source readback");
     await checkThreadReply(page, repo, headers, snapshot.request, stopped);
     await checkSourcePassage(page, origin, project, headers, path);
     console.log("Passed worker suggestion delivery, stale review, reload and Git acceptance in signed-in Chromium");

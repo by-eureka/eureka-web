@@ -10,7 +10,7 @@
     import { badge, btn, primary, small, input as inputClass, textarea as textareaClass, focus, link } from "../lib/styles.js";
 
     // sources: [{path, content}] of the project; files: its Lean files as they stand.
-    let { project, sources = [], files = [], canWrite = false, head = null, onformalize, onjump, onadded } = $props();
+    let { project, sources = [], files = [], canWrite = false, head = null, linksVersion = 0, onformalize, onjump, onadded } = $props();
     let path = $state(null);
     let adding = $state(null); // null | {mode: arxiv | text, arxiv, name, text, busy}
     let links = $state([]);
@@ -26,7 +26,7 @@
     const covered = $derived(statements.filter((b) => linkAt(b).length).length);
 
     $effect(() => {
-        void head;
+        void head; void linksVersion;
         let current = true;
         links = [];
         listLinks(project.id).then(rows => { if (current) links = rows; }).catch(() => {});

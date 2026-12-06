@@ -39,11 +39,11 @@
     import ProjectHistory from "../components/ProjectHistory.svelte";
     import SourcePane from "../components/SourcePane.svelte";
     import Welcome from "../components/Welcome.svelte";
-    import { repoFiles, isLean, isSource, isRepoId, parseRepoId, addLink, suggestionOf } from "../data/repo.js";
+    import { repoFiles, isLean, isSource, isRepoId, parseRepoId, addLinks } from "../data/repo.js";
     import { createProjectFile } from "../data/projects.js";
     import { flattenImports, moduleOfPath } from "../lib/flatten.js";
     import { FILE_PATH, projectPath } from "../../lib/lean.js";
-    import { declarationAt, statements as statementsOf } from "../lib/trust.js";
+    import { declarationAt, declarations, passageLinks } from "../lib/trust.js";
 
     let { route } = $props();
 
@@ -225,6 +225,7 @@
             const superseded = ticket !== selection;
             if (superseded && options.preview) return;
             openTab(full, superseded ? { ...options, activate: false } : options);
+            return !superseded && options.activate !== false;
         } catch (error) {
             if (!disposed && ticket === selection && user === auth.session?.user?.id) toast(error.message, { tone: "rose" });
         } finally {
@@ -334,7 +335,9 @@
     function closeWelcome() { welcomeOff = true; try { sessionStorage.setItem("wb.welcome", "off"); } catch { /* fine */ } }
     $effect(() => { const id = currentProject?.id; if (id) { try { localStorage.setItem("wb.project", id); } catch { /* fine */ } } });
     let asking = $state(null); // the context of the Ask box, or null
-    let reviewing = $state(null); // null | {request, readonly} | {files, title, readonly: true}
+    let reviewing = $state.raw(null);
+    let linksVersion = $state(0);
+    $effect(() => { if (reviewing && reviewing.projectId !== repoProject?.id) reviewing = null; });
     let rail = $state.raw(null);
     // Everything asked of Eureka is asked of the saved project: commit unsaved edits first.
     async function commitOpenEdits() {
@@ -385,33 +388,37 @@
     }
     function asked() { asking = null; rightTab = "eureka"; toast("Sent. Keep working; the result will be in the Eureka tab as a suggestion.", { timeout: 3500 }); }
     async function review(request, readonly = false) {
+        const projectId = repoProject.id;
+        const account = auth.session?.user?.id;
         if (!readonly && !(await commitOpenEdits())) return;
-        reviewing = { request, readonly: readonly || !canWrite };
+        if (disposed || repoProject?.id !== projectId || auth.session?.user?.id !== account) return;
+        const context = { projectId, account, request, readonly: readonly || !canWrite,
+            done: (outcome, result, changes) => reviewed(context, outcome, result, changes) };
+        reviewing = context;
     }
-    // After a suggestion made from a passage is accepted, tie the passage to what it added.
-    async function reviewed(outcome, result) {
-        const request = reviewing?.request;
-        reviewing = null;
-        if (outcome !== "accepted") return;
-        const before = new Map(leanNow.map((f) => [f.path, f.content]));
-        await mainMoved(result?.head ?? null);
-        const src = request?.scope?.source;
-        if (!src?.path) return;
+    async function reviewed(context, outcome, result, changes) {
+        if (reviewing === context) reviewing = null;
+        if (outcome !== "accepted" || auth.session?.user?.id !== context.account) return;
+        const { projectId, request } = context;
+        if (!disposed && repoProject?.id === projectId) mainMoved(result.head);
+        const links = passageLinks(projectId, request, changes);
+        if (!links.length) return;
         try {
-            for (const f of committed.files.filter((x) => isLean(x.path))) {
-                const old = statementsOf(before.get(f.path) ?? "");
-                for (const name of statementsOf(f.content).keys()) {
-                    if (!old.has(name)) await addLink({ project_id: repoProject.id, source_path: src.path, start_offset: src.start ?? 0, end_offset: src.end ?? 0, quote: (src.quote ?? "").slice(0, 4000), label: src.label ?? "", decl: name, path: f.path, request_id: request.id });
-                }
-            }
-        } catch (error) { console.warn("link not recorded:", error.message); }
+            await addLinks(links);
+            if (!disposed && repoProject?.id === projectId) linksVersion++;
+        } catch (error) { toast(`Changes accepted. Could not save passage links: ${error.message}`, { tone: "amber" }); }
     }
-    function jumpToDeclaration(l) {
-        const target = committed.files.find((f) => f.path === l.path);
-        if (!target) { toast(`${l.path} is no longer in the project.`, { tone: "amber" }); return; }
-        const short = l.decl.split(".").pop();
-        const line = target.content.split("\n").findIndex((x) => new RegExp(`^\\s*(?:theorem|lemma|def|abbrev|structure|inductive|class|instance)\\s+${short.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(x));
-        openSavedFile({ id: `repo:${repoProject.id}:${l.path}`, name: l.path }, { project: repoProject, line: line >= 0 ? line + 1 : null });
+    async function jumpToDeclaration(link) {
+        const project = repoProject;
+        if (!committed.files.some(f => f.path === link.path)) {
+            toast(`${link.path} is no longer in the project.`, { tone: "amber" });
+            return;
+        }
+        const id = `repo:${project.id}:${link.path}`;
+        if (!(await openSavedFile({ id, name: link.path }, { project })) || file?.id !== id) return;
+        const location = declarations(text).get(link.decl);
+        if (location) pendingLine = location.line;
+        else toast(`${link.decl} is no longer in ${link.path}.`, { tone: "amber" });
     }
 
     let quickOpen = $state(null);
@@ -1229,7 +1236,7 @@
                 <div class="min-h-0 flex-1">
                     {#key reviewing}
                         <Review project={repoProject} request={reviewing.request ?? null} files={reviewing.files ?? null} title={reviewing.title ?? ""} readonly={reviewing.readonly}
-                            onclose={() => (reviewing = null)} ondone={reviewed} />
+                            onclose={() => (reviewing = null)} ondone={reviewing.done} />
                     {/key}
                 </div>
             {/if}
@@ -1287,11 +1294,11 @@
                         <EurekaRail bind:this={rail} project={repoProject} {canWrite} onask={() => openAsk()} onreview={review} onmoved={mainMoved} />
                     {/key}
                 {:else if rightTab === "sources" && repoProject}
-                    <SourcePane project={repoProject} sources={sourcesNow} files={leanNow} {canWrite} head={committed.head}
+                    <SourcePane project={repoProject} sources={sourcesNow} files={leanNow} {canWrite} head={committed.head} {linksVersion}
                         onformalize={(source, anchor) => openAsk(source, anchor)} onjump={jumpToDeclaration} onadded={() => mainMoved(null)} />
                 {:else if rightTab === "project" && repoProject}
                     <ProjectHistory project={repoProject} path={activePath} head={committed.head} {canWrite}
-                        onshow={(d) => (reviewing = { files: d.files, title: d.title, readonly: true })} onmoved={mainMoved} />
+                        onshow={(d) => (reviewing = { projectId: repoProject.id, files: d.files, title: d.title, readonly: true })} onmoved={mainMoved} />
                 {:else if rightTab === "result"}
                     <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} offset={lineOffset(resultSource, run.result?.content)} sourceLineCount={resultSource.split("\n").length}
                         onjump={matchesSource ? jump : null} onreplace={matchesSource && !readOnly ? setText : null} onopen={(c) => newFile(c)} />
