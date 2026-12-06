@@ -1,0 +1,178 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { page } from "vitest/browser";
+import { mount, tick, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
+import Job from "../src/app/routes/Job.svelte";
+import { auth, handoff, toasts } from "../src/app/lib/stores.svelte.js";
+import { getJob, listJobEvents, watchJob, cancelJob } from "../src/app/data/jobs.js";
+import { navigate } from "../src/app/lib/router.js";
+
+vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
+vi.mock(import("../src/app/data/jobs.js"), async original => ({
+    ...await original(), getJob: vi.fn(), listJobEvents: vi.fn(), watchJob: vi.fn(), cancelJob: vi.fn(),
+}));
+vi.mock(import("../src/app/lib/router.js"), async original => ({ ...await original(), navigate: vi.fn() }));
+
+const source = "theorem first : True := by sorry";
+const fixed = "theorem first : True := by trivial";
+const row = (id, fields = {}) => ({ id, theorems: [id], lean: source, workflow: "autoprove", status: "running",
+    created_at: "2026-01-01T00:00:00Z", ...fields });
+const event = (seq, kind, data = {}, attempt = "lead", turn = 1) => ({
+    seq, ts: "2026-01-01T00:00:00Z", attempt, event: kind, turn, data,
+});
+const timeline = () => page.getByRole("region", { name: "Timeline" });
+const title = id => page.getByRole("heading", { name: id, exact: true });
+const channel = new Map();
+let component;
+function show(id = "first") {
+    const route = writable({ params: { id } });
+    const state = fromStore(route);
+    component = mount(Job, { target: document.body, props: { get route() { return state.current; } } });
+    return next => route.set({ params: { id: next } });
+}
+beforeEach(() => {
+    vi.resetAllMocks(); channel.clear();
+    auth.session = { user: { id: "reader" } }; handoff.request = null; toasts.list = [];
+    getJob.mockImplementation(async id => row(id));
+    listJobEvents.mockResolvedValue([]);
+    watchJob.mockImplementation((id, callbacks) => {
+        const unsubscribe = vi.fn();
+        channel.set(id, { ...callbacks, unsubscribe });
+        return unsubscribe;
+    });
+});
+afterEach(async () => {
+    if (component) await unmount(component);
+    component = null; document.body.replaceChildren();
+    vi.restoreAllMocks();
+});
+
+test("a late snapshot preserves newer job updates and deduplicates overlapping trace history", async () => {
+    const pending = Promise.withResolvers();
+    listJobEvents.mockReturnValueOnce(pending.promise);
+    show(); await tick();
+    const live = channel.get("first");
+    const retry = event(2, "request_retry", { try: 2, reason: "model unavailable" });
+    live.onEvent(retry);
+    live.onJob({ id: "first", status: "verified", proof: fixed });
+    pending.resolve([event(1, "compaction_start"), retry]);
+    await expect.element(title("first")).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+    expect(timeline().getByText(/model unavailable/).elements()).toHaveLength(1);
+    await expect.element(timeline().getByText(/context full/)).toBeVisible();
+});
+
+test("moving to another job retires delayed reads, old subscriptions and cancellation replies", async () => {
+    const pending = Promise.withResolvers();
+    const cancelled = Promise.withResolvers();
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    cancelJob.mockReturnValue(cancelled.promise);
+    getJob.mockImplementation(id => id === "middle" ? pending.promise : Promise.resolve(row(id)));
+    const go = show();
+    await expect.element(title("first")).toBeVisible();
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    expect(cancelJob).toHaveBeenCalledWith("first");
+    go("middle"); await tick();
+    expect(channel.get("first").unsubscribe).toHaveBeenCalledOnce();
+    expect(title("first").elements()).toHaveLength(0);
+    go("last");
+    await expect.element(title("last")).toBeVisible();
+    pending.resolve(row("middle"));
+    cancelled.resolve();
+    channel.get("first").onEvent(event(5, "agent_error", { error: "old run error" }));
+    channel.get("middle").onJob(row("middle"));
+    await tick();
+    await expect.element(title("last")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Stop", exact: true })).toBeVisible();
+    expect(timeline().getByText("old run error").elements()).toHaveLength(0);
+});
+
+test("interleaved agents with the same provider call id keep their own tool results", async () => {
+    const start = (seq, attempt) => event(seq, "tool_start", { call_id: "reused", name: "lean_check", arguments: "{}" }, attempt);
+    const end = (seq, attempt, succeeded) => event(seq, "tool", { call_id: "reused", name: "lean_check",
+        summary: { succeeded, total: 1, commands: [] } }, attempt);
+    listJobEvents.mockResolvedValue([
+        event(1, "attempt_start", { label: "Lead" }), event(2, "attempt_start", { label: "Helper" }, "helper"),
+        start(3, "lead"), start(4, "helper"), end(5, "lead", 1), end(6, "helper", 0),
+    ]);
+    show();
+    await timeline().getByRole("tab", { name: "Lead" }).click();
+    await expect.element(timeline().getByText("1/1 ok", { exact: true })).toBeVisible();
+    await timeline().getByRole("tab", { name: "Helper" }).click();
+    await expect.element(timeline().getByText("0/1 ok", { exact: true })).toBeVisible();
+    expect(timeline().getByText("1/1 ok", { exact: true }).elements()).toHaveLength(0);
+});
+
+test("file tabs and edit history open the selected source in the workbench", async () => {
+    getJob.mockResolvedValue(row("first", { status: "verified", result_files: [
+        { path: "Main.lean", content: fixed }, { path: "Helper.lean", content: "def helper := 2" }] }));
+    listJobEvents.mockResolvedValue([
+        event(1, "tool", { name: "write_file", changed: [{ path: "Helper.lean", content: "def helper := 1" }] }),
+        event(2, "tool", { name: "lean_sync", summary: { path: "Helper.lean", errors: 0, warnings: 0 } }),
+    ]);
+    show();
+    const files = page.getByRole("region", { name: "Lean files" });
+    await expect.element(files.getByRole("heading", { name: "Project, checked by Lean" })).toBeVisible();
+    await files.getByRole("tab", { name: "Helper.lean" }).click();
+    await files.getByRole("button", { name: /^v1/ }).click();
+    await files.getByRole("button", { name: "Open in workbench" }).click();
+    expect(handoff.request.body.content).toBe("def helper := 1");
+    expect(navigate).toHaveBeenCalledWith("/app/");
+    await files.getByRole("button", { name: "Show the file as it stands" }).click();
+    await files.getByRole("button", { name: "Open in workbench" }).click();
+    expect(handoff.request.body.content).toBe("def helper := 2");
+});
+
+test("a missing job or a read failure gives the reader a way back", async () => {
+    getJob.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Jobs unavailable"));
+    const go = show();
+    await expect.element(page.getByText(/This job does not exist/)).toBeVisible();
+    go("next");
+    await expect.element(page.getByText(/Jobs unavailable/)).toBeVisible();
+    expect(page.getByRole("link", { name: "Back to your jobs" }).element().getAttribute("href")).toBe("/app/prove");
+});
+
+test("joining or rejoining the live channel catches updates missed during the disconnect", async () => {
+    show(); await expect.element(title("first")).toBeVisible();
+    const late = Promise.withResolvers();
+    listJobEvents.mockReturnValueOnce(late.promise);
+    const live = channel.get("first");
+    live.onReady();
+    getJob.mockResolvedValue(row("first", { status: "verified", finished_at: "2026-01-01T00:10:00Z", proof: fixed }));
+    listJobEvents.mockResolvedValue([event(8, "verification_start")]);
+    live.onReady();
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+    late.resolve([]); await tick();
+    await expect.element(timeline().getByText(/verifying the candidate with Lean/)).toBeVisible();
+    expect(getJob).toHaveBeenCalledTimes(3);
+});
+
+test.each([
+    ["draft", "reported", "Proposed Lean", "Report"],
+    ["review", "reported", "The source", "Report"],
+    ["autoprove", "failed", "Last saved candidate", "Where it stopped"],
+])("a %s result with status %s distinguishes candidate files from a verified proof", async (workflow, status, label, report) => {
+    getJob.mockResolvedValue(row("first", { workflow, status, result_files: [{ path: "Main.lean", content: source }],
+        report: "Candidate still needs review", log: "pool: fixture" }));
+    show();
+    await expect.element(page.getByRole("region", { name: "Lean files" }).getByRole("heading", { name: label })).toBeVisible();
+    await expect.element(page.getByRole("region", { name: "Report" }).getByRole("heading", { name: report })).toBeVisible();
+    expect(page.getByRole("button", { name: "Stop", exact: true }).elements()).toHaveLength(0);
+});
+
+test("the timeline expands tool output and keeps the final Lean diagnostics attached to the edit", async () => {
+    listJobEvents.mockResolvedValue([
+        event(1, "model_start"), event(2, "model", { text: "Checking the candidate", usage: { input_tokens: 11, output_tokens: 7 } }),
+        event(3, "tool_start", { call_id: "shell", name: "shell", arguments: JSON.stringify({ command: "lake build" }) }),
+        event(4, "tool", { call_id: "shell", name: "shell", summary: { exit: 1 }, output: "build failed\n--- stderr ---\nmissing import\n--- exit status: 1 ---" }),
+        event(5, "tool", { name: "lean_sync", summary: { path: "Main.lean", errors: 1, warnings: 0,
+            diagnostics: [{ severity: "error", message: "unknown module Helper", line: 0 }] } }),
+        event(6, "attempt_end", { status: "rejected", turns: 1, detail: "The verifier rejected the candidate." }),
+    ]);
+    show();
+    await timeline().getByRole("button", { name: "output", exact: true }).click();
+    await expect.element(timeline().getByText(/\[stderr\]/)).toBeVisible();
+    await expect.element(timeline().getByText(/unknown module Helper/)).toBeVisible();
+    await timeline().getByRole("button", { name: "details", exact: true }).click();
+    await expect.element(timeline().getByText("The verifier rejected the candidate.", { exact: true })).toBeVisible();
+});

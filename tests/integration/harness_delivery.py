@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -105,6 +106,7 @@ def deliver(root, settings, fixtures):
             return json.load(reply)
 
     account = request("/auth/v1/admin/users", body={"email": "proof-reader@example.test", "email_confirm": True})
+    request("/rest/v1/prover_access", body={"username": "proof_reader", "status": "approved"})
     request("/rest/v1/model_keys", body={"user_id": account["id"], "model": "fixture", "base_url": "https://example.test/v1",
             "api_key": "local-integration-fixture-only", "spend_limit_usd": 1, "price_input": 2, "price_output": 4})
     counters_query = (f"/rest/v1/model_keys?user_id=eq.{account['id']}"
@@ -172,15 +174,46 @@ def main(fixtures):
     port, auth_port = ports(2)
     with tempfile.TemporaryDirectory(prefix="eureka-delivery-") as temp:
         root = Path(temp)
-        with local_supabase(root, f"http://127.0.0.1:{port}") as settings:
+        with local_supabase(root, f"http://127.0.0.1:{port}", realtime=True) as settings:
             with authenticated_portal(root, settings, port, auth_port) as browser_env:
                 cases = root / "cases.json"
                 cases.write_text(json.dumps(deliver(root, settings, fixtures)))
-                subprocess.run(["node", "test/portal-browser.mjs", "--recovered-jobs"], cwd=SITE, check=True,
-                               env={**browser_env, "EUREKA_TEST_RECOVERED_JOBS": str(cases)})
+                submission = root / "submission.json"
+                with subprocess.Popen(["node", "test/portal-browser.mjs", "--recovered-jobs"], cwd=SITE,
+                                      env={**browser_env, "EUREKA_TEST_RECOVERED_JOBS": str(cases),
+                                           "EUREKA_TEST_SUBMISSION": str(submission)}) as browser:
+                    try:
+                        deadline = time.monotonic() + 120
+                        while not submission.exists():
+                            if browser.poll() is not None or time.monotonic() > deadline:
+                                raise RuntimeError(f"Browser did not submit and cancel its job (exit {browser.poll()})")
+                            time.sleep(0.1)
+                        subprocess.run([sys.executable, str(Path(__file__).resolve()), "--check-cancellation", str(submission)],
+                                       timeout=30, check=True, env={**browser_env, "SUPABASE_URL": settings["API_URL"],
+                                       "SUPABASE_SERVICE_KEY_FILE": str(root / "service-key"), "BUILD_CACHE_DIR": str(root / "cache")})
+                        if browser.wait(timeout=60) != 0:
+                            raise RuntimeError("Signed-in browser did not observe the worker's final status")
+                    finally:
+                        if browser.poll() is None:
+                            browser.kill()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if sys.argv[1:2] == ["--check-cancellation"]:
+        sys.path.insert(0, str(SITE.parent))
+        import worker
+        sent = json.loads(Path(sys.argv[2]).read_text())
+        query = "?id=eq." + sent["id"]
+        queued, = worker.api("GET", query)
+        assert queued["status"] == "queued" and queued["cancel_requested_at"] and queued["started_at"] is None
+        assert queued["spec"]["files"] == sent["files"] and queued["theorems"] == [sent["name"]]
+        assert queued["workflow"] == "autoprove" and queued["lean"] == sent["files"][1]["content"]
+        assert worker.claim(False, {}) is None
+        stopped, = worker.api("GET", query)
+        assert stopped["status"] == "cancelled" and stopped["finished_at"] and stopped["started_at"] is None
+        assert stopped["proof"] is None and stopped["cost_usd"] is None
+        print("Passed worker cancellation of the submitted project before it consumed a prover slot")
+    elif len(sys.argv) == 2:
+        main(Path(sys.argv[1]))
+    else:
         sys.exit(__doc__)
-    main(Path(sys.argv[1]))

@@ -93,11 +93,11 @@ export async function listJobEvents(jobId) {
 }
 
 // Live updates for one job: its row and new events. Returns the unsubscribe function.
-export function watchJob(jobId, { onJob, onEvent }) {
+export function watchJob(jobId, { onJob, onEvent, onReady }) {
     const channel = db.channel(`job-${jobId}`)
         .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs", filter: `id=eq.${jobId}` }, (p) => { const { spec, ...row } = p.new ?? {}; onJob?.(row); })
         .on("postgres_changes", { event: "INSERT", schema: "public", table: "job_events", filter: `job_id=eq.${jobId}` }, (p) => onEvent?.(p.new))
-        .subscribe();
+        .subscribe(status => { if (status === "SUBSCRIBED") onReady?.(); });
     return () => db.removeChannel(channel);
 }
 

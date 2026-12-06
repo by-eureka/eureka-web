@@ -22,7 +22,12 @@ export default defineConfig({
         coverage: {
             provider: "v8",
             include: ["src/**/*.svelte", "src/**/*.svelte.js"],
-            thresholds: { "src/app/components/ProverStatus.svelte": { lines: 100 } },
+            thresholds: {
+                "src/app/components/ProverStatus.svelte": { lines: 100 },
+                "src/app/routes/Job.svelte": { lines: 74 },
+                "src/app/routes/Project.svelte": { lines: 76 },
+                "src/app/routes/Prove.svelte": { lines: 70 },
+            },
             reporter: ["text-summary", "json-summary", "lcovonly"],
             reportsDirectory: "coverage/components",
         },

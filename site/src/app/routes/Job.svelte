@@ -22,12 +22,24 @@
     let now = $state(Date.now());
     let openOutputs = $state(new Set());
     let showAll = $state(false);
-    let unwatch = null;
+    let observation = 0;
+    let stopping = $state(false);
 
     async function stop() {
-        if (!confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? The agents save their current candidate first; nothing is verified.")) return;
-        try { await cancelJob(job.id); job = { ...job, cancel_requested_at: new Date().toISOString() }; toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 }); }
-        catch (e) { toast(e.message || String(e), { tone: "rose" }); }
+        if (stopping || !confirm(job.status === "queued" ? "Remove this job from the queue?" : "Stop this job? A candidate already submitted can still be verified.")) return;
+        const current = observation;
+        stopping = true;
+        try {
+            await cancelJob(job.id);
+            if (current === observation && stoppable(job)) {
+                job = { ...job, cancel_requested_at: new Date().toISOString() };
+                toast("Stopping… the worker ends the run within a few seconds.", { timeout: 4000 });
+            }
+        } catch (e) {
+            if (current === observation) toast(e.message || String(e), { tone: "rose" });
+        } finally {
+            if (current === observation) stopping = false;
+        }
     }
     const progress = $derived(job?.progress ?? null);
     const agents = $derived(progress?.agents ?? []);
@@ -37,25 +49,53 @@
     const usage = $derived(job?.usage ?? progress?.usage ?? null);
     const cost = $derived(job?.cost_usd ?? job?.usage?.cost_usd ?? progress?.cost_usd);
 
-    async function load() {
-        try {
-            const [j, ev] = await Promise.all([getJob(id), listJobEvents(id)]);
-            if (!j) { error = "This job does not exist or is not yours."; return; }
-            job = j; events = ev; error = "";
-        } catch (e) { error = e.message || String(e); }
-    }
-    function addEvent(row) {
-        if (events.some((e) => e.seq === row.seq)) return;
-        events = [...events, row].sort((a, b) => a.seq - b.seq);
-    }
+    const account = $derived(auth.session?.user?.id);
     $effect(() => {
-        void id;
-        if (auth.session === undefined) return;
-        if (!auth.session) return;
-        load();
-        unwatch?.();
-        unwatch = watchJob(id, { onJob: (row) => { job = { ...(job ?? {}), ...row }; }, onEvent: addEvent });
-        return () => { unwatch?.(); unwatch = null; };
+        const jobId = id;
+        const current = ++observation;
+        job = null; error = ""; events = []; stopping = false;
+        filePath = null; versionKey = null; agentFilter = "all"; openThinking = new Set(); openCall = new Set();
+        if (!account) return;
+        let reading = 0;
+        let updates;
+        async function refresh() {
+            if (current !== observation) return;
+            const request = ++reading;
+            updates = {};
+            try {
+                const [snapshot, history] = await Promise.all([getJob(jobId), listJobEvents(jobId)]);
+                if (current !== observation || reading !== request) return;
+                if (!snapshot) { error = "This job does not exist or is not yours."; return; }
+                // A published result is final. While a read is in flight, keep live
+                // changes newer than its snapshot and merge overlapping history by seq.
+                const latest = { ...snapshot, ...updates };
+                if (snapshot.progress?.updated_at > updates?.progress?.updated_at) latest.progress = snapshot.progress;
+                if (snapshot.cancel_requested_at) latest.cancel_requested_at = snapshot.cancel_requested_at;
+                job = snapshot.finished_at || (snapshot.started_at && updates.status === "queued") ? snapshot : latest;
+                const bySeq = new Map(events.map(e => [e.seq, e]));
+                for (const e of history) bySeq.set(e.seq, e);
+                events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+                error = "";
+            } catch (e) {
+                if (current === observation && reading === request) error = e.message || String(e);
+            } finally {
+                if (reading === request) updates = null;
+            }
+        }
+        refresh();
+        const unwatch = watchJob(jobId, {
+            onReady: refresh,
+            onJob(row) {
+                if (current !== observation) return;
+                if (updates) Object.assign(updates, row);
+                if (job) job = { ...job, ...row };
+            },
+            onEvent(row) {
+                if (current === observation && !events.some(e => e.seq === row.seq))
+                    events = [...events, row].sort((a, b) => a.seq - b.seq);
+            },
+        });
+        return () => { observation++; unwatch(); };
     });
     onMount(() => { const t = setInterval(() => (now = Date.now()), 1000); return () => clearInterval(t); });
 
@@ -170,8 +210,19 @@
             const a = e.attempt; const d = e.data ?? {};
             if (e.event === "model_start") { current.set(a, e.turn); const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); }
             else if (e.event === "model") { const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.model = e; tr.startSeq = Math.min(tr.startSeq, e.seq); current.set(a, e.turn); }
-            else if (e.event === "tool_start") { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; openCalls.set(d.call_id, { start: e, tr }); const c = { start: e, end: null, name: d.name }; tr.calls.push(c); openCalls.get(d.call_id).c = c; }
-            else if (e.event === "tool") { const o = openCalls.get(d.call_id); if (o) { o.c.end = e; openCalls.delete(d.call_id); } else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); } }
+            else if (e.event === "tool_start") {
+                const tr = turnOf(a, current.get(a) ?? 0);
+                tr.ts ??= e.ts;
+                const call = { start: e, end: null, name: d.name };
+                tr.calls.push(call);
+                if (!openCalls.has(a)) openCalls.set(a, new Map());
+                openCalls.get(a).set(d.call_id, call);
+            } else if (e.event === "tool") {
+                const calls = openCalls.get(a);
+                const call = calls?.get(d.call_id);
+                if (call) { call.end = e; calls.delete(d.call_id); }
+                else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); }
+            }
             else if (e.event === "child_spawn") { const tr = turnOf(a, current.get(a) ?? 0); tr.spawned.push(d.label ?? d.child); }
             else if (["submit", "finish", "finish_report", "verification_start", "attempt_end", "agent_error", "request_retry", "attempt_start", "run_end", "normalized", "compaction_start", "initial_build", "diagnose_initial_sync"].includes(e.event)) { const tr = turnOf(a ?? "harness", e.event === "attempt_start" ? 0 : current.get(a) ?? 0); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); (tr.marks ??= []).push(e); }
         }
@@ -249,7 +300,7 @@
                 </p>
             </div>
             <span class="flex items-center gap-2">
-                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else}<button type="button" onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
+                {#if stoppable(job)}{#if job.cancel_requested_at}<span class="text-xs text-amber-300">stopping…</span>{:else}<button type="button" disabled={stopping} onclick={stop} class="inline-flex h-7 items-center rounded-md border border-rose-400/30 px-2.5 text-xs font-medium text-rose-300 hover:bg-rose-400/10 {focus}">Stop</button>{/if}{/if}
                 <span class={badge(tone)}>{#if running}<span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>{/if}{label}</span>
             </span>
         </div>
@@ -407,7 +458,7 @@
                                 {#if m?.text?.trim()}<p class="mt-1 whitespace-pre-wrap text-zinc-200">{m.text.trim()}</p>{/if}
                                 {#each tr.marks ?? [] as e (e.seq)}
                                     {@const d = e.data ?? {}}
-                                    <p class="mt-1 text-xs">
+                                    <div class="mt-1 text-xs">
                                         {#if e.event === "attempt_start"}<span class="text-zinc-300">{d.label ?? e.attempt} starts{#if d.role}{" as "}{d.role}{/if}</span>
                                         {:else if e.event === "submit"}<span class={badge("emerald")}>submit</span> <span class="text-zinc-200">{d.note ?? "candidate submitted"}</span>
                                         {:else if e.event === "finish_report"}<span class={badge("sky")}>report</span> <span class="whitespace-pre-wrap text-zinc-200">{d.note ?? "finished with a report"}</span>
@@ -421,7 +472,7 @@
                                         {:else if e.event === "request_retry"}<span class="text-amber-300">retrying the model request (try {d.try}): {d.reason}</span>
                                         {:else if e.event === "run_end"}<span class="text-zinc-400">run finished · {usageLine(d.usage)}</span>
                                         {:else}<span class="text-zinc-500">{e.event}</span>{/if}
-                                    </p>
+                                    </div>
                                 {/each}
                                 {#if tr.calls.length || tr.waits || tr.spawned.length}
                                     <ul class="mt-1.5 space-y-1">

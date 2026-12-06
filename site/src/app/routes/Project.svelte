@@ -5,7 +5,7 @@
     // live), People (members, invitations), Snapshots. Serves
     // /app/projects/<id> for owners and members and /app/p/<id> read-only for
     // anyone when the project is public.
-    import { onMount } from "svelte";
+    import { getAbortSignal, untrack } from "svelte";
     import DepGraph from "../components/DepGraph.svelte";
     import Markdown from "../components/Markdown.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
@@ -36,8 +36,6 @@
     let filters = $state({ kind: "", status: "", file: "", q: "", claimed: "" });
     let selected = $state(null); // declaration name shown in the side panel
     let analyzing = $state(null);
-    let loadedId = null;
-    let unsubscribe = null;
 
     // -- roles ---------------------------------------------------------------------
     const role = $derived(publicView ? null : roleOf(project, members)); // owner | editor | viewer | null
@@ -78,45 +76,61 @@
     // -- loading --------------------------------------------------------------------
     // Everything is fetched at once and shown as each query returns (the snapshot
     // first of all); every query goes through RLS the same way for owners and members.
-    async function load(id) {
+    async function load(id, signal) {
         project = undefined; snapshot = undefined; error = ""; compare = null; selected = null;
-        const settle = (promise, assign, fallback) => promise.then(assign).catch((e) => { assign(fallback); if (fallback === null) error = e.message || String(e); });
+        files = []; history = []; members = []; notes = []; events = []; adding = null;
+        const settle = async (promise, assign, fallback) => {
+            try {
+                const value = await promise;
+                if (!signal.aborted) assign(value);
+            } catch (e) {
+                if (!signal.aborted && fallback !== undefined) {
+                    assign(fallback);
+                    if (fallback === null) error = e.message || String(e);
+                }
+            }
+        };
         const projectReq = getProject(id);
-        const snapshotReq = settle(latestSnapshot(id), (v) => (snapshot = v ?? null), null);
         const rest = Promise.all([
-            settle(projectFiles(id), (v) => (files = v), []),
-            settle(listSnapshots(id), (v) => (history = v), []),
-            settle(listMembers(id), (v) => (members = v), []),
-            settle(listNotes(id), (v) => (notes = v), []),
-            settle(listEvents(id), (v) => (events = v), []),
+            settle(latestSnapshot(id), v => snapshot = v ?? null, null),
+            settle(projectFiles(id), v => files = v, []),
+            settle(listSnapshots(id), v => history = v, []),
+            settle(listMembers(id), v => members = v, []),
+            settle(listNotes(id), v => notes = v, []),
+            settle(listEvents(id), v => events = v, []),
         ]);
         try {
-            project = await projectReq;
-            if (!project) { snapshot = null; return; }
-        } catch (e) { error = e.message || String(e); project = null; snapshot = null; return; }
-        await Promise.all([snapshotReq, rest]);
-        unsubscribe?.();
-        unsubscribe = subscribeProject(id, async (table, payload) => {
-            try {
-                if (table === "engine_project_notes") notes = await listNotes(id);
-                else if (table === "engine_project_events") {
-                    events = await listEvents(id);
-                    // Files and snapshots have no realtime channel; the events say when they changed.
-                    const type = payload?.new?.type;
-                    if (type === "analyzed") { snapshot = (await latestSnapshot(id)) ?? snapshot; history = await listSnapshots(id); }
-                    if (type === "file_added" || type === "file_removed" || type === "file_saved") files = await projectFiles(id);
-                } else members = await listMembers(id);
-            } catch { /* lost access */ }
+            const row = await projectReq;
+            if (signal.aborted) return;
+            project = row;
+            if (!row) return;
+        } catch (e) {
+            if (!signal.aborted) { error = e.message || String(e); project = null; }
+            return;
+        }
+        await rest;
+        if (signal.aborted) return;
+        const unsubscribe = subscribeProject(id, async (table, payload) => {
+            if (signal.aborted) return;
+            if (table === "engine_project_notes") await settle(listNotes(id), v => notes = v);
+            else if (table === "engine_project_events") {
+                const reads = [settle(listEvents(id), v => events = v)];
+                const type = payload?.new?.type;
+                if (type === "analyzed") reads.push(settle(latestSnapshot(id), v => snapshot = v ?? snapshot),
+                    settle(listSnapshots(id), v => history = v));
+                if (["file_added", "file_removed", "file_saved"].includes(type)) reads.push(settle(projectFiles(id), v => files = v));
+                await Promise.all(reads);
+            } else await settle(listMembers(id), v => members = v);
         });
+        signal.addEventListener("abort", unsubscribe, { once: true });
     }
+    const reader = $derived(auth.session === undefined ? undefined : auth.session?.user?.id ?? null);
     $effect(() => {
         const id = route.params.id;
-        if (auth.session === undefined || loadedId === id) return;
-        loadedId = id;
-        load(id);
-        loadCatalog();
+        if (reader === undefined) return;
+        const signal = getAbortSignal();
+        untrack(() => { load(id, signal); loadCatalog(); });
     });
-    onMount(() => () => unsubscribe?.());
 
     // -- actions --------------------------------------------------------------------
     async function analyze() {
@@ -204,8 +218,15 @@
     let adding = $state(null); // null | {files, chosen: Set, q, newName, loading}
     async function showAddFile() {
         adding = { files: [], chosen: new Set(), q: "", newName: "", loading: true };
-        try { adding.files = (await listFileNames()).filter((f) => !files.some((x) => x.id === f.id)); } catch (e) { toast(e.message, { tone: "rose" }); }
-        adding.loading = false;
+        const dialog = adding;
+        try {
+            const available = await listFileNames();
+            if (adding === dialog) dialog.files = available.filter(f => !files.some(x => x.id === f.id));
+        } catch (e) {
+            if (adding === dialog) toast(e.message, { tone: "rose" });
+        } finally {
+            if (adding === dialog) dialog.loading = false;
+        }
     }
     async function addChosen() {
         if (!adding?.chosen.size) return;

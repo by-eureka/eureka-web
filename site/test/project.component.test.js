@@ -1,0 +1,145 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { page } from "vitest/browser";
+import { mount, tick, unmount } from "svelte";
+import { fromStore, writable } from "svelte/store";
+import Project from "../src/app/routes/Project.svelte";
+import { auth, catalog, prefs } from "../src/app/lib/stores.svelte.js";
+import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject } from "../src/app/data/projects.js";
+import { listFileNames } from "../src/app/data/files.js";
+import { addNote, inviteMember, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
+
+vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
+vi.mock(import("../src/app/data/projects.js"), async original => ({ ...await original(),
+    getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn() }));
+vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listEvents: vi.fn(), listMembers: vi.fn(),
+    listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), inviteMember: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), listFileNames: vi.fn() }));
+
+const owner = { id: "owner", email: "owner@example.test" };
+const repo = id => ({ id, name: id, user_id: owner.id, environment: "lean-core" });
+const files = [{ id: "main", name: "Main.lean", content: "theorem demo : True := by sorry" }];
+const decl = { name: "demo", kind: "theorem", file: "Main.lean", file_id: "main", line: 1, signature: "theorem demo : True",
+    declaration: files[0].content, docstring: "An unfinished proof.", status: "sorry" };
+const snapshot = { id: "snapshot", declarations: [decl], summary: { environment: "lean-core", declarations: 1, theorems: 1,
+    proved: 0, sorries: 1, errors: 0, by_file: { "Main.lean": { declarations: 1, sorries: 1 } } } };
+const tab = name => page.getByRole("tab", { name });
+const button = name => page.getByRole("button", { name, exact: true });
+let component;
+
+function show(name = "project") {
+    const route = writable({ name, params: { id: "Algebra" } });
+    const state = fromStore(route);
+    component = mount(Project, { target: document.body, props: { get route() { return state.current; } } });
+    return id => route.set({ name, params: { id } });
+}
+beforeEach(() => {
+    vi.resetAllMocks();
+    auth.session = { user: owner }; catalog.tools = {};
+    prefs.environment = "lean-core"; catalog.environments = [{ name: "lean-core" }]; catalog.full = catalog.environments;
+    getProject.mockImplementation(async id => repo(id)); projectFiles.mockResolvedValue(files);
+    latestSnapshot.mockResolvedValue(snapshot); listSnapshots.mockResolvedValue([snapshot]);
+    listEvents.mockResolvedValue([]); listMembers.mockResolvedValue([]); listNotes.mockResolvedValue([]);
+    subscribeProject.mockReturnValue(vi.fn());
+});
+afterEach(async () => {
+    if (component) await unmount(component);
+    component = null; document.body.replaceChildren(); vi.restoreAllMocks();
+});
+
+test("an old project cannot replace a new project's data or subscribe after navigation", async () => {
+    const pending = Promise.withResolvers();
+    getProject.mockReturnValueOnce(pending.promise);
+    const go = show(); await tick(); go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    pending.resolve(repo("Algebra")); await tick();
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    expect(subscribeProject.mock.calls.map(([id]) => id)).toEqual(["Geometry"]);
+});
+
+test("an unmounted project cannot open a delayed subscription", async () => {
+    const pending = Promise.withResolvers();
+    listNotes.mockReturnValue(pending.promise);
+    show(); await tick();
+    await unmount(component); component = null;
+    pending.resolve([]); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(subscribeProject).not.toHaveBeenCalled();
+});
+
+test("readers can search declarations and follow the blueprint back to the source", async () => {
+    show("project_public");
+    await button("demo").click();
+    const dialog = page.getByRole("complementary", { name: "Declaration demo" });
+    await expect.element(dialog.getByText("theorem demo : True", { exact: true })).toBeVisible();
+    expect(dialog.getByRole("textbox", { name: "New note" }).elements()).toHaveLength(0);
+    await dialog.getByRole("button", { name: "Close panel" }).click();
+    const search = page.getByRole("searchbox", { name: "Search declarations" });
+    await search.fill("absent"); await expect.element(page.getByText("No declaration matches.")).toBeVisible();
+    await search.fill("unfinished"); await expect.element(button("demo")).toBeVisible();
+    await tab("Blueprint").click(); await button("demo").click();
+    await expect.element(dialog).toBeVisible();
+    expect(addNote).not.toHaveBeenCalled();
+});
+
+test("owners invite a viewer and post a project note with the selected kind", async () => {
+    show();
+    await tab(/^People/).click();
+    await page.getByRole("textbox", { name: "Email address" }).fill("reader@example.test");
+    await page.getByRole("combobox", { name: "Role", exact: true }).selectOptions("viewer");
+    await button("Invite").click();
+    expect(inviteMember).toHaveBeenCalledWith("Algebra", "reader@example.test", "viewer");
+    await page.getByRole("textbox", { name: "Project note" }).fill(" Check the helper. ");
+    await page.getByRole("combobox", { name: "Kind" }).selectOptions("todo");
+    await button("Post").click();
+    expect(addNote).toHaveBeenCalledWith("Algebra", { decl_name: null, kind: "todo", body: "Check the helper." });
+});
+
+test("an older saved-files lookup cannot replace the choices in a reopened dialog", async () => {
+    const pending = Promise.withResolvers();
+    listFileNames.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([{ id: "new", name: "New.lean" }]);
+    show(); await tab(/^Files/).click(); await button("Add file").click();
+    await page.getByRole("dialog").getByRole("button", { name: "Close" }).click();
+    await button("Add file").click();
+    await expect.element(page.getByText("New.lean", { exact: true })).toBeVisible();
+    pending.resolve([{ id: "old", name: "Old.lean" }]); await tick();
+    await expect.element(page.getByText("New.lean", { exact: true })).toBeVisible();
+    expect(page.getByText("Old.lean", { exact: true }).elements()).toHaveLength(0);
+});
+
+test("a missing project presents a return link without subscribing", async () => {
+    getProject.mockResolvedValue(null);
+    show();
+    await expect.element(page.getByText("This project is not available", { exact: true })).toBeVisible();
+    expect(subscribeProject).not.toHaveBeenCalled();
+});
+
+test("an analysis updates project progress and compares the new snapshot with the previous one", async () => {
+    const completed = { ...snapshot, id: "new", created_at: "2026-05-02T12:00:00Z",
+        declarations: [{ ...decl, status: "proved" }], summary: { ...snapshot.summary, proved: 1, sorries: 0 } };
+    const response = Promise.withResolvers();
+    analyzeProject.mockImplementation((_p, _files, _env, progress) => {
+        progress({ step: "check", index: 0, total: 1, file: "Main.lean" });
+        return response.promise;
+    });
+    getSnapshot.mockResolvedValue(snapshot);
+    show(); await button("Analyze again").click();
+    await expect.element(page.getByRole("status").getByText(/Main\.lean/)).toBeVisible();
+    expect(analyzeProject.mock.calls[0].slice(0, 3)).toEqual([repo("Algebra"), files, "lean-core"]);
+    listSnapshots.mockResolvedValue([completed, snapshot]);
+    response.resolve(completed);
+    await expect.element(page.getByText("1 / 1 proved", { exact: true })).toBeVisible();
+    await tab(/^Snapshots/).click(); await button("compare").click();
+    await expect.element(page.getByText(/Newly proved/)).toBeVisible();
+    await button("demo").click();
+    await expect.element(page.getByRole("complementary", { name: "Declaration demo" })).toBeVisible();
+});
+
+test("a file event refreshes the project files and activity of the currently subscribed project", async () => {
+    show(); await tab(/^Files/).click();
+    const callback = subscribeProject.mock.calls[0][1];
+    projectFiles.mockResolvedValue([...files, { id: "another", name: "Another.lean", content: "" }]);
+    listEvents.mockResolvedValue([{ id: 1, type: "file_added", actor_email: owner.email, created_at: "2026-05-02T12:00:00Z", payload: { name: "Another.lean" } }]);
+    await callback("engine_project_events", { new: { type: "file_added" } });
+    await expect.element(tab("Files · 2")).toBeVisible();
+    await tab(/^Activity/).click();
+    await expect.element(page.getByRole("tabpanel").getByText(/added/i).first()).toBeVisible();
+});

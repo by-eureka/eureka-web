@@ -34,7 +34,7 @@ def ports(count):
 
 
 @contextmanager
-def local_supabase(root, portal_origin):
+def local_supabase(root, portal_origin, *, realtime=False):
     project = "eureka-test-" + uuid4().hex[:12]
     api, db, shadow = ports(3)
     folder = root / "supabase"
@@ -55,8 +55,8 @@ def local_supabase(root, portal_origin):
                     project], check=True, stdout=subprocess.DEVNULL)
     try:
         # The CLI's successful startup report includes credentials. Read only the local status JSON.
-        subprocess.run([*cli, "start", "--network-id", project, "-x",
-                        "realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor"],
+        excluded = "storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor"
+        subprocess.run([*cli, "start", "--network-id", project, "-x", excluded if realtime else "realtime," + excluded],
                        check=True, stdout=subprocess.DEVNULL)
         settings = json.loads(subprocess.check_output([*cli, "status", "-o", "json"], text=True))
         if settings["API_URL"] != f"http://127.0.0.1:{api}":

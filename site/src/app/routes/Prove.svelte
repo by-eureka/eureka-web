@@ -40,8 +40,10 @@
     let namesEdited = $state(false);
     let attempted = $state(false);
     let detecting = $state(false);
+    let detectionId = 0;
     let detected = $state(null); // from extract_decls: names of sorried theorems, or null
     let submit = $state({ state: "idle", message: "" }); // idle | sending | done | error
+    let sending = $state(false);
     let formOpen = $state(false); // the form for free-standing jobs; the workbench is the main way in
     const w = $derived(WORKFLOW[workflow]);
     const GROUPS = ["Prove", "Formalize", "Improve", "Understand"];
@@ -63,12 +65,17 @@
     // Ask Lean which theorems actually contain a sorry (extract_decls, is_sorry). One file only:
     // the engine does not know a project's other modules.
     async function detectWithLean() {
-        if (!current.content.trim() || detecting || project) return;
+        if (!current.content.trim() || project) return;
+        const requestId = ++detectionId;
+        const source = current.content, flow = workflow, initialNames = namesText, edited = namesEdited;
+        const stillCurrent = () => requestId === detectionId && !project && current.content === source
+            && workflow === flow && namesEdited === edited && (!edited || namesText === initialNames);
         detecting = true;
         try {
             // dependencies_only keeps elaboration (so is_sorry is real) and skips the expensive
             // pretty-printing; elaborate_proofs=false would report is_sorry=false for every theorem.
-            const result = await runTool("extract_decls", { content: current.content, environment: harnessEnv, dependencies_only: true });
+            const result = await runTool("extract_decls", { content: source, environment: harnessEnv, dependencies_only: true });
+            if (!stillCurrent()) return;
             const f = fatal(result);
             if (f) { toast(f.message, { tone: "amber" }); return; }
             const found = Object.entries(result.documents ?? {}).filter(([, d]) => (d.kind === "theorem" || d.kind === "lemma") && (w.sorry !== true || d.is_sorry)).map(([name]) => name);
@@ -76,8 +83,8 @@
             namesEdited = false;
             if (!found.length) toast(w.sorry === true ? "Lean found no theorem with a sorry in this file." : "Lean found no theorem in this file.", { tone: "amber" });
         } catch (error) {
-            toast(error.message || String(error), { tone: "rose" });
-        } finally { detecting = false; }
+            if (stillCurrent()) toast(error.message || String(error), { tone: "rose" });
+        } finally { if (requestId === detectionId) detecting = false; }
     }
 
     function pickWorkflow(id) {
@@ -167,18 +174,30 @@
         paperText = text; paperName = file.name; paperMode = "text";
     }
 
+    const submission = $derived({
+        workflow, project, names, prompt, refute: w.names === "one" ? names[0] : null,
+        paper: paper && (paper.arxiv || paper.text?.trim()) ? paper : null,
+        files: files.map(f => ({ path: f.path, content: drafting && !f.content.trim() ? STARTER : f.content })),
+    });
+
     async function send(event) {
         event?.preventDefault?.();
+        if (sending || !approved) return;
         attempted = true;
         if (issues.length) return;
         if (preview) { submit = { state: "done", message: "Preview mode: nothing was sent." }; return; }
+        const sent = submission;
+        sending = true;
         submit = { state: "sending", message: "" };
         try {
-            // A drafting job may start from nothing: give the agent a file that imports Mathlib.
-            const sent = files.map((f) => ({ path: f.path, content: drafting && !f.content.trim() ? STARTER : f.content }));
-            await submitJob({ workflow, files: sent, project, names, prompt, paper: paper && (paper.arxiv || paper.text?.trim()) ? paper : null, refute: w.names === "one" ? names[0] : null });
+            await submitJob(sent);
         } catch (error) {
             submit = { state: "error", message: error.code === "42501" ? "Submissions aren't open for your account right now." : error.message || String(error) };
+            return;
+        } finally { sending = false; }
+        if (submission !== sent) {
+            submit = { state: "done", message: "Job queued. Your newer edits are still in the form." };
+            loadJobs();
             return;
         }
         submit = { state: "done", message: "Queued. You can leave this page; the result will be here when you come back." };
@@ -487,7 +506,7 @@
                     {/if}
 
                     <div class="flex flex-wrap items-center gap-3">
-                        <button type="submit" disabled={submit.state === "sending" || !approved} title={approved ? undefined : "Your TACC account is not approved for the prover yet"} class="{primary} disabled:cursor-wait">{submit.state === "sending" ? "Submitting…" : w.verb}</button>
+                        <button type="submit" disabled={sending || !approved} title={approved ? undefined : "Your TACC account is not approved for the prover yet"} class="{primary} disabled:cursor-wait">{sending ? "Submitting…" : w.verb}</button>
                         <p aria-live="polite" class="text-sm {submit.state === 'error' ? 'text-rose-300' : 'text-zinc-400'}">{submit.state === "done" || submit.state === "error" ? submit.message : ""}</p>
                     </div>
                 </form>
