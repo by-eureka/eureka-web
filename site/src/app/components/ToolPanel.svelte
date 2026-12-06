@@ -22,10 +22,12 @@
     let about = $state(false);
 
     function submit(event) { event.preventDefault(); onrun?.(); }
-    function reset() { values = defaultValues(tool); }
+    function resetOptions() {
+        for (const input of options) values[input.name] = defaults[input.name];
+    }
 </script>
 
-<form onsubmit={submit} novalidate class="flex min-h-0 flex-col rounded-lg border border-white/10 bg-white/[0.02]" aria-label="{name} arguments">
+<form onsubmit={submit} novalidate class="flex max-h-[60vh] min-h-0 shrink-0 flex-col rounded-lg border border-white/10 bg-white/[0.02]" aria-label="{name} arguments">
     <header class="flex items-center gap-2 border-b border-white/5 px-3 py-1.5">
         <h2 class="font-mono text-sm font-semibold text-white">{name}</h2>
         <span class="truncate text-xs text-zinc-500">{tool.title}</span>
@@ -63,7 +65,7 @@
                     {#each options as input (input.name)}
                         <Field {input} bind:value={values[input.name]} />
                     {/each}
-                    <button type="button" onclick={reset} class={small}>Reset to defaults</button>
+                    <button type="button" onclick={resetOptions} class={small}>Reset options</button>
                 </div>
             </details>
         {/if}

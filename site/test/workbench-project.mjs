@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { exampleBody } from "../src/app/lib/form.js";
 import { checkProjectCreation } from "./project-creation.mjs";
 
 export async function checkSignedInProject(page, origin, environment) {
@@ -169,6 +170,30 @@ async function checkProjectWithEngine(page, origin, environment, source, helper)
     }
     assert.equal(await source.innerText(), broken);
     console.log("Passed signed-in Git project checks for a valid and a broken unsaved dependency");
+
+    const catalog = await (await page.request.get(origin + "/v1/tools")).json();
+    const example = exampleBody(catalog.merge);
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for merge" }).click();
+    const panel = page.getByRole("form", { name: "merge arguments" });
+    await panel.getByRole("button", { name: "Load example" }).click();
+    assert.equal(await source.innerText(), example.documents[0]);
+    assert.equal(await panel.getByLabel("Document 1", { exact: true }).inputValue(), example.documents[1]);
+    // The example uses core Lean declarations. Select the installed fixture worker explicitly.
+    await page.getByLabel("Environment", { exact: true }).selectOption(environment);
+    const merged = page.waitForResponse(r => r.url() === origin + "/api/v1/merge" && r.request().method() === "POST");
+    await panel.getByRole("button", { name: "Run merge" }).click();
+    const reply = await merged;
+    assert.equal(reply.status(), 200);
+    assert.deepEqual(reply.request().postDataJSON().documents, example.documents);
+    const result = await reply.json();
+    assert.equal(result.info.environment, environment);
+    assert.match(result.content, /theorem A\b/);
+    assert.match(result.content, /theorem D\b/);
+    await panel.getByRole("button", { name: "Close arguments" }).click();
+    await page.getByRole("tab", { name: "Helper.lean", exact: true }).getByRole("button").first().click();
+    assert.equal(await source.innerText(), broken);
+    console.log("Passed the published two-document merge example through the real Lean worker and preserved the project draft");
 }
 
 async function checkDelayedGitSave(page, repo, helper, main) {

@@ -549,3 +549,100 @@ test.each(["viewer", "editor"])("an unrelated open project leaves a shared file'
     await expect.element(sourceEditor()).toHaveAttribute("contenteditable", "true");
     expect(editorText()).toBe("personal draft");
 });
+
+test("loading a merge example preserves the open proof and sends both example documents in order", async () => {
+    const docs = ["example : True := trivial", "example : 1 = 1 := rfl"];
+    const example = { documents: docs, environment: project.environment };
+    catalog.tools.merge = { inputs: [{ name: "documents", type: "textarea_list", required: true }],
+        http_example: "curl -d '" + JSON.stringify(example) + "'" };
+    const source = page.getByRole("textbox", { name: "Lean source" });
+    const draft = helper + "\n-- work in progress";
+    await source.fill(draft);
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for merge" }).click();
+    const form = page.getByRole("form", { name: "merge arguments" });
+    await form.getByRole("button", { name: "Load example" }).click();
+    await expect.element(page.getByRole("tab", { name: "Untitled.lean" })).toHaveAttribute("aria-selected", "true");
+    expect(source.element().innerText).toBe(docs[0]);
+    await expect.element(form.getByLabelText("Document 1")).toHaveValue(docs[1]);
+    await form.getByRole("button", { name: "+ Add a document" }).click();
+    await form.getByLabelText("Document 2").fill("example : False := by sorry");
+    await form.getByRole("button", { name: "Remove" }).last().click();
+    await expect.element(form.getByLabelText("Document 2")).not.toBeInTheDocument();
+    await expect.element(form.getByLabelText("Document 1")).toHaveValue(docs[1]);
+    runTool.mockResolvedValue({ okay: true });
+    await form.getByRole("button", { name: "Run merge" }).click();
+    await vi.waitFor(() => expect(runTool).toHaveBeenCalledOnce());
+    expect(runTool.mock.calls[0].slice(0, 2)).toEqual(["merge", example]);
+    await page.getByRole("tab", { name: "Helper.lean" }).getByRole("button").first().click();
+    expect(source.element().innerText).toBe(draft);
+});
+
+test("resetting verifier options preserves the required statement and editor candidate", async () => {
+    const inputs = [
+        { name: "formal_statement", type: "textarea", required: true, details: "Match the original claim." },
+        { name: "permitted_sorries", type: "list", default: [] },
+        { name: "global_options", type: "dict" }, { name: "timeout_seconds", type: "number", default: 120 },
+        { name: "use_comparator", type: "checkbox", default: false },
+    ];
+    catalog.tools.verify_proof = { title: "Verify a proof", description: "Check against a statement.", inputs,
+        details: "Verify the **candidate**.", sections: { Verdict: "Read the result.", __internal: "hidden" } };
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: /^verify_proof/ }).click();
+    const form = page.getByRole("form", { name: "verify_proof arguments" });
+    const run = form.getByRole("button", { name: "Run verify_proof" });
+    await run.click();
+    await expect.element(form.getByRole("alert")).toHaveTextContent("formal_statement is required.");
+    expect(runTool).not.toHaveBeenCalled();
+    const statement = form.getByRole("textbox", { name: /formal_statement/ });
+    const original = "theorem helper : True := by sorry";
+    await statement.fill(original);
+    await form.getByRole("button", { name: "About formal_statement" }).click();
+    await expect.element(form.getByText("Match the original claim.")).toBeVisible();
+    await form.getByRole("button", { name: "About", exact: true }).click();
+    await expect.element(form.getByRole("heading", { name: "Verdict" })).toBeVisible();
+    await expect.element(form.getByText("hidden", { exact: true })).not.toBeInTheDocument();
+    form.element().querySelector("details > summary").click();
+    const timeout = form.getByRole("spinbutton", { name: /timeout_seconds/ });
+    const comparator = form.getByRole("checkbox", { name: /use_comparator/ });
+    await timeout.fill("45");
+    await comparator.click();
+    await form.getByRole("button", { name: "Reset options" }).click();
+    expect(statement.element().value).toBe(original);
+    await expect.element(timeout).toHaveValue(120);
+    await expect.element(comparator).not.toBeChecked();
+    await form.getByRole("textbox", { name: /permitted_sorries/ }).fill("lemma_a, lemma_b");
+    const options = form.getByRole("textbox", { name: /global_options/ });
+    await options.fill("{");
+    await run.click();
+    await expect.element(form.getByRole("alert").filter({ hasText: "global_options" })).toBeVisible();
+    expect(runTool).not.toHaveBeenCalled();
+    await options.fill('{"pp.universes":true}');
+    const deferred = Promise.withResolvers();
+    runTool.mockReturnValueOnce(deferred.promise);
+    await run.click();
+    await expect.element(form.getByRole("button", { name: "Cancel" })).toBeVisible();
+    const [tool, body, { signal }] = runTool.mock.calls[0];
+    expect(tool).toBe("verify_proof");
+    expect(body).toEqual({ environment: project.environment, content: helper, formal_statement: original,
+        permitted_sorries: ["lemma_a", "lemma_b"], global_options: { "pp.universes": true } });
+    await form.getByRole("button", { name: "Cancel" }).click();
+    expect(signal.aborted).toBe(true);
+    deferred.resolve({ okay: true });
+    await form.getByRole("button", { name: "Close arguments" }).click();
+    await expect.element(form).not.toBeInTheDocument();
+});
+
+test("a transformation sends the declaration target typed in its options", async () => {
+    catalog.tools.theorem2lemma = { inputs: [{ name: "target", type: "text" }] };
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for theorem2lemma" }).click();
+    const form = page.getByRole("form", { name: "theorem2lemma arguments" });
+    form.element().querySelector("summary").click();
+    await form.getByRole("textbox", { name: /target/ }).fill("helper");
+    await expect.element(form.getByRole("link", { name: "Docs" })).toHaveAttribute("href", "/app/docs/tools/theorem2lemma");
+    runTool.mockResolvedValue({ okay: true });
+    await form.getByRole("button", { name: "Run theorem2lemma" }).click();
+    await vi.waitFor(() => expect(runTool).toHaveBeenCalledOnce());
+    expect(runTool.mock.calls[0].slice(0, 2)).toEqual(["theorem2lemma", { content: helper, environment: project.environment, target: "helper" }]);
+});

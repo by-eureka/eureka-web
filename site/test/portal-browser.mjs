@@ -9,6 +9,7 @@ import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 import { checkProjectReview } from "./project-review.mjs";
+import { checkPublishedGuides, checkTutorialProof } from "./published-guides.mjs";
 import { checkRunHistory } from "./run-history.mjs";
 
 const signedIn = process.argv.includes("--signed-in");
@@ -68,7 +69,10 @@ try {
         allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
     if (paired) {
         await checkToolExamples(origin);
-        if (!signedIn) await page.clock.install();
+        if (!signedIn) {
+            await checkPublishedGuides(page, origin);
+            await page.clock.install();
+        }
         await page.goto(origin + "/app/environments");
         await page.getByRole("heading", { name: environment, exact: true }).waitFor();
         await page.getByText("Core proof contract", { exact: true }).waitFor();
@@ -112,6 +116,7 @@ try {
     assert.equal(await signIn.getAttribute("href"), "/auth/tapis/login");
     if (signedIn) {
         await verifySignedInProofs(page, origin, environment);
+        await checkTutorialProof(page, origin, environment);
         await checkSignedInProject(page, origin, environment);
     }
     if (projectFiles) {

@@ -625,14 +625,8 @@
     function openPanel(name) { ensureValues(name); panelTool = name; attempted = false; }
 
     function loadToolExample(name) {
-        const spec = tools?.[name];
-        const example = exampleBody(spec);
-        if (!example) return;
-        toolValues[name] = fromBody(spec, example);
-        const content = name === "merge" ? example.documents?.[0] : example.content;
-        if (typeof content === "string") setText(content);
-        if (name === "merge" && Array.isArray(example.documents)) toolValues[name].documents = example.documents.slice(1);
-        if (environments.some((e) => e.name === example.environment)) prefs.environment = example.environment;
+        const example = exampleBody(tools?.[name]);
+        if (example) loadRequest(name, example);
     }
 
     // Load a request (share link, hand-off from Runs/Docs): tool + body.
@@ -642,7 +636,10 @@
         const spec = tools[name];
         toolValues[name] = fromBody(spec, body);
         const content = name === "merge" ? body.documents?.[0] : body.content;
-        if (typeof content === "string") { if (file) newTab(content); else setText(content); }
+        if (typeof content === "string") {
+            if (file || (text && text !== content)) newTab(content);
+            else setText(content);
+        }
         if (name === "merge" && Array.isArray(body.documents)) toolValues[name].documents = body.documents.slice(1);
         if (body.environment && environments.some((e) => e.name === body.environment)) prefs.environment = body.environment;
         if (needsPanel(name) || Object.keys(body).some((k) => !HIDDEN.has(k) && k !== "content" && k !== "documents")) panelTool = name;
@@ -1209,11 +1206,9 @@
         <!-- Right: arguments, goals, results -->
         <aside class="wb-scroll flex min-h-0 flex-col gap-2 overflow-y-auto p-2" aria-label="Goals and results">
             {#if panelTool && tools?.[panelTool]}
-                <div class="max-h-[60vh] shrink-0">
-                    <ToolPanel name={panelTool} tool={tools[panelTool]} bind:values={toolValues[panelTool]} {running} problems={panelProblems}
-                        onrun={() => execute(panelTool, { fromPanel: true })} oncancel={cancel} onclose={() => (panelTool = null)}
-                        onexample={() => loadToolExample(panelTool)} hasExample={!!exampleBody(tools[panelTool])} />
-                </div>
+                <ToolPanel name={panelTool} tool={tools[panelTool]} bind:values={toolValues[panelTool]} {running} problems={panelProblems}
+                    onrun={() => execute(panelTool, { fromPanel: true })} oncancel={cancel} onclose={() => (panelTool = null)}
+                    onexample={() => loadToolExample(panelTool)} hasExample={!!exampleBody(tools[panelTool])} />
             {/if}
             {#if prefs.goalsOpen}
                 <div class="max-h-72 shrink-0">
