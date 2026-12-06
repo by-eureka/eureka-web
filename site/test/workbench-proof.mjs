@@ -5,8 +5,8 @@ import { encodeShare } from "../src/app/lib/form.js";
 
 export async function verifySignedInProofs(page, origin, environment) {
     const verify = origin + "/api/v1/verify_proof";
-    const formal = "theorem portal_proof : 1 + 1 = 2 := sorry";
-    const good = "theorem portal_proof : 1 + 1 = 2 := by decide";
+    const formal = "theorem portal_proof: 1 + 1 = 2 := sorry";
+    const good = "theorem portal_proof: 1 + 1 = 2 := by decide";
     const anonymous = await page.request.post(verify, { data: { environment, content: good, formal_statement: formal } });
     assert.equal(anonymous.status(), 401);
 
@@ -16,7 +16,7 @@ export async function verifySignedInProofs(page, origin, environment) {
 
     const longProof = '/- ' + '∀'.repeat(60000) + ' -/\n' + good;
     const expected = new Map();
-    const submissions = [[good, true], [formal, false], [good, true], ["theorem portal_proof : True := trivial", false], [longProof, true]];
+    const submissions = [[good, true], [formal, false], [good, true], ["theorem portal_proof: True := trivial", false], [longProof, true]];
     for (const [content, okay] of submissions) {
         const share = encodeShare("verify_proof", { environment, formal_statement: formal,
             content: content === longProof ? good : content, use_comparator: content === good });

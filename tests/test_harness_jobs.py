@@ -141,7 +141,7 @@ class Templates(unittest.TestCase):
             self.assertEqual(built["files"], ["Part1.lean", "Part0.lean"])
 
     def test_theorem_names_match_their_declaring_namespaces_in_source_order(self):
-        source = ("namespace Outer\nnamespace Inner\nlemma one(n : Nat) : True := trivial\nend Inner\n"
+        source = ("namespace Outer\nnamespace Inner\nlemma one(n : Nat) : True := trivial\nlemma : True := trivial\nend Inner\n"
                   "theorem two: True := trivial\nend Outer\n\n-- comment\nlemma three : True := trivial\n")
         self.assertEqual(hj.declared_theorems(source + source), ["Outer.Inner.one", "Outer.two", "three"])
 

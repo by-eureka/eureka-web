@@ -57,11 +57,12 @@ async function submitBrowserProject(page, origin) {
     const name = "queued_from_browser";
     const files = [
         { path: "Helper.lean", content: "def helper : Nat := 2\n" },
-        { path: "Main.lean", content: "import Helper\n\ntheorem queued_from_browser : helper = 2 := by sorry\n" },
+        { path: "Main.lean", content: "import Helper\n\ntheorem queued_from_browser: helper = 2 := by sorry\n" },
     ];
     await page.locator('input[type="file"][multiple]').setInputFiles(files.map(f => ({
         name: f.path, mimeType: "text/plain", buffer: Buffer.from(f.content),
     })));
+    await page.waitForFunction(expected => document.querySelector("#prove-names")?.value === expected, name);
     await page.getByRole("button", { name: "Prove with Eureka", exact: true }).click();
     await page.getByText(/Queued\. You can leave/).waitFor();
     const entry = page.getByRole("listitem").filter({ has: page.getByRole("button", { name, exact: true }) });

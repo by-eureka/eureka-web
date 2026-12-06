@@ -68,7 +68,9 @@ def declared_theorems(source: str) -> list[str]:
         elif first == "end" and spaces and spaces[-1] == second:
             spaces.pop()
         elif first in ("theorem", "lemma"):
-            names.append(".".join([*spaces, re.split(r"[:({\[]", second)[0]]))
+            name = re.split(r"[:({\[]", second, maxsplit=1)[0]
+            if name:
+                names.append(".".join([*spaces, name]))
     return list(dict.fromkeys(n for n in names if n))
 
 

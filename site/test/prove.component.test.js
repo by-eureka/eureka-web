@@ -14,7 +14,7 @@ vi.mock(import("../src/app/data/prover.js"), async original => ({ ...await origi
     watchProverStatus: vi.fn(), getProverAccess: vi.fn(), requestProverAccess: vi.fn(), getServiceSpend: vi.fn(), getModelKey: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), runTool: vi.fn() }));
 
-const source = "theorem first : True := by sorry";
+const source = "theorem first: True := by sorry";
 const editor = () => page.getByRole("textbox", { name: "Lean source" });
 const names = () => page.getByPlaceholder("my_result");
 const button = name => page.getByRole("button", { name, exact: true });

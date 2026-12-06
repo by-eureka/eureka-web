@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
@@ -66,6 +67,18 @@ class WorkerQueue(unittest.TestCase):
         self.enterContext(patch.dict(self.worker.backend, active="local"))
         self.enterContext(patch.object(self.worker, "local_jobs", set()))
         self.addCleanup(self.worker.rest, "jobs", "DELETE", "?id=not.is.null")
+
+    def test_single_file_limit_matches_the_browser_for_supplementary_unicode(self):
+        limits = json.loads((WEB / "tests/contracts/proof-input.json").read_text())["limits"]
+        source = "-- " + "𝔸" * (limits["file"] - 3)
+        row = {"user_id": self.accounts["ready"], "lean": source, "theorems": ["size_check"]}
+        saved, = self.worker.rest("jobs", "POST", body=row)
+        self.assertEqual(saved["lean"], source)
+        with self.assertRaises(HTTPError) as refused:
+            self.worker.rest("jobs", "POST", body={**row, "lean": source + "x"})
+        self.assertEqual(json.loads(refused.exception.read())["code"], "23514")
+        stored = self.worker.rest("jobs", "GET", "?select=id")
+        self.assertEqual(stored, [{"id": saved["id"]}])
 
     def test_heartbeat_reaches_a_portal_reader_when_the_last_pool_goes_offline(self):
         w = self.worker

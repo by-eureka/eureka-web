@@ -13,7 +13,7 @@
     import { describeEnvironment } from "../lib/environment.js";
     import { db } from "../../lib/supabase.js";
     import { runTool, fatal } from "../../lib/engine.js";
-    import { projectTheorems, theoremsWithSorry, parseNames, jobProblems, arxivId, projectPath, moduleOf, workflowOf, WORKFLOWS, WORKFLOW, EXAMPLE, DRAFT_EXAMPLE, STARTER, MAX_NAMES, MAX_PAPER } from "../../lib/lean.js";
+    import { characterCount, projectTheorems, theoremsWithSorry, parseNames, jobProblems, arxivId, projectPath, moduleOf, workflowOf, WORKFLOWS, WORKFLOW, EXAMPLE, DRAFT_EXAMPLE, STARTER, MAX_NAMES, MAX_PAPER } from "../../lib/lean.js";
     import { listJobs, submitJob, jobFiles, jobTitle, jobElapsed, progressLine, cancelJob, stoppable, jobStatus, startError, sandboxLabel } from "../data/jobs.js";
     import { getProverStatus, watchProverStatus, getModelKey, getServiceSpend, usageLine, usd, tokens, providerLabel, getProverAccess, requestProverAccess } from "../data/prover.js";
     import { listProjects, projectFiles } from "../data/projects.js";
@@ -170,7 +170,7 @@
         if (!file) return;
         if (/\.pdf$/i.test(file.name)) { toast("A PDF cannot be read here. Give the arXiv id, or upload the paper's .tex or text.", { tone: "amber", timeout: 6000 }); return; }
         const text = await file.text();
-        if (text.length > MAX_PAPER) { toast(`That file is over ${MAX_PAPER.toLocaleString()} characters.`, { tone: "amber" }); return; }
+        if (characterCount(text) > MAX_PAPER) { toast(`That file is over ${MAX_PAPER.toLocaleString()} characters.`, { tone: "amber" }); return; }
         paperText = text; paperName = file.name; paperMode = "text";
     }
 
@@ -432,7 +432,7 @@
                                 <div class="mt-2 flex flex-wrap items-center gap-2">
                                     <label class="{btn} cursor-pointer">Upload .tex, .txt or .md<input type="file" accept=".tex,.txt,.md,.markdown,text/plain" class="sr-only" onchange={uploadPaper} /></label>
                                     {#if paperName}<span class="font-mono text-xs text-zinc-300">{paperName}</span>{/if}
-                                    <span class="text-xs text-zinc-500">{paperText.length.toLocaleString()} of {MAX_PAPER.toLocaleString()} characters</span>
+                                    <span class="text-xs text-zinc-500">{characterCount(paperText).toLocaleString()} of {MAX_PAPER.toLocaleString()} characters</span>
                                 </div>
                                 <textarea bind:value={paperText} rows="6" placeholder="Paste the text of the paper or notes here (TeX is fine)." aria-label="Text of the paper" class="mt-2 {textareaClass}"></textarea>
                             {/if}
