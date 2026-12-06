@@ -261,9 +261,17 @@
     async function deleteFromExplorer(f) {
         if (!confirm(`Delete “${f.name}”? Its versions go with it.`)) return;
         try {
-            await deleteFile(f.id, f.repo?.head ?? undefined);
-            const t = tabs.find((x) => x.file?.id === f.id);
-            if (t) { t.file = null; tabs = tabs.filter((x) => x.key !== t.key); if (t.key === activeKey) { activeKey = null; const next = tabs[0]; if (next) activate(next.key); else { file = null; fileName = "Untitled.lean"; setText(""); newTab(); } } }
+            const viewed = tabs.find(t => t.file?.id === f.id)?.file ?? f;
+            await deleteFile(f.id, viewed.repo?.head ?? undefined);
+            const tab = tabs.find(t => t.file?.id === f.id);
+            if (tab) {
+                tabs = tabs.filter(t => t !== tab);
+                if (activeKey === tab.key) {
+                    activeKey = null;
+                    if (tabs.length) activate(tabs[0].key);
+                    else newTab();
+                }
+            }
             forgetDraft(f.id);
             toast("Deleted", { tone: "emerald", timeout: 1500 });
             explorer?.refresh();

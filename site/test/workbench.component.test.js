@@ -4,7 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { createFile, forkFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
+import { createFile, deleteFile, forkFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
 import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
@@ -15,7 +15,7 @@ import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), forkFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), deleteFile: vi.fn(), forkFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/explorer.js"), async original => ({ ...await original(), loadExplorer: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn(), suggestionOf: vi.fn(), resolveRequest: vi.fn(), addLinks: vi.fn(), listLinks: vi.fn() }));
@@ -838,6 +838,49 @@ test("two project head notifications apply the newest Git snapshot to the open e
     saveFile.mockRejectedValueOnce(new Error("conflict"));
     await saveCurrent();
     expect(saveFile.mock.calls.at(-1)[1].base).toBe("newest");
+});
+
+async function deleteExplorerFile(target) {
+    const rows = files.map(f => ({ ...f, repo: { ...f.repo, head: "tree-head" } }));
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, repo: true, role: "owner", files: rows }], files: [] });
+    prefs.explorer = true;
+    await page.getByRole("button", { name: "Actions for " + target.name, exact: true }).click();
+    await page.getByRole("menuitem", { name: "Delete…", exact: true }).click();
+}
+
+test("a cancelled or conflicting Explorer deletion keeps the open revision and draft", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    try {
+        const draft = helper + "\n-- preserve this proof";
+        await sourceEditor().fill(draft);
+        await deleteExplorerFile(files[0]);
+        expect(deleteFile).not.toHaveBeenCalled();
+        deleteFile.mockRejectedValueOnce(new Error("The file changed since you opened it."));
+        await deleteExplorerFile(files[0]);
+        await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("The file changed since you opened it."));
+        expect(deleteFile).toHaveBeenCalledExactlyOnceWith(files[0].id, "opened");
+        expect(editorText()).toBe(draft);
+        await expect.element(page.getByRole("tab", { name: "Helper.lean", selected: true })).toBeVisible();
+    } finally { confirm.mockRestore(); }
+});
+
+test("deletion uses the listed revision for a closed file and the open revision for a background tab", async () => {
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+        await deleteExplorerFile(files[1]);
+        expect(deleteFile).toHaveBeenCalledWith(files[1].id, "tree-head");
+        await openSecondFile();
+        const draft = main + "\n-- keep this active proof";
+        await sourceEditor().fill(draft);
+        await deleteExplorerFile(files[0]);
+        expect(deleteFile).toHaveBeenLastCalledWith(files[0].id, "opened");
+        await expect.element(page.getByRole("tab", { name: "Helper.lean" })).not.toBeInTheDocument();
+        expect(editorText()).toBe(draft);
+        await deleteExplorerFile(files[1]);
+        await expect.element(page.getByRole("tab", { name: "Main.lean", exact: true })).not.toBeInTheDocument();
+        expect(editorText()).not.toContain("-- keep this active proof");
+        expect(loadDrafts()[files[1].id]).toBeUndefined();
+    } finally { confirm.mockRestore(); }
 });
 
 async function forkExplorerFile() {
