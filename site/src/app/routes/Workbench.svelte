@@ -233,9 +233,10 @@
     }
     async function loadProjectFromQuery(id) {
         // A direct ?project= link: current project, before the explorer has loaded.
+        const ticket = selection;
         try {
             const [p, files, snap, members] = await Promise.all([getProject(id), projectFiles(id), latestSnapshot(id).catch(() => null), listMembers(id).catch(() => [])]);
-            if (!p) return null;
+            if (!p || disposed || (ticket !== selection && currentProject?.id !== id)) return null;
             currentProject = { id: p.id, name: p.name, user_id: p.user_id, environment: p.environment, role: roleOf(p, members), files, summary: snap?.summary ?? null, repo: !!p.repo_ready, head: p.head, github: p.github, auto_accept: p.auto_accept };
             if (p.environment && environments.some((e) => e.name === p.environment)) prefs.environment = p.environment;
             return currentProject;
@@ -1023,12 +1024,19 @@
     let initialised = false;
     function queryProject() { return new URLSearchParams(location.search).get("project"); }
     async function initialise() {
-        await loadCatalog();
-        initialised = true;
+        const ticket = selection;
         const id = route.params.id;
         const pid = queryProject();
-        if (pid && auth.session) { pendingProject = pid; await loadProjectFromQuery(pid); }
         if (new URLSearchParams(location.search).get("eureka")) rightTab = "eureka";
+        await loadCatalog();
+        if (disposed) return;
+        initialised = true;
+        if (pid && auth.session) {
+            if (ticket !== selection) return;
+            pendingProject = pid;
+            await loadProjectFromQuery(pid);
+            if (disposed || ticket !== selection) { pendingProject = null; return; }
+        }
         if (id) { await openFile(id, { projectHint: currentProject?.id ?? null }); return; }
         if (currentProject) {
             // The project's first file, or an empty tab.

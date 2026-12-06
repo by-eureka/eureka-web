@@ -914,3 +914,31 @@ test("a failed version read can be retried without changing the file or its unsa
     expect(editorText()).toBe(draft);
     expect(listVersions.mock.calls).toEqual([[files[0].id], [files[0].id]]);
 });
+
+test.each([false, true])("an explicit file selection survives a delayed initial project read (switch project = %s)", async switchProject => {
+    await unmount(workbench);
+    workbench = null;
+    history.replaceState(null, "", "?project=algebra");
+    prefs.explorer = true;
+    const initial = Promise.withResolvers();
+    projectFiles.mockReturnValueOnce(initial.promise);
+    const algebra = { ...project, repo: true, role: "owner", files };
+    const geometry = { ...algebra, id: "geometry", name: "Geometry",
+        files: [asFile("geometry", "Plane.lean", "theorem plane : True := trivial", { owner: "tester", head: "geometry-head" })] };
+    loadExplorer.mockResolvedValue({ projects: [algebra, geometry], files: [] });
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+    const expectedProject = switchProject ? geometry : algebra;
+    const expectedFile = switchProject ? geometry.files[0] : files[1];
+    if (switchProject) await page.getByRole("treeitem", { name: geometry.name, exact: true }).getByRole("button").first().click();
+    const chosen = page.getByRole("tab", { name: expectedFile.name, exact: true });
+    const row = page.getByRole("treeitem", { name: expectedFile.name, exact: true });
+    await row.getByRole("button", { name: expectedFile.name, exact: true }).click();
+    await expect.element(chosen).toHaveAttribute("aria-selected", "true");
+    initial.resolve(files);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await tick();
+    expect(chosen.element().getAttribute("aria-selected")).toBe("true");
+    expect(editorText()).toBe(expectedFile.content);
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await expect.element(page.getByRole("menuitem", { name: "Check all files of " + expectedProject.name })).toBeVisible();
+});
