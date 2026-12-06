@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkProjectCreation } from "./project-creation.mjs";
 
 export async function checkSignedInProject(page, origin, environment) {
     await page.goto(origin + "/app/projects");
@@ -327,6 +328,7 @@ async function checkProjectPageFiles(page, repo, pid, authorization) {
     assert.equal((await original.json())[0].content, samples[0].content);
     console.log("Passed atomic Git imports, file creation and removal on the project page and copying from the Explorer");
     await checkSavedFileProject(page, origin, rest.origin, apiHeaders, records, pid);
+    await checkProjectCreation(page, origin, rest.origin, apiHeaders, records);
 }
 
 async function checkExplorerSelection(page, repo, explorer) {

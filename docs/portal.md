@@ -16,6 +16,12 @@ A file containing `sorry` can elaborate while still containing unfinished declar
 
 To check a project, open it in the workbench and choose **Tools → Check all files**. Each file uses the edits that were open when you started the check, including changes to modules it imports. Open **Problems** to see failures grouped by file. **Cancel** stops the remaining checks.
 
+## Start a project from saved files
+
+Open **Projects → New project**, enter a name and select the saved files to include. Use the arrows to set their order, then choose **Create**. Open the project’s **+ file** link to manage its files. [Projects](https://by-eureka.org/app/projects)
+
+If a selected file was deleted, clear its checkbox and submit again. If Git setup is interrupted, choose **Retry Git setup**. After reopening the page, choose **Set up Git** on the saved project to finish its first version.
+
 ## Submit a prover job
 
 1. Open [Prove with Eureka](https://by-eureka.org/app/prove). If prompted, choose **Ask for access**. Prover approval is tied to your TACC username.

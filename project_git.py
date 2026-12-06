@@ -401,10 +401,21 @@ def event(pid: str, user: dict, kind: str, payload: dict) -> None:
         print("event not recorded:", kind, error, flush=True)
 
 
+def record_head(pid: str, head: str | None, *, pending_only: bool = False) -> bool:
+    """On an initialization retry, update only a project still waiting for its first head."""
+    path = f"engine_projects?id=eq.{pid}" + ("&repo_ready=eq.false" if pending_only else "")
+    rows = rest(path, "PATCH", {"head": head, "repo_ready": True,
+                                "updated_at": datetime.now(timezone.utc).isoformat()},
+                prefer="return=representation" if pending_only else "return=minimal")
+    return not pending_only or bool(rows)
+
+
 def moved(pid: str, head: str | None) -> None:
-    """Record main's new commit on the project row (live updates) and pass it on (GitHub, backup)."""
-    rest(f"engine_projects?id=eq.{pid}", "PATCH", {"head": head, "repo_ready": True,
-                                                   "updated_at": datetime.now(timezone.utc).isoformat()}, prefer="return=minimal")
+    record_head(pid, head)
+    notify_main(pid, head)
+
+
+def notify_main(pid: str, head: str | None) -> None:
     for hook in after_main:
         try:
             hook(pid, head)
@@ -426,21 +437,23 @@ def init(pid: str, user: dict) -> str | None:
     with lock(pid):
         create(pid)
         head = rev(pid)
-        if head:
-            return head
-        rows = rest(f"engine_project_files?project_id=eq.{pid}&select=position,engine_files(name,content)&order=position")
-        changes, taken = [], set()
-        for row in rows:
-            file = row.get("engine_files") or {}
-            path = harness_jobs_path(file.get("name") or "File")
-            while path.lower() in taken:
-                path = path.removesuffix(".lean") + "_.lean"
-            taken.add(path.lower())
-            changes.append({"path": path, "content": file.get("content") or ""})
-        if not changes:
-            changes = [{"path": "Main.lean", "content": "import Mathlib\n"}]
-        head, _ = commit(pid, changes, "Start the project", author_of(user))
-    moved(pid, head)
+        existing = bool(head)
+        if not existing:
+            rows = rest(f"engine_project_files?project_id=eq.{pid}&select=position,engine_files(name,content)&order=position")
+            changes, taken = [], set()
+            for row in rows:
+                file = row.get("engine_files") or {}
+                path = harness_jobs_path(file.get("name") or "File")
+                while path.lower() in taken:
+                    path = path.removesuffix(".lean") + "_.lean"
+                taken.add(path.lower())
+                changes.append({"path": path, "content": file.get("content") or ""})
+            if not changes:
+                changes = [{"path": "Main.lean", "content": "import Mathlib\n"}]
+            head, _ = commit(pid, changes, "Start the project", author_of(user))
+        updated = record_head(pid, head, pending_only=existing)
+    if updated:
+        notify_main(pid, head)
     return head
 
 

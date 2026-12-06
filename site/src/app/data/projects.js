@@ -24,12 +24,17 @@ export async function getProject(id) {
     return data;
 }
 
-export async function createProject({ name, description = "", environment = null }, { init = true } = {}) {
-    const { data, error } = await db.from("engine_projects").insert({ name, description, environment }).select(PROJECT).single();
+export async function createProject({ name, description = "", environment = null },
+    { id = crypto.randomUUID(), fileIds = [], init = true } = {}) {
+    const { data, error } = await db.rpc("engine_create_project", {
+        pid: id, project_name: name, details: description, env: environment, file_ids: fileIds,
+    });
     if (error) throw error;
-    await logEvent(data.id, "created", { name });
-    // Every project is a git repository on the server from its first moment.
-    if (init) await startRepository(data);
+    if (init) {
+        // The welcome screen can open saved-file projects while Git is offline.
+        try { await startRepository(data); }
+        catch (e) { console.warn("repository not created:", e.message); }
+    }
     return data;
 }
 
@@ -47,8 +52,9 @@ export async function deleteProject(id) {
 
 // Create the project's repository; saved files already chosen for it become its first files.
 export async function startRepository(project) {
-    try { const r = await repoInit(project.id); project.repo_ready = true; project.head = r.head; }
-    catch (e) { console.warn("repository not created:", e.message); }
+    const { head } = await repoInit(project.id);
+    project.repo_ready = true;
+    project.head = head;
     return project;
 }
 

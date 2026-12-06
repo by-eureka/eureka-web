@@ -219,7 +219,8 @@ class ProjectFileWrites(unittest.TestCase):
         rows = [{"engine_files": {"name": "my proof.lean", "content": "first"}},
                 {"engine_files": {"name": "My proof.LEAN", "content": "second"}},
                 {"engine_files": {"name": "2/Intro.lean", "content": "third"}}, {"engine_files": None}]
-        with patch.object(pg, "create"), patch.object(pg, "rest", return_value=rows) as rest:
+        with patch.object(pg, "create"), patch.object(pg, "rest", return_value=rows) as rest, \
+             patch.object(pg, "record_head", side_effect=[True, False]) as record, patch.object(pg, "notify_main") as notify:
             self.rev.side_effect = [None, self.tip]
             self.assertEqual(pg.init(PID, USER), "c" * 40)
             self.assertEqual(self.commit.call_args.args[1], [
@@ -228,7 +229,8 @@ class ProjectFileWrites(unittest.TestCase):
             self.assertEqual(pg.init(PID, USER), self.tip)
             rest.assert_called_once()
             self.commit.assert_called_once()
-            self.moved.assert_called_once_with(PID, "c" * 40)
+            self.assertEqual([c.kwargs["pending_only"] for c in record.call_args_list], [False, True])
+            notify.assert_called_once_with(PID, "c" * 40)
 
     def test_new_empty_project_gets_one_importable_starting_file(self):
         self.rev.side_effect = None

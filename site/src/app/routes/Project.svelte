@@ -127,6 +127,7 @@
     const reader = $derived(auth.session === undefined ? undefined : auth.session?.user?.id ?? null);
     $effect(() => {
         const id = route.params.id;
+        view = new URLSearchParams(route.search).get("view") === "files" ? "files" : "table";
         if (reader === undefined) return;
         const signal = getAbortSignal();
         untrack(() => { load(id, signal); loadCatalog(); });

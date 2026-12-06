@@ -15,7 +15,8 @@ test("project creation, init and renaming record only the events that took place
     const requests = transport(t, ({ method, path, body, query }) => {
         if (path.endsWith("/init")) return offline ? failed(503) : Response.json({ head: "initial" });
         if (path.endsWith("/engine_project_events") || method === "DELETE") return new Response(null, { status: 204 });
-        if (method === "POST" || method === "PATCH") return Response.json({ ...project, ...body });
+        if (path.endsWith("/rpc/engine_create_project")) return Response.json({ ...project, id: body.pid, name: body.project_name });
+        if (method === "PATCH") return Response.json({ ...project, ...body });
         return Response.json(query.get("id") ? [project] : [project, { id: "second" }]);
     });
     assert.equal((await p.listProjects()).length, 2);
@@ -23,18 +24,22 @@ test("project creation, init and renaming record only the events that took place
     assert.deepEqual(await p.getProject("p"), project);
     const created = await p.createProject({ name: project.name });
     assert.equal(created.head, "initial"); assert.equal(created.repo_ready, true);
-    const seeded = await p.createProject({ name: "Later", environment: "core", description: "notes" }, { init: false });
+    const seeded = await p.createProject({ name: "Later", environment: "core", description: "notes" }, { id: "same-draft", fileIds: ["b", "a"], init: false });
+    const inserts = requests.filter(r => r.path.endsWith("/rpc/engine_create_project"));
+    assert.deepEqual(inserts[1].body, { pid: "same-draft", project_name: "Later", details: "notes", env: "core", file_ids: ["b", "a"] });
+    assert.ok(inserts[0].body.pid);
     assert.equal(seeded.repo_ready, undefined);
     offline = true;
     t.mock.method(console, "warn", () => {});
-    assert.equal(await p.startRepository(seeded), seeded);
+    await assert.rejects(p.startRepository(seeded), e => e.status === 503);
+    assert.equal((await p.createProject({ name: "Offline welcome" })).name, "Offline welcome");
     await p.updateProject("p", { name: "Changed" }, { previousName: project.name });
     await p.updateProject("p", { name: "Changed" }, { previousName: "Changed" });
     await p.updateProject("p", { name: "Unknown" });
     await p.updateProject("p", { environment: "next" });
     await p.deleteProject("p");
     const events = requests.filter(r => r.path.endsWith("/engine_project_events"));
-    assert.deepEqual(events.map(r => r.body.type), ["created", "created", "renamed"]);
+    assert.deepEqual(events.map(r => r.body.type), ["renamed"]);
     assert.deepEqual(events.at(-1).body.payload, { from: project.name, to: "Changed" });
     assert.equal(requests.at(-1).method, "DELETE");
 });

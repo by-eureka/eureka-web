@@ -59,6 +59,34 @@ class Base(unittest.TestCase):
 
 
 class Git(Base):
+    def test_retry_after_the_first_commit_recovers_its_database_record_once(self):
+        row = {"id": PID, "repo_ready": False, "head": None}
+        self.tables["engine_projects"] = [row]
+        updates = []
+        def rest(path, method="GET", body=None, prefer=""):
+            if method != "PATCH":
+                return self.rest(path, method, body, prefer)
+            updates.append(path)
+            if len(updates) == 1:
+                raise OSError("database unavailable")
+            if "repo_ready=eq.false" in path and row["repo_ready"]:
+                return []
+            row.update(body)
+            return [row]
+        delivered = []
+        with patch.object(pg, "rest", rest), patch.object(pg, "after_main", [lambda _, head: delivered.append(head)]):
+            with self.assertRaisesRegex(OSError, "database unavailable"):
+                pg.init(PID, ALICE)
+            first = pg.rev(PID)
+            self.assertTrue(first)
+            self.assertIsNone(row["head"])
+            self.assertEqual(pg.init(PID, ALICE), first)
+            self.assertEqual(row["head"], first)
+            self.assertTrue(row["repo_ready"])
+            self.assertEqual(pg.init(PID, ALICE), first)
+            self.assertEqual(len(pg.log(PID)), 1)
+            self.assertEqual(delivered, [first])
+
     def test_commit_read_tree_and_log(self):
         self.assertEqual(pg.tree(PID), (None, []))
         first = self.start()
