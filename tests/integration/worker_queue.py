@@ -81,6 +81,19 @@ class WorkerQueue(unittest.TestCase):
         stored = self.worker.rest("jobs", "GET", "?select=id")
         self.assertEqual(stored, [{"id": saved["id"]}])
 
+    def test_operator_decisions_reach_the_workers_access_check(self):
+        uid = self.accounts["unapproved"]
+        query = "?username=eq.unapproved"
+        self.addCleanup(self.worker.rest, "prover_access", "DELETE", query)
+        self.assertFalse(self.worker.tapis_auth.may_prove(uid))
+        for action, allowed, status in [("approve", True, "approved"), ("deny", False, "denied"), ("remove", False, None)]:
+            with self.subTest(action=action):
+                subprocess.run([sys.executable, str(WEB / "scripts/prover-access.py"), action, " Unapproved "],
+                               check=True, capture_output=True, timeout=10)
+                self.assertEqual(self.worker.tapis_auth.may_prove(uid), allowed)
+                rows = self.worker.rest("prover_access", "GET", query + "&select=status")
+                self.assertEqual(rows, [{"status": status}] if status else [])
+
     def test_heartbeat_reaches_a_portal_reader_when_the_last_pool_goes_offline(self):
         w = self.worker
         self.enterContext(patch.dict(w.vista, online=True, via="direct", detail="ready"))

@@ -56,7 +56,7 @@ def check() -> bool:
 
 
 def main(args: list[str]) -> int:
-    if args[:1] == ["apply"]:
+    if args == ["apply"]:
         call("/config/auth", "PATCH", WANTED)
     elif args[:1] == ["sql"] and len(args) == 2:
         print(call("/database/query", "POST", {"query": Path(args[1]).read_text()}))

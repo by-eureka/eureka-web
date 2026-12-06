@@ -28,7 +28,7 @@ The [Portal guide workflow](.github/workflows/portal-docs.yml) runs these checks
 
 The [reader job](.github/workflows/portal-docs.yml) uploads separate reports for Python services and scripts, frontend JavaScript, and Svelte components and rune modules. It runs the isolated Python template, routing, pricing and summary cases for unit coverage and exercises all service tests as a separate suite. From `site/`, `npm run test:unit` measures the Node tests. After installing Chromium, `npm run test:components` mounts components in a browser and measures their source. The portal navigation tests exercise the production build separately.
 
-CI requires full statement and branch coverage for `harness_jobs.py`, which prepares projects, reads paper sources, follows edits and returns the harness result. The frontend job requires full coverage for project import expansion in `flatten.js` and tool request forms in `form.js`. Each report includes the remaining gaps.
+CI requires full statement and branch coverage across the Python services and operator scripts. The worker integration suite also runs the prover access command against disposable Postgres and checks each decision from a separate process. The frontend job requires full coverage for project import expansion in `flatten.js` and tool request forms in `form.js`.
 
 ### Check the portal in Chromium
 
