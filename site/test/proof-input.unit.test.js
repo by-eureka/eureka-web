@@ -53,6 +53,7 @@ test("suggested project paths can be submitted and dependencies resolve against 
         assert.equal(fileProblem(suggested.suggestion, "", []), null, suggested.suggestion);
         assert.deepEqual(jobProblems({ workflow: "review", project: true, files: [{ path: suggested.suggestion, content: "-- note" }] }), []);
     }
+    for (const path of ["algebra/Helper.lean", "helper.lean", "proofs/lemma.lean"]) assert.equal(projectPath(path), path);
     assert.equal(projectPath(null), "File.lean");
     const imports = "-- dependencies\nmodule\nprivate import all Data.Basic\npublic import Mathlib.Data.Nat.Basic\nimport Missing.One\n\nexample : True := trivial\nimport Not.A.Header";
     assert.deepEqual(fileProblem("Main.lean", imports, ["Data/Basic.lean", "my notes.lean"]), { kind: "imports", missing: ["Missing.One"] });

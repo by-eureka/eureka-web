@@ -205,6 +205,7 @@ export function theoremsWithSorry(source) {
 
 // A usable project path from a file name someone uploaded or saved ("my lemmas.lean" -> "My_lemmas.lean").
 export function projectPath(name) {
+    if (typeof name === "string" && FILE_PATH.test(name) && name.split("/")[0].replace(/\.lean$/, "") !== "Proofs") return name;
     const parts = String(name ?? "").replace(/\.lean$/i, "").split("/").map((p) => p.replace(/[^A-Za-z0-9_]/g, "_")).filter(Boolean);
     if (!parts.length) parts.push("File");
     if (!/^[A-Za-z]/.test(parts[0])) parts[0] = "F" + parts[0];

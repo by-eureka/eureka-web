@@ -135,19 +135,23 @@ def authenticated_portal(root, settings, portal_port, auth_port):
                    "EUREKA_TEST_SIGNIN": f"http://127.0.0.1:{auth_port}"}
 
 
+@contextmanager
+def project_service(root, settings, browser_env, port):
+    repo_env = {**browser_env, "SUPABASE_URL": settings["API_URL"], "SUPABASE_SERVICE_KEY_FILE": str(root / "service-key"),
+                "REPOS": str(root / "repos"), "REPO_PORT": str(port), "BACKUP_BUCKET": "",
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    with local_service(root, "project_git.py", port, repo_env):
+        yield {**browser_env, "EUREKA_TEST_REPO": f"http://127.0.0.1:{port}"}, repo_env
+
+
 def signed_in(root, settings, portal_port, auth_port, repo_port, core_gateway=None, environment=None, tool_contract=None):
     with authenticated_portal(root, settings, portal_port, auth_port) as browser_env:
-        api = settings["API_URL"]
-        service_key = root / "service-key"
-        repo_env = {**browser_env, "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(service_key),
-                    "REPOS": str(root / "repos"), "REPO_PORT": str(repo_port), "BACKUP_BUCKET": "",
-                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-        with local_service(root, "project_git.py", repo_port, repo_env), ExitStack() as services:
-            env = {**browser_env, "EUREKA_TEST_REPO": f"http://127.0.0.1:{repo_port}"}
+        with project_service(root, settings, browser_env, repo_port) as (env, repo_env), ExitStack() as services:
+            api = settings["API_URL"]
             mode = "--project-files"
             if core_gateway:
                 gateway = services.enter_context(core_gateway(supabase_url=api, publishable_key=settings["PUBLISHABLE_KEY"],
-                                                              service_key_file=service_key))
+                                                              service_key_file=root / "service-key"))
                 env.update(EUREKA_ENGINE_URL=gateway, EUREKA_ENGINE_ENVIRONMENT=environment, EUREKA_TEST_TOOL_RESULTS=str(tool_contract))
                 mode = "--signed-in"
             else:

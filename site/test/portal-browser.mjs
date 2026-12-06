@@ -4,7 +4,7 @@ import { chromium } from "playwright";
 import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
 import { checkToolExamples } from "./tool-catalog.mjs";
-import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
+import { checkQueuedProof, checkRecoveredJobs, submitBrowserProject } from "./recovered-jobs.mjs";
 import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
 import { checkToolResults } from "./tool-results.mjs";
@@ -27,7 +27,7 @@ if (withGateway && (!environment || new URL(gateway).hostname !== "127.0.0.1")) 
     throw new Error("Run the paired test with the Engine core_gateway fixture.");
 }
 const proxy = withGateway ? { "/v1/": gateway, "/api/v1/": gateway } : {};
-if (signedIn || projectFiles || projectReview) {
+if (signedIn || projectFiles || projectReview || queuedProof) {
     if (new URL(process.env.EUREKA_TEST_REPO).hostname !== "127.0.0.1") throw new Error("Use the local project Git fixture.");
     proxy["/repo/"] = process.env.EUREKA_TEST_REPO;
 }
@@ -142,7 +142,11 @@ try {
         await checkRunHistory(page, origin);
         await checkSignedInProject(page, origin);
     }
-    if (projectReview) await checkProjectReview(page, origin, JSON.parse(process.env.EUREKA_TEST_REVIEW), environment);
+    if (projectReview) {
+        await checkProjectReview(page, origin, JSON.parse(process.env.EUREKA_TEST_REVIEW), environment);
+        await submitBrowserProject(page, origin, { fromGit: true });
+        console.log("Passed signed-in submission and readback of the original Git modules after a concurrent edit");
+    }
     if (recovery) await checkRecoveredJobs(page, origin, process.env.EUREKA_TEST_RECOVERED_JOBS);
     if (queuedProof) await checkQueuedProof(page, origin, process.env.EUREKA_TEST_JOB_DIR);
     assert.deepEqual(errors, []);

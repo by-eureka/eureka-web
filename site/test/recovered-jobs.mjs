@@ -50,18 +50,51 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     console.log("Passed signed-in delivery of the single-file and two-file proofs after worker recovery");
 }
 
-// Exercise the same upload and readback in the cancellation and native proof tests.
-async function submitBrowserProject(page, origin) {
+// Both ways of selecting source must survive a database round trip and a page reload.
+export async function submitBrowserProject(page, origin, { fromGit = false } = {}) {
+    const name = "queued_from_browser";
+    const module = fromGit ? "algebra.Helper" : "Helper";
+    const files = [
+        { path: module.replace(".", "/") + ".lean", content: "def helper : Nat := 2\n" },
+        { path: "Main.lean", content: "import " + module + "\n\ntheorem queued_from_browser: helper = 2 := by sorry\n" },
+    ];
+    const project = "Browser proof sources";
+    let repo, headers;
+    if (fromGit) {
+        await page.goto(origin + "/app/projects");
+        await page.getByRole("button", { name: "New project", exact: true }).first().click();
+        const dialog = page.getByRole("dialog");
+        await dialog.getByLabel("Name", { exact: true }).fill(project);
+        const ready = page.waitForResponse(r => r.request().method() === "POST" && /^\/repo\/[\da-f-]+\/init$/.test(new URL(r.url()).pathname));
+        await dialog.getByRole("button", { name: "Create", exact: true }).click();
+        const init = await ready;
+        assert.equal(init.status(), 200);
+        repo = init.url().slice(0, -"/init".length);
+        headers = { authorization: await init.request().headerValue("authorization") };
+        const committed = await page.request.post(repo + "/commit", { headers, data: {
+            changes: [...files, { path: "sources/notes.md", content: "Notes for the proof." }],
+        } });
+        assert.equal(committed.status(), 200);
+    }
     await page.goto(origin + "/app/prove");
     await page.getByText("Start a free-standing job", { exact: true }).click();
-    const name = "queued_from_browser";
-    const files = [
-        { path: "Helper.lean", content: "def helper : Nat := 2\n" },
-        { path: "Main.lean", content: "import Helper\n\ntheorem queued_from_browser: helper = 2 := by sorry\n" },
-    ];
-    await page.locator('input[type="file"][multiple]').setInputFiles(files.map(f => ({
-        name: f.path, mimeType: "text/plain", buffer: Buffer.from(f.content),
-    })));
+    if (fromGit) {
+        await page.getByRole("button", { name: "From a project", exact: true }).click();
+        const snapshot = page.waitForResponse(r => new URL(r.url()).pathname === new URL(repo).pathname + "/files");
+        await page.getByRole("button", { name: project, exact: true }).click();
+        const opened = await snapshot;
+        assert.equal(opened.status(), 200);
+        const leanFiles = (await opened.json()).files.filter(f => f.path.endsWith(".lean"));
+        assert.deepEqual(Object.fromEntries(leanFiles.map(f => [f.path, f.content])), Object.fromEntries(files.map(f => [f.path, f.content])));
+        // The submission must keep the opened snapshot when a collaborator edits Git.
+        assert.equal((await page.request.post(repo + "/commit", { headers, data: {
+            changes: [{ path: files[0].path, content: "def helper : Nat := 3\n" }],
+        } })).status(), 200);
+    } else {
+        await page.locator('input[type="file"][multiple]').setInputFiles(files.map(f => ({
+            name: f.path, mimeType: "text/plain", buffer: Buffer.from(f.content),
+        })));
+    }
     await page.waitForFunction(expected => document.querySelector("#prove-names")?.value === expected, name);
     await page.getByRole("button", { name: "Prove with Eureka", exact: true }).click();
     await page.getByText(/Queued\. You can leave/).waitFor();
@@ -73,7 +106,9 @@ async function submitBrowserProject(page, origin) {
     const rows = await (await savedList).json();
     const matches = rows.filter(row => row.theorems?.includes(name));
     assert.equal(matches.length, 1);
-    const { id } = matches[0];
+    const { id, spec_files } = matches[0];
+    assert.equal(spec_files.length, files.length);
+    for (const file of files) assert.deepEqual(spec_files.find(f => f.path === file.path), file);
     await page.goto(origin + "/app/prove/" + id);
     await page.getByRole("heading", { name, exact: true }).waitFor();
     assert.match(id, /^[\da-f-]{36}$/);
@@ -83,7 +118,7 @@ async function submitBrowserProject(page, origin) {
         await page.waitForFunction(expected => [...document.querySelectorAll(".cm-content .cm-line")].map(e => e.textContent).join("\n") === expected, file.content);
         assert.equal((await lines.allTextContents()).join("\n"), file.content);
     }
-    return { id, name, files };
+    return { id, name, files: spec_files };
 }
 
 async function readVerifiedFiles(page, files) {
@@ -107,10 +142,11 @@ export async function checkQueuedProof(page, origin, directory) {
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
-    const { id, name, files } = await submitBrowserProject(page, origin);
+    const { id, name, files } = await submitBrowserProject(page, origin, { fromGit: true });
     // The worker starts after the browser sees its queued job and the untouched sources.
     await writeFile(directory + "/queued.tmp", JSON.stringify({ id, files, name }));
     await rename(directory + "/queued.tmp", directory + "/queued.json");
+    if (process.env.EUREKA_TEST_INPUT_ONLY) return;
     console.log("Waiting for native verification of browser job " + id);
     const verified = page.getByRole("heading", { name: "Project, checked by Lean" });
     await verified.waitFor({ timeout: 360_000 });

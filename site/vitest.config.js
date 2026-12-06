@@ -49,7 +49,7 @@ export default defineConfig({
                 "src/app/routes/Proofs.svelte": { lines: 100 },
                 "src/app/routes/Projects.svelte": { lines: 100, functions: 100 },
                 "src/app/routes/Project.svelte": { lines: 76 },
-                "src/app/routes/Prove.svelte": { lines: 70 },
+                "src/app/routes/Prove.svelte": { lines: 100, functions: 100 },
             },
             reporter: ["text-summary", "json-summary", "lcovonly"],
             reportsDirectory: "coverage/components",

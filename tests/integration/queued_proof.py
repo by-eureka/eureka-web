@@ -2,10 +2,11 @@
 
 Run on Linux with a built harness checkout, its matching HARNESS_IMAGE and HARNESS_PACKAGES,
 Supabase CLI and Chromium: python3 tests/integration/queued_proof.py /path/to/harness.
+Pass --prepare-only to check the submitted files with the worker input builder and the harness compiler.
 """
 import json
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -18,10 +19,13 @@ from threading import Thread
 import time
 from uuid import UUID
 
-from signed_in import SITE, WEB, authenticated_portal, local_supabase, ports, service_request
+from signed_in import SITE, WEB, authenticated_portal, local_supabase, ports, project_service, service_request
+
+sys.path.insert(0, str(WEB))
+import harness_jobs
 
 MODEL = "queued-proof-fixture"
-PROOF = "import Helper\n\ntheorem queued_from_browser : helper = 2 := by rfl\n"
+PROOF = "import algebra.Helper\n\ntheorem queued_from_browser : helper = 2 := by rfl\n"
 
 
 @contextmanager
@@ -70,7 +74,7 @@ def check_result(root, job, submitted, events):
     assert job["model"] == MODEL and job["provider"] == "vista" and job["pool"] == "local", job_id
     assert job["usage"]["input_tokens"] == 22 and job["usage"]["output_tokens"] == 14, job_id
     entered = {f["path"]: f["content"] for f in submitted["files"]}
-    expected = {"Main.lean": PROOF, "Helper.lean": entered["Helper.lean"]}
+    expected = {"Main.lean": PROOF, "algebra/Helper.lean": entered["algebra/Helper.lean"]}
     assert job["lean"] == entered["Main.lean"] != PROOF and job["proof"] == PROOF
     assert job["spec"]["files"] == submitted["files"] and job["theorems"] == [submitted["name"]]
     assert job["result_files"] == [{"path": p, "content": c} for p, c in expected.items()]
@@ -90,7 +94,25 @@ def check_result(root, job, submitted, events):
     print(f"Passed browser job {job_id}: claimed, checked by native Lean, and both verified files copied after reload", flush=True)
 
 
-def exercise(root, settings, browser_env, controller):
+def check_prepared_modules(root, controller, queued):
+    problem = root / "prepared"
+    task = harness_jobs.build(queued, problem, controller)
+    sources = {f["path"]: f["content"] for f in queued["spec"]["files"]}
+    assert task["files"] == ["Main.lean", "algebra/Helper.lean"]
+    assert task["sources"] == sources and sources["algebra/Helper.lean"] == "def helper : Nat := 2\n"
+    for path, content in sources.items():
+        assert (problem / path).read_bytes() == content.encode()
+    assert json.loads((problem / "config.json").read_text())["theorem_names"] == queued["theorems"]
+    # Run the compiler selected by the toolchain file from the real harness template.
+    env = {**os.environ, "LEAN_PATH": str(problem)}
+    for path in ("algebra/Helper.lean", "Main.lean", "Proofs/Challenge.lean"):
+        subprocess.run(["lean", "-o", Path(path).with_suffix(".olean"), path], cwd=problem, env=env, check=True)
+    (problem / "Main.lean").write_text(PROOF)
+    subprocess.run(["lean", "-DwarningAsError=true", "Main.lean"], cwd=problem, env=env, check=True)
+    print("Passed the worker input builder and Lean imports using the Git revision selected in Chromium", flush=True)
+
+
+def exercise(root, settings, browser_env, controller, *, prepare_only):
     request = partial(service_request, settings)
     request("/rest/v1/prover_access", body={"username": "proof_reader", "status": "approved"})
     # Run the production entry point with its own on-disk run history and operator settings.
@@ -102,8 +124,9 @@ def exercise(root, settings, browser_env, controller):
     key.write_text("local-model-fixture")
     job_ready = root / "queued.json"
     command = ["node", "test/portal-browser.mjs", "--queued-proof"]
-    with model_server(controller) as model, subprocess.Popen(command, cwd=SITE, env={
-            **browser_env, "EUREKA_TEST_JOB_DIR": str(root)}) as browser:
+    model_context = nullcontext() if prepare_only else model_server(controller)
+    with model_context as model, subprocess.Popen(command, cwd=SITE, env={
+            **browser_env, "EUREKA_TEST_JOB_DIR": str(root), "EUREKA_TEST_INPUT_ONLY": "1" if prepare_only else ""}) as browser:
         try:
             deadline = time.monotonic() + 120
             while not job_ready.exists():
@@ -116,6 +139,10 @@ def exercise(root, settings, browser_env, controller):
             queued, = request(query)
             assert queued["status"] == "queued" and queued["started_at"] is None and queued["proof"] is None, job_id
             assert queued["theorems"] == [submitted["name"]] and queued["spec"]["files"] == submitted["files"]
+            check_prepared_modules(root, controller, queued)
+            if prepare_only:
+                assert browser.wait(timeout=30) == 0
+                return
             env = {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "ELAN_HOME") if k in os.environ}
             env.update(EUREKA_ROOT=str(controller), PACKAGES=os.environ["HARNESS_PACKAGES"], BEAM_IMAGE=os.environ["HARNESS_IMAGE"],
                        SUPABASE_URL=settings["API_URL"], SUPABASE_SERVICE_KEY_FILE=str(root / "service-key"),
@@ -152,16 +179,17 @@ def exercise(root, settings, browser_env, controller):
                 browser.kill()
 
 
-def main(controller):
-    portal_port, auth_port = ports(2)
+def main(controller, *, prepare_only=False):
+    portal_port, auth_port, repo_port = ports(3)
     with tempfile.TemporaryDirectory(prefix="eureka-queued-proof-") as temp:
         root = Path(temp)
         with local_supabase(root, f"http://127.0.0.1:{portal_port}", realtime=True) as settings:
             with authenticated_portal(root, settings, portal_port, auth_port) as browser_env:
-                exercise(root, settings, browser_env, controller)
+                with project_service(root, settings, browser_env, repo_port) as (env, _):
+                    exercise(root, settings, env, controller, prepare_only=prepare_only)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 2 and not (len(sys.argv) == 3 and sys.argv[2] == "--prepare-only"):
         sys.exit(__doc__)
-    main(Path(sys.argv[1]).resolve())
+    main(Path(sys.argv[1]).resolve(), prepare_only=len(sys.argv) == 3)
