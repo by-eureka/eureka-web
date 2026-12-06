@@ -67,7 +67,7 @@ function tokenBase(stream, state) {
             return "declKeyword";
         }
         if (TERM.has(word)) return "keyword";
-        if (TACTIC.has(word) && state.inTactic) return "tactic";
+        if (TACTIC.has(word) && state.tacticIndent != null) return "tactic";
         // Capitalised identifiers are mostly types and namespaces.
         if (/^[A-Z]/.test(word) || /^[ℕℤℚℝℂ]/.test(word)) return "typeName";
         return "variable";
@@ -86,17 +86,18 @@ function token(stream, state) {
     if (stream.sol()) {
         state.afterDecl = false;
         const indent = stream.indentation();
-        if (indent === 0 && state.comment === 0) state.inTactic = false;
-        if (state.tacticIndent != null && indent > state.tacticIndent) state.inTactic = true;
+        if (state.comment === 0 && state.tacticIndent != null && indent <= state.tacticIndent) {
+            state.tacticIndent = null;
+        }
     }
     const style = tokenBase(stream, state);
-    if (style === "keyword" && stream.current() === "by") { state.inTactic = true; state.tacticIndent = stream.indentation(); }
+    if (style === "keyword" && stream.current() === "by") state.tacticIndent ??= stream.indentation();
     return style;
 }
 
 export const leanLanguage = StreamLanguage.define({
     name: "lean",
-    startState: () => ({ comment: 0, doc: false, string: false, attribute: 0, afterDecl: false, inTactic: false, tacticIndent: null }),
+    startState: () => ({ comment: 0, doc: false, string: false, attribute: 0, afterDecl: false, tacticIndent: null }),
     token,
     blankLine(state) { if (state.comment === 0) state.afterDecl = false; },
     tokenTable: {

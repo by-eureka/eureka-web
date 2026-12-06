@@ -5,6 +5,7 @@ import { preview } from "vite";
 import { verifySignedInProofs } from "./workbench-proof.mjs";
 import { checkToolExamples } from "./tool-catalog.mjs";
 import { checkQueuedProof, checkRecoveredJobs } from "./recovered-jobs.mjs";
+import { checkEditorInput } from "./editor-input.mjs";
 import { checkNavigation } from "./navigation.mjs";
 import { checkSignedInProject } from "./workbench-project.mjs";
 import { checkRunHistory } from "./run-history.mjs";
@@ -99,6 +100,7 @@ try {
         await page.goto(origin + "/app/");
         await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
         await page.getByRole("button", { name: "File", exact: true }).waitFor();
+        await checkEditorInput(page);
         await checkRunHistory(page, origin);
         await checkSignedInProject(page, origin);
     }

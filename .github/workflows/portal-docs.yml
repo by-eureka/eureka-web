@@ -45,6 +45,7 @@ jobs:
           npm run test:unit
           npx --no-install c8 check-coverage --include=src/app/lib/flatten.js --include=src/app/lib/router.js --include=src/app/lib/form.js --include=src/lib/engine.js --per-file --100
           npx --no-install c8 check-coverage --include=src/app/data/jobs.js --include=src/app/data/files.js --include=src/app/data/repo.js --include=src/app/data/prover.js --include=src/app/data/projects.js --include=src/app/data/explorer.js --include=src/app/data/runs.js --per-file --100
+          npx --no-install c8 check-coverage --include=src/app/editor/abbreviations.js --include=src/app/editor/lean.js --include=src/app/editor/diagnostics.js --per-file --100
           npx --no-install c8 check-coverage --include=src/app/lib/blueprint.js --lines=100 --functions=100 --statements=100 --branches=95
           npm run build
           npx --no-install playwright install --with-deps chromium

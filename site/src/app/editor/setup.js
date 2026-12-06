@@ -75,6 +75,7 @@ export function createEditor({
             indentOnInput(),
             bracketMatching({ brackets: "()[]{}⟨⟩⦃⦄" }),
             closeBrackets(),
+            abbreviations(), // active Unicode input gets Tab, Escape and Enter before completion
             leanCompletion(),
             rectangularSelection(),
             crosshairCursor(),
@@ -82,7 +83,6 @@ export function createEditor({
             highlightSelectionMatches(),
             lintGutter(),
             goalLineField,
-            abbreviations(), // before the default keymaps: Tab/Escape/Enter first
             shortcuts,
             keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, ...lintKeymap]),
             lean(),

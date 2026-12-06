@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { EditorState } from "@codemirror/state";
+import { foldable, syntaxTree } from "@codemirror/language";
+import { forEachDiagnostic } from "@codemirror/lint";
+import { lean } from "../src/app/editor/lean.js";
+import { applyDiagnostics, toDiagnostics } from "../src/app/editor/diagnostics.js";
+
+function tokens(source) {
+    const state = EditorState.create({ doc: source, extensions: [lean()] });
+    const result = [];
+    syntaxTree(state).iterate({ enter(node) {
+        if (!node.node.firstChild) result.push([source.slice(node.from, node.to), node.name]);
+    } });
+    return result;
+}
+
+test("Lean syntax distinguishes declarations, nested documentation, strings and proof placeholders", () => {
+    const source = [
+        "/-- outer", "/- inner -/", "", "end -/", "@[simp, nested[x]]", "@[simp,", "  local_attr]",
+        "private theorem «my name» (n : Nat) := by", "  -- comment", "  sorry",
+        "#check 0xff", '#eval "a\\"b"', "#eval 'q'", "def x := 0b10", "def y := 1.2e-3",
+        "def «x.y» := 'λ'", "/- ordinary", "", "comment -/", 'def z := "first', 'second"', "#unknown",
+    ].join("\n");
+    const parsed = tokens(source);
+    for (const [text, tag] of [
+        ["end -/", "docComment"], ["@[simp, nested[x]]", "attributeName"], ["  local_attr]", "attributeName"], ["private", "modifier"],
+        ["theorem", "declKeyword"], ["«my name»", "definition"], ["(", "bracket"], ["n", "variableName"],
+        ["Nat", "typeName"], [":=", "operator"], ["by", "keyword"], ["-- comment", "comment"],
+        ["sorry", "sorry"], ["#check", "command"], ["0xff", "number"], ['"a\\"b"', "string"],
+        ["'q'", "character"], ["0b10", "number"], ["1.2e-3", "number"], ["«x.y»", "definition"],
+        ["'λ'", "character"], ["comment -/", "comment"], ['second"', "string"],
+    ]) assert(parsed.some(([value, type]) => value === text && type === tag), text + " should be " + tag);
+});
+
+test("the end of a proof resets tactic highlighting for identifiers in the next declaration", () => {
+    const source = "theorem p : True := by\n  have h : True := by\n    trivial\n  exact h\n\ndef f :=\n  trivial";
+    const oneBlock = "theorem p : True := by\n  trivial\n\ndef f :=\n  trivial";
+    assert.deepEqual(tokens(oneBlock).filter(([word]) => word === "trivial").map(([, tag]) => tag), ["tactic", "variableName"]);
+    assert.deepEqual(tokens(source).filter(([word]) => word === "trivial" || word === "exact"),
+        [["trivial", "tactic"], ["exact", "tactic"], ["trivial", "variableName"]]);
+});
+
+test("folding follows a declaration body across blank lines and stops at the next declaration", () => {
+    const state = EditorState.create({ doc: "def f :=\n  let x := 2\n\n  x\n\ndef g := 3", extensions: [lean()] });
+    const first = state.doc.line(1);
+    assert.deepEqual(foldable(state, first.from, first.to), { from: first.to, to: state.doc.line(4).to });
+    for (const n of [2, 3, 6]) {
+        const line = state.doc.line(n);
+        assert.equal(foldable(state, line.from, line.to), null);
+    }
+});
+
+test("Lean diagnostics keep source ranges inside the document, including an empty last line", () => {
+    let state = EditorState.create({ doc: "one\ntwo\n" });
+    const messages = [
+        { line: null, text: "unlocated" }, { line: 0 }, { line: 4 },
+        { line: 1, col: -2, endLine: 2, endCol: 99, severity: "error", text: "range", source: "tool" },
+        { line: 2, col: 1, endLine: 1, severity: "warning", text: "reversed" },
+        { line: 3, col: 50, text: "end" },
+        { line: 1, endLine: 2, text: "from line start" },
+    ];
+    const expected = [
+        { from: 0, to: 7, severity: "error", message: "range", source: "tool" },
+        { from: 5, to: 6, severity: "warning", message: "reversed", source: "lean" },
+        { from: 8, to: 8, severity: "info", message: "end", source: "lean" },
+        { from: 0, to: 4, severity: "info", message: "from line start", source: "lean" },
+    ];
+    assert.deepEqual(toDiagnostics(state.doc, messages), expected);
+    const view = { get state() { return state; }, dispatch(spec) { state = state.update(spec).state; } };
+    applyDiagnostics(view, messages);
+    const actual = [];
+    forEachDiagnostic(state, diagnostic => actual.push(diagnostic));
+    const byRange = (a, b) => a.from - b.from || a.to - b.to;
+    assert.deepEqual(actual.sort(byRange), [...expected].sort(byRange));
+    applyDiagnostics(view, []);
+    forEachDiagnostic(state, () => assert.fail("Clearing diagnostics retained a previous marker"));
+});

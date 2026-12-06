@@ -9,7 +9,7 @@
     "test:browser": "node test/portal-browser.mjs",
     "test:engine": "node test/portal-browser.mjs --engine",
     "test:components": "vitest run --coverage",
-    "test:unit": "c8 node --test ../tests/*.test.mjs"
+    "test:unit": "c8 node --test ../tests/*.test.mjs test/*.unit.test.js"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",
