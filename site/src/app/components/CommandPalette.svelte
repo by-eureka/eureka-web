@@ -1,6 +1,8 @@
 <script>
     // Ctrl/Cmd+K: jump to a page, open a tool in the workbench, or run an
     // action. Type to filter; arrows move; Enter chooses; Escape closes.
+    import { onMount } from "svelte";
+    import { toggleTheme } from "../../lib/theme.svelte.js";
     import { href, navigate } from "../lib/router.js";
     import { catalog, prefs, handoff, savePrefs, auth, signOut } from "../lib/stores.svelte.js";
     import { input as inputClass, kbd } from "../lib/styles.js";
@@ -26,7 +28,7 @@
         }
         for (const env of catalog.environments ?? []) out.push({ group: "Environments", label: `Use ${env.name}`, hint: env.description, run: () => { prefs.environment = env.name; savePrefs(); } });
         out.push({ group: "Actions", label: prefs.palette ? "Hide symbol palette" : "Show symbol palette", run: () => { prefs.palette = !prefs.palette; savePrefs(); } });
-        out.push({ group: "Actions", label: "Toggle theme", run: () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = t; try { localStorage.setItem("theme", t); } catch {} } });
+        out.push({ group: "Actions", label: "Toggle theme", run: toggleTheme });
         if (auth.session) out.push({ group: "Actions", label: "Sign out", run: signOut });
         else out.push({ group: "Actions", label: "Sign in", run: () => { rememberReturn(); navigate(signInHref); } });
         return out;
@@ -54,7 +56,11 @@
         else if (event.key === "ArrowUp") { event.preventDefault(); index = Math.max(0, index - 1); }
         else if (event.key === "Enter") { event.preventDefault(); if (visible[index]) choose(visible[index]); }
     }
-    $effect(() => { box?.focus(); });
+    onMount(() => {
+        const opener = document.activeElement;
+        box.focus();
+        return () => { if (opener?.isConnected) opener.focus(); };
+    });
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

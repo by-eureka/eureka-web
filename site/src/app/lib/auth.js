@@ -12,7 +12,7 @@ const KEY = "wb.returnTo";
 // Call before going to the sign-in page (click handlers on "Sign in" links).
 export function rememberReturn() {
     try {
-        const here = location.pathname + location.search;
+        const here = location.pathname + location.search + location.hash;
         if (!here.startsWith(href("signin"))) sessionStorage.setItem(KEY, here);
     } catch { /* storage unavailable */ }
 }

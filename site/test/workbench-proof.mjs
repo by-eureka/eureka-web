@@ -10,10 +10,6 @@ export async function verifySignedInProofs(page, origin, environment) {
     const anonymous = await page.request.post(verify, { data: { environment, content: good, formal_statement: formal } });
     assert.equal(anonymous.status(), 401);
 
-    await page.goto(origin + "/app/");
-    await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
-    await page.getByRole("button", { name: "Check", exact: true }).waitFor();
-
     const longProof = '/- ' + '∀'.repeat(60000) + ' -/\n' + good;
     const expected = new Map();
     const submissions = [[good, true], [formal, false], [good, true], ["theorem portal_proof: True := trivial", false], [longProof, true]];
@@ -21,7 +17,16 @@ export async function verifySignedInProofs(page, origin, environment) {
         const share = encodeShare("verify_proof", { environment, formal_statement: formal,
             content: content === longProof ? good : content, use_comparator: content === good });
         // Workbench imports shared requests when opening the page, including its proof editor and options.
-        await page.goto(origin + "/app/" + share.replace("#", "?"));
+        if (expected.size === 0) {
+            const sharedProof = origin + "/app/" + share;
+            await page.goto(sharedProof);
+            await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
+            await page.getByRole("button", { name: "Check", exact: true }).waitFor();
+            assert.equal(page.url(), sharedProof, "Signing in must restore the shared proof");
+            assert.equal(await page.getByRole("textbox", { name: "Lean source", exact: true }).textContent(), good);
+        } else {
+            await page.goto(origin + "/app/" + share.replace("#", "?"));
+        }
         if (content === longProof) {
             // Enter large source in the editor, keeping it out of the URL.
             await page.getByRole("textbox", { name: "Lean source", exact: true }).fill(content);
@@ -106,5 +111,27 @@ export async function verifySignedInProofs(page, origin, environment) {
     const full = detail.getByRole("link", { name: "Run details" });
     assert.equal(await full.getAttribute("href"), "/app/runs/" + truncated.id);
     assert.equal(await detail.getByRole("button", { name: "Verify again in workbench" }).isDisabled(), true);
+    // Open a catalog tool from the saved run, then send its form to the compiled worker.
+    await page.keyboard.press("Control+k");
+    const command = page.getByRole("combobox", { name: "" });
+    await command.fill("open verify_proof in the workbench");
+    await command.press("Enter");
+    const candidate = "theorem palette_workflow : 7 = 7 := rfl";
+    const statement = "theorem palette_workflow : 7 = 7 := sorry";
+    await page.getByLabel(/^formal_statement/).fill(statement);
+    await page.getByRole("textbox", { name: "Lean source", exact: true }).fill(candidate);
+    const [proof] = await Promise.all([
+        page.waitForResponse(r => r.url() === verify && r.request().method() === "POST"),
+        page.getByRole("button", { name: "Run verify_proof", exact: true }).click(),
+    ]);
+    assert.equal(proof.status(), 200);
+    const sent = proof.request().postDataJSON();
+    assert.equal(sent.environment, environment);
+    assert.equal(sent.formal_statement, statement);
+    assert.equal(sent.content, candidate);
+    const verdict = await proof.json();
+    assert.equal(verdict.okay, true);
+    await page.getByRole("status").filter({ hasText: verdict.info.request_id.slice(0, 8) }).waitFor();
+    console.log("Passed sign-in return to a shared proof and a fresh verification from the command palette");
     console.log("Passed Engine proof ledger grouping and readback of an incomplete saved request");
 }

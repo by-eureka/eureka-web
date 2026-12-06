@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 
 // Pause a real route chunk so another navigation completes first.
 export async function checkNavigation(page, origin) {
+    await page.goto(origin + "/app/signin#tapis_error=Expired%20link");
+    await page.getByRole("alert").filter({ hasText: /^Expired link$/ }).waitFor();
+    assert.equal(new URL(page.url()).hash, "");
+    await page.reload();
+    await page.getByRole("link", { name: "Sign in with TACC", exact: true }).waitFor();
+    assert.equal(await page.getByRole("alert").count(), 0);
+
     const docs = page.getByRole("link", { name: "Docs", exact: true });
     const docsSearch = page.getByRole("searchbox", { name: "Search the docs" });
     const chunk = "**/Environments-*.js";

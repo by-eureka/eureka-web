@@ -6,12 +6,12 @@
     import { onMount } from "svelte";
     import { primary, card, link } from "../lib/styles.js";
 
-    let { compact = false, title = "Sign in", intro = "Eureka uses your TACC account. You sign in at TACC and come straight back; there is no separate password here." } = $props();
+    let { compact = false, completeSignIn = false, title = "Sign in", intro = "Eureka uses your TACC account. You sign in at TACC and come straight back; there is no separate password here." } = $props();
     let tapis = $state(""); // "" | "finishing" | an error message
 
     // Coming back from TACC: /app/signin#tapis=... (the shell then leaves the sign-in page).
     onMount(async () => {
-        if (!/[#&]tapis/.test(location.hash)) return;
+        if (!completeSignIn || !/[#&]tapis/.test(location.hash)) return;
         tapis = "finishing";
         const result = await finishTapisSignIn();
         tapis = result?.error || "";
