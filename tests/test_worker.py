@@ -189,6 +189,33 @@ class BuildCaches(unittest.TestCase):
         self.assertEqual(worker.evict_build_caches(self.now), [])
         self.assertEqual(self.left(), ["a", "b"])
 
+    def test_one_unreadable_project_does_not_prevent_eviction_of_another(self):
+        self.cache("unavailable", 10, 2)
+        self.cache("stale", 10, 40)
+        iterdir = Path.iterdir
+        def list_files(folder):
+            if folder.name == "unavailable":
+                raise OSError("mount unavailable")
+            return iterdir(folder)
+        with patch.object(Path, "iterdir", list_files):
+            self.assertEqual(worker.evict_build_caches(self.now), ["stale"])
+        self.assertEqual(self.left(), ["unavailable"])
+
+    def test_warm_pool_activity_refresh_is_best_effort(self):
+        warm = Path(self.dir.name) / "warm"
+        with patch.object(worker, "WARM_DIR", warm):
+            worker.touch_activity()
+            stamp = warm / "activity"
+            self.assertTrue(stamp.is_file())
+            os.utime(stamp, (1, 1))
+            worker.touch_activity()
+            self.assertGreater(stamp.stat().st_mtime, 1)
+            stamp.unlink()
+            warm.rmdir()
+            warm.write_text("unavailable")
+            worker.touch_activity()
+            self.assertEqual(warm.read_text(), "unavailable")
+
     def test_least_recently_used_go_first_when_over_the_size(self):
         self.cache("old", 1000, 9); self.cache("mid", 1000, 5); self.cache("new", 1000, 1)
         self.assertEqual(worker.evict_build_caches(self.now), ["old"])

@@ -67,6 +67,7 @@ class WorkerActivity(unittest.TestCase):
         for data in (None, "unexpected", 1, {"type": 2}, {"type": "response.output_text.delta", "delta": []}):
             self.stream(1, data)
         with path.open("ab") as f:
+            f.write(b'null\n{"data":null}\n')
             f.write(b'{"try":1,"data":')
         row = self.row()
         self.assertEqual(row["thinking"], "λ" * 1500)
@@ -100,3 +101,66 @@ class WorkerActivity(unittest.TestCase):
         row = self.row()
         self.assertEqual(row["pod_ready_s"], 3)
         self.assertNotIn("pod_status", row)
+
+    def test_trace_reader_resumes_after_invalid_records_and_waits_for_a_complete_line(self):
+        with self.trace.open("ab") as trace:
+            trace.write(b'bad json\nnull\n[]\n{}\n{"event":[]}\n{"event":"request_retry"')
+        worker.read_trace(self.trace, self.state)
+        self.assertEqual(self.row()["phase"], "starting sandbox")
+        self.assertEqual([row["seq"] for row in self.state["pending"]], [1])
+        with self.trace.open("ab") as trace:
+            trace.write(b',"attempt":"lead","ts_ms":2000}\n')
+        worker.read_trace(self.trace, self.state)
+        worker.read_trace(self.trace, self.state)
+        self.assertEqual(self.row()["phase"], "retrying")
+        self.assertEqual([row["seq"] for row in self.state["pending"]], [1, 7])
+
+    def test_live_history_shows_compaction_verification_and_handoff(self):
+        for event, phase in (("compaction_start", "compacting"), ("verification_start", "verifying"),
+                             ("agent_error", "error"), ("finish", "handed back"),
+                             ("finish_report", "reported")):
+            self.event(event)
+            self.assertEqual(self.row()["phase"], phase)
+        self.assertEqual([r["event"] for r in self.state["pending"]][-2:], ["finish", "finish_report"])
+
+    def test_saved_candidate_restores_each_proof_file_after_an_incomplete_edit_history(self):
+        sources = {"A.lean": "old A", "B.lean": "old B"}
+        self.state = worker.new_trace_state(sources)
+        self.trace.unlink()
+        self.event("attempt_start", attempt=worker.LEAD, role="lead")
+        candidate = self.root / "candidate"
+        candidate.mkdir()
+        for name in sources:
+            (candidate / name).write_text("saved " + name)
+        self.event("attempt_end", attempt=worker.LEAD, status="verified", turns=4, candidate=str(candidate))
+        progress = worker.progress_record(self.state, None)
+        self.assertEqual([(f["path"], f["content"], f["changed"]) for f in progress["files"]],
+                         [(name, "saved " + name, True) for name in sources])
+        lead, = progress["agents"]
+        self.assertEqual((lead["status"], lead["turns"]), ("verified", 4))
+
+    def test_tool_summary_retains_patch_counts_and_unknown_tools_remain_readable(self):
+        patch_text = "*** Begin Patch\n*** Update File: A.lean\n@@\n-old\n+new A\n+new B\n*** End Patch"
+        for kind in ("tool_start", "tool"):
+            self.event(kind, name="apply_patch", arguments=json.dumps({"patch": patch_text}))
+            summary = self.state["pending"][-1]["data"]["summary"]
+            self.assertEqual(summary, {"paths": ["A.lean"], "added": 2, "removed": 1})
+        self.event("tool", name="search", output="Nat.add_zero")
+        self.assertEqual(self.state["pending"][-1]["data"], {"name": "search", "output": "Nat.add_zero"})
+
+    def test_pod_id_is_visible_before_startup_and_a_zero_second_ready_time_is_valid(self):
+        pod = self.root / "tapis"
+        pod.mkdir()
+        for body in ('null', '{}', '[]'):
+            (pod / "pod.json").write_text(body)
+            self.assertNotIn("pod", self.row())
+        (pod / "pod.json").write_text('{"id":"warm"}')
+        self.assertEqual(self.row()["pod"], "warm")
+        self.assertNotIn("pod_status", self.row())
+        (pod / "startup.jsonl").write_text("null\n{}\n")
+        self.assertNotIn("pod_status", self.row())
+        (pod / "startup.jsonl").write_text('{"phase":"mount"}\nnull\n{}\n')
+        (pod / "runtime.json").write_text('{}')
+        self.assertEqual(self.row()["pod_status"], "mount")
+        (pod / "runtime.json").write_text('{"ready_seconds":0}')
+        self.assertEqual(self.row()["pod_ready_s"], 0)

@@ -1,6 +1,7 @@
 """Exercise the worker's polling, job claims and recovery without a model or database."""
 from contextlib import redirect_stdout
 import io
+import runpy
 from pathlib import Path
 import sys
 import tempfile
@@ -189,6 +190,26 @@ class WorkerLoop(unittest.TestCase):
             worker.main()
         self.api.assert_not_called()
         self.claim.assert_not_called()
+
+    def test_script_entry_point_identifies_the_missing_checkout(self):
+        missing = self.binary.parents[3] / "missing-controller"
+        with patch.dict(worker.os.environ, {"EUREKA_ROOT": str(missing)}):
+            with self.assertRaises(SystemExit) as stopped:
+                runpy.run_path(worker.__file__, run_name="__main__")
+        self.assertIn(str(missing), str(stopped.exception))
+        self.assertIn("scripts/build.sh", str(stopped.exception))
+
+    def test_resumed_pod_uses_no_local_slot_or_warm_pool_activity(self):
+        self.api.return_value = [{"id": "pod-job", "pool": "tapis"}]
+        self.claim.side_effect = KeyboardInterrupt()
+        self.enterContext(patch.object(worker, "local_jobs", set()))
+        thread = self.enterContext(patch.object(worker.threading, "Thread"))
+        with (patch.object(worker, "WARM_PODS", False), patch.object(worker, "shared_key", return_value="fixture"),
+              self.assertRaises(KeyboardInterrupt)):
+            worker.main()
+        self.assertEqual(worker.local_jobs, set())
+        self.assertEqual(thread.call_args.kwargs["args"], (worker.resume, self.api.return_value[0]))
+        self.warm.assert_not_called()
 
     def test_worker_resumes_before_dispatch_retries_transient_errors_and_observes_capacity(self):
         old = {"id": "resumed", "pool": "local"}

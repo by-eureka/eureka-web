@@ -84,6 +84,35 @@ class WorkerRecovery(unittest.TestCase):
         self.assertIsNone(row["proof"])
         self.run.assert_not_called()
 
+    def test_legacy_process_lookup_ignores_vanished_processes_and_other_jobs(self):
+        cmdline = self.root / "cmdline"
+        commands = ([str(worker.EUREKA / "scripts/reverify.sh"), "source", str(self.recheck)],
+                    ["/bin/harness", "--store", str(self.recheck / "store")])
+        with patch.object(Path, "glob", return_value=[self.root / "gone", cmdline]):
+            for args in commands:
+                cmdline.write_bytes(b"\0".join(arg.encode() for arg in args) + b"\0")
+                self.assertTrue(worker.legacy_verifier_running(self.recheck))
+                self.assertFalse(worker.legacy_verifier_running(self.base / "another-job"))
+
+    def test_replacement_collects_a_legacy_proof_that_finishes_while_it_waits(self):
+        self.job["cancel_requested_at"] = "2026-12-05T12:00:00Z"
+        with (patch.object(worker, "legacy_verifier_running", side_effect=[True, False]),
+              patch.object(worker.time, "sleep", side_effect=lambda _: self.published(self.recheck)) as sleep):
+            self.assert_delivered(self.resume())
+        sleep.assert_called_once_with(1)
+        self.run.assert_not_called()
+
+    def test_damaged_receipts_and_missing_submissions_leave_the_proof_unpublished(self):
+        receipt = self.recheck / "store/pool-1/attempts/reverification/result.json"
+        receipt.parent.mkdir(parents=True)
+        for body in ("{", "null", '{"status":"pending"}'):
+            receipt.write_text(body)
+            self.assertEqual(worker.saved_recheck(self.recheck), (None, False))
+        trace = {"submitted": ["attempt-0", "attempt-1"],
+                 "agents": {"attempt-1": {"artifacts": str(self.root / "missing")}}}
+        self.assertIsNone(worker.reverify(self.job, self.out, trace))
+        self.run.assert_not_called()
+
     def test_cancelled_row_revalidates_once_and_delivers_the_exact_project(self):
         self.job["cancel_requested_at"] = "2026-12-05T12:00:00Z"
         def verify(command, **kwargs):

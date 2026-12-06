@@ -175,6 +175,7 @@ class WorkerStatus(unittest.TestCase):
         self.enterContext(patch.object(worker, "PRICE_LISTS", {"gateway.test": "https://gateway.test/catalog"}))
         url = "https://api.gateway.test/api"; model = "proof"
         entries = [{"id": model, "pricing": {"prompt": "0.000002", "completion": "0.000004", "input_cache_read": 0}},
+                   None, {"id": "unpriced"},
                    {"id": "default", "pricing": {"prompt": "0.000001", "completion": "0.000002"}},
                    {"id": "incomplete", "pricing": {}}, {"id": "bad", "pricing": {"prompt": "no", "completion": 2}},
                    {"id": "unbounded", "pricing": {"prompt": "NaN", "completion": 2}}]
@@ -224,6 +225,78 @@ class WorkerStatus(unittest.TestCase):
         worker.check_new_keys()
         self.assertEqual(probes.call_count, 2)
 
+    def test_gateway_credential_refresh_and_vista_fallback_use_the_configured_account(self):
+        refresh = self.enterContext(patch.object(worker.tapis_auth, "refresh_access"))
+        with patch.object(worker, "TAPIS_SERVICE_USER", ""):
+            self.assertIsNone(worker.gateway_token(1800))
+            refresh.assert_not_called()
+        with patch.object(worker, "TAPIS_SERVICE_USER", "operator"):
+            refresh.return_value = "fixture"
+            self.assertEqual(worker.gateway_token(1800), "fixture")
+            refresh.assert_called_once_with("operator", 1800)
+            refresh.side_effect = OSError("refresh unavailable")
+            self.assertIsNone(worker.gateway_token())
+            with patch.object(worker, "BASE_URL", ""):
+                self.assertEqual(worker.probe_vista(), (False, "", "not configured"))
+            keyfile = self.root / "direct"
+            with patch.object(worker, "BASE_URL", "https://direct.example"), patch.object(worker, "API_KEY_FILE", str(keyfile)):
+                self.assertIn("key file", worker.probe_vista()[2])
+                keyfile.write_text("fixture")
+                self.replace("probe_models", return_value=(False, "HTTP 503"))
+                with patch.object(worker, "LITELLM_MODEL", ""):
+                    self.assertEqual(worker.probe_vista(), (False, "", "port: HTTP 503"))
+                with patch.object(worker, "LITELLM_MODEL", "demo"):
+                    online, via, detail = worker.probe_vista()
+                    self.assertEqual((online, via), (False, ""))
+                    self.assertIn("operator must sign in", detail)
+                    refresh.side_effect = None
+                    with patch.object(worker, "probe_completion") as complete:
+                        self.assertEqual(worker.probe_vista(), (False, "", "port: HTTP 503; gateway: HTTP 503"))
+                        complete.assert_not_called()
+
+    def test_unconfigured_vista_heartbeat_still_publishes_the_routing_change(self):
+        self.replace("probe_vista", return_value=(False, "", "not configured"))
+        publish = self.replace("publish_status")
+        worker.shared["checked"] = worker.backend["checked"] = 1000
+        with patch.object(worker, "BASE_URL", ""):
+            worker.refresh_status()
+        self.assertFalse(worker.vista["online"])
+        self.assertEqual(worker.vista["detail"], "not configured")
+        publish.assert_called_once()
+
+    def test_shared_settings_use_the_current_key_file_and_explicit_zero_cached_price(self):
+        keyfile = self.root / "shared"
+        with patch.object(worker, "SHARED_KEY_FILE", keyfile):
+            self.assertIsNone(worker.shared_key())
+            keyfile.write_text("\n")
+            self.assertIsNone(worker.shared_key())
+            keyfile.write_text(" fixture\n")
+            self.assertEqual(worker.shared_key(), "fixture")
+        with patch.dict(worker.os.environ, {"SHARED_PRICE_INPUT": "2", "SHARED_PRICE_OUTPUT": "6",
+                                            "SHARED_PRICE_CACHED": "0"}):
+            price = worker.job_price({"provider": worker.SHARED}, self.root)
+        self.assertEqual((price["input"], price["output"], price["cached"]), (2, 6, 0))
+        self.assertIsNone(worker.price_of(None))
+
+    def test_pod_token_file_is_reused_until_it_needs_renewal(self):
+        keyfile = self.root / "pod-token"
+        self.enterContext(patch.object(worker, "POD_TOKEN_FILE", keyfile))
+        renew = self.enterContext(patch.object(worker.tapis_auth, "pods_access", return_value=("fixture", "renewed")))
+        self.assertEqual(worker.pod_token(), ("fixture", "renewed"))
+        self.assertEqual(keyfile.read_text(), "fixture\n")
+        with patch.object(worker.os, "replace") as replace:
+            self.assertEqual(worker.pod_token(), ("fixture", "renewed"))
+            replace.assert_not_called()
+        renew.side_effect = OSError("service unavailable")
+        with patch.object(worker.tapis_auth, "jwt_expiry", return_value=5000):
+            token, detail = worker.pod_token()
+            self.assertEqual(token, "fixture")
+            self.assertIn("pod-token", detail)
+        with patch.object(worker.tapis_auth, "jwt_expiry", return_value=1001):
+            token, detail = worker.pod_token()
+            self.assertIsNone(token)
+            self.assertIn("service unavailable", detail)
+
     def test_harness_version_and_verifier_setup_reflect_the_selected_checkout(self):
         self.enterContext(patch.object(worker, "EUREKA", self.root))
         run = self.enterContext(patch.object(worker.subprocess, "run"))
@@ -270,6 +343,33 @@ class WorkerStatus(unittest.TestCase):
                 keyfile.unlink(); http.return_value = BytesIO(b"")
                 self.assertEqual(worker.api("PATCH", "?id=eq.1", {"status": "running"}), [])
                 self.assertEqual(json.loads(http.call_args.args[0].data), {"status": "running"})
+
+    def test_unavailable_gateways_and_database_leave_actionable_routing_status(self):
+        with patch.object(worker.socket, "getaddrinfo", side_effect=OSError("DNS unavailable")):
+            self.assertIn("does not resolve", worker.safe_endpoint("https://example.test/v1"))
+        self.replace("rest", side_effect=OSError("service unavailable"))
+        self.assertEqual(worker.usable_keys(), {})
+        with (patch.dict(worker.vista, online=False), patch.dict(worker.shared, ok=True),
+              patch.object(worker, "SERVE_WITH", "vista"), patch.object(worker, "shared_spent", return_value=0),
+              patch.object(worker, "SHARED_DAILY_LIMIT", 1)):
+            route, detail = worker.serving()
+            self.assertEqual(route, worker.SHARED)
+            self.assertIn("VISTA is not answering", detail)
+
+    def test_failed_model_response_does_not_mark_the_account_available(self):
+        for body in ({"status": "failed", "output": []}, {"status": "cancelled", "output": []}, {"output": {}}):
+            with patch.object(worker.urllib.request, "urlopen", return_value=BytesIO(json.dumps(body).encode())):
+                self.assertEqual(worker.probe_responses("https://model.example", "fixture", "demo"),
+                                 (False, "the gateway did not return a model response"))
+
+    def test_missing_host_verifier_builds_the_container_before_use(self):
+        with (patch.object(worker, "VERIFY_SHIM", "auto"), patch.dict(worker.shim),
+              patch.object(worker.shutil, "which", return_value=None),
+              patch.object(worker.subprocess, "run", side_effect=[SimpleNamespace(returncode=1),
+                                                                  SimpleNamespace(returncode=0)]) as run):
+            worker.decide_shim()
+            self.assertTrue(worker.shim["on"])
+            self.assertEqual([c.args[0][:2] for c in run.call_args_list], [["docker", "image"], ["docker", "build"]])
 
     def test_overlapping_heartbeat_writers_preserve_the_newest_view(self):
         self.replace("serving", return_value=("", "no shared model"))

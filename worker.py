@@ -1033,7 +1033,9 @@ def read_trace(path: Path, state: dict) -> dict:
                 event = json.loads(line)
             except ValueError:
                 continue
-            kind = event.get("event")
+            if not isinstance(event, dict) or not isinstance(event.get("event"), str):
+                continue
+            kind = event["event"]
             note_event(state, event)
             changed = event.pop("_changed", None)
             if kind not in EVENT_SKIP:

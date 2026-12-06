@@ -146,6 +146,42 @@ class MeteredWorker(unittest.TestCase):
         self.sleep.assert_called_once_with(2)
         handoff.assert_called_once()
 
+    def test_polling_outage_replays_events_and_keeps_the_final_personal_result(self):
+        attempts = []
+        def flaky(table, method, query="", body=None, **kwargs):
+            attempts.append((table, method, body))
+            if table == "job_events" and sum(a[0] == table for a in attempts) == 1:
+                raise OSError("event storage unavailable")
+            if (table, method) in (("model_keys", "GET"), ("jobs", "GET")):
+                raise OSError("connection lost")
+            return self.request(table, method, query, body, **kwargs)
+        self.transport.side_effect = flaky
+        worker.wait(self.job, self.out)
+        events = [body for table, _, body in attempts if table == "job_events"]
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0], events[1])
+        self.assertEqual(self.result["result"]["cost_usd"], 0.5)
+        self.stop.assert_not_called()
+
+    def test_project_handoff_failure_does_not_repeat_the_confirmed_charge(self):
+        self.job["request_id"] = "request"
+        with patch.object(worker.project_git, "job_done", side_effect=OSError("worktree unavailable")) as handoff:
+            worker.finish(self.job, "verified", "", "proof", usage=TOKENS)
+        self.transport.assert_called_once()
+        handoff.assert_called_once()
+        self.assertEqual(self.result["result"]["proof"], "proof")
+
+    def test_cancellation_waits_for_shutdown_before_delivering_and_evicting_obsolete_cache(self):
+        self.cancel = "2026-01-01T12:00:00Z"
+        self.alive.side_effect = [True, True, False]
+        stale = worker.build_cache("obsolete")
+        worker.os.utime(stale, (1, 1))
+        worker.wait(self.job, self.out)
+        self.sleep.assert_called_once_with(2)
+        self.stop.assert_called_once()
+        self.assertEqual(self.result["result"]["status"], "cancelled")
+        self.assertFalse(stale.exists())
+
     def test_another_workers_result_does_not_repeat_the_project_handoff(self):
         self.transport.side_effect = [False]
         self.job["request_id"] = "request"
@@ -188,6 +224,36 @@ class MeteredWorker(unittest.TestCase):
         self.stop.assert_called_once()
         self.assertIn("budget of $0.50 per job", json.loads((self.out.parent / "stop.json").read_text())["reason"])
         daily.assert_not_called()
+
+    def test_account_spend_query_outage_keeps_the_last_observed_usage_from_other_jobs(self):
+        self.job["provider"] = worker.SHARED
+        self.alive.side_effect = [True, True, False]
+        def another_turn(seconds):
+            self.assertEqual(seconds, 5)
+            with (self.out / "trace.jsonl").open("a") as trace:
+                print(json.dumps({"event": "model", "attempt": "lead", "turn": 2, "usage": TOKENS}), file=trace)
+        self.sleep.side_effect = another_turn
+        with (patch.object(worker, "user_spent", side_effect=[0.3, None]), patch.object(worker, "SHARED_USER_LIMIT", 1.25),
+              patch.object(worker, "SHARED_JOB_LIMIT", 5)):
+            worker.wait(self.job, self.out)
+        self.stop.assert_called_once()
+        self.assertIn("your account has used the $1.25", json.loads((self.out.parent / "stop.json").read_text())["reason"])
+
+    def test_unmetered_handoff_preserves_diagnostics_without_a_usage_record(self):
+        self.job.update(provider="vista", request_id="request")
+        self.transport.side_effect = None
+        self.transport.return_value = [{"id": "job"}]
+        path = self.out / "run.log"
+        self.assertEqual(worker.tail(path), "")
+        path.write_text("x" * 20000 + "unavailable")
+        log = worker.tail(path)
+        self.assertEqual(log, path.read_text()[-20000:])
+        with patch.object(worker.project_git, "job_done") as handoff:
+            worker.finish(self.job, "failed", log)
+        handoff.assert_called_once_with(self.job, "failed", [], log[-1500:])
+        body = self.transport.call_args.args[3]
+        self.assertEqual(body["log"], log)
+        self.assertNotIn("usage", body)
 
     def test_unavailable_accounting_leaves_shared_jobs_queued_and_keeps_vista_available(self):
         self.transport.side_effect = TimeoutError("database unavailable")
