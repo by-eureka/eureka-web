@@ -78,6 +78,7 @@ test("an incomplete recorded request stays readable, and a failed counts query p
     await verified().getByText(statement, { exact: true }).click();
     await expect.element(dialog().getByRole("button", { name: "Verify again in workbench" })).toBeDisabled();
     await expect.element(dialog().getByText(/saved request is incomplete/)).toBeVisible();
+    await expect.element(dialog().getByRole("link", { name: "Run details" })).toHaveFocus();
     await dialog().getByRole("button", { name: "Close" }).click();
     expect(dialog().elements()).toHaveLength(0);
 });

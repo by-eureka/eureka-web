@@ -8,22 +8,31 @@
     let dialog;
     let opener = null;
 
+    function tabStops() {
+        return [...dialog.querySelectorAll("a[href], button, input, select, textarea, [tabindex]")].filter(item =>
+            item.tabIndex >= 0 && !item.matches(":disabled") && !item.closest("[inert]") &&
+            item.getClientRects().length > 0 && getComputedStyle(item).visibility === "visible");
+    }
+
     onMount(() => {
         opener = document.activeElement;
-        const first = dialog.querySelector("input, textarea, select, button:not([data-close]), [tabindex]:not([tabindex='-1'])");
-        (first ?? dialog).focus();
+        const items = tabStops();
+        const first = items.find(item => !item.hasAttribute("data-close")) ?? items[0] ?? dialog;
+        first.focus();
         return () => opener?.focus?.();
     });
 
     function keydown(event) {
         if (event.key === "Escape") { event.stopPropagation(); onclose?.(); return; }
         if (event.key !== "Tab") return;
-        const items = [...dialog.querySelectorAll("a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])")];
-        if (!items.length) return;
-        const first = items[0];
-        const last = items[items.length - 1];
-        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+        const items = tabStops();
+        const first = items[0] ?? dialog;
+        const last = items.at(-1) ?? dialog;
+        const boundary = event.shiftKey ? first : last;
+        if (document.activeElement === boundary || document.activeElement === dialog) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus();
+        }
     }
 </script>
 
