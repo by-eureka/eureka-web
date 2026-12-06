@@ -27,6 +27,8 @@ jobs:
   run:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      recovery: ${{ steps.proofs.outputs.artifact-id }}
     env:
       HARNESS_IMAGE: debganguly/lean-beam@sha256:6ee47f108562f2d919ba669ad6eb24ad065c5a3d05a1b164a5832798be7d65a8
     steps:
@@ -37,7 +39,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || 'baa2115cdcaaa481c56914082d114441f7264db4' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'f8b230fdf0c1d24a582c8b0acee21cbd4426f2f3' }}
           submodules: true
           path: controller
           persist-credentials: false
@@ -87,10 +89,8 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/contracts"
           "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
           "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
-      - name: Verify a Mathlib proof using the read-only packages from the published image
-        working-directory: controller
-        run: '"$RUNNER_TEMP/contracts/bin/python" harness/tests/lifecycle.py -v Lifecycle.test_mathlib_imports_work_from_readonly_packages'
       - name: Keep the published proofs for the portal test
+        id: proofs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: published-proof-fixtures
@@ -107,9 +107,13 @@ jobs:
       - name: Submit a new job through the portal and verify both modules through Lean
         working-directory: web
         run: "$RUNNER_TEMP/contracts/bin/python tests/integration/queued_proof.py ../controller"
+      - name: Verify a Mathlib proof using the read-only packages from the published image
+        working-directory: controller
+        run: '"$RUNNER_TEMP/contracts/bin/python" harness/tests/lifecycle.py -v Lifecycle.test_mathlib_imports_work_from_readonly_packages'
 
   signed-in-delivery:
     needs: run
+    if: ${{ !cancelled() && needs.run.outputs.recovery != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
