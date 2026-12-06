@@ -269,10 +269,6 @@
             explorer?.refresh();
         } catch (error) { toast(error.message, { tone: "rose" }); }
     }
-    async function forkFromExplorer(f) {
-        try { const full = await getFile(f.id); const copy = await forkFile(full); explorer?.refresh(); openTab(copy); toast("Forked to your files", { tone: "emerald" }); }
-        catch (error) { toast(error.message, { tone: "rose" }); }
-    }
     // -- the project as a repository: its files as they stand, asking Eureka, reviewing ----
     const repoProject = $derived(currentProject?.repo ? currentProject : null);
     const canWrite = $derived(repoProject?.role === "owner" || repoProject?.role === "editor");
@@ -912,13 +908,26 @@
         } catch (error) { toast(error.message, { tone: "rose" }); }
         finally { sharing.delete(original.id); }
     }
-    async function fork() {
-        if (!auth.session) { toast("Sign in to keep a copy.", { tone: "amber" }); return; }
+    async function fork(source, readSaved = false) {
+        const user = auth.session?.user?.id;
+        if (!user) { toast("Sign in to keep a copy.", { tone: "amber" }); return; }
+        const ticket = ++selection;
+        openingFile = null;
+        const current = () => !disposed && auth.session?.user?.id === user;
         try {
-            const copy = await forkFile({ ...file, content: text });
-            navigate(href("file", { id: copy.id }));
+            const original = readSaved ? await getFile(source.id) : source;
+            if (!current()) return;
+            if (!original) throw new Error("That file does not exist or is private.");
+            const copy = await forkFile(original);
+            if (!current()) return;
+            const focus = ticket === selection;
+            explorer?.refresh();
+            if (readSaved || !focus) openTab(copy, { activate: focus });
+            else navigate(href("file", { id: copy.id }));
             toast("Forked to your files", { tone: "emerald" });
-        } catch (error) { toast(error.message, { tone: "rose" }); }
+        } catch (error) {
+            if (current()) toast(error.message, { tone: "rose" });
+        }
     }
     async function copyShare() {
         const url = location.origin + href("workbench") + encodeShare(run.tool || panelTool || "check", requestFor(run.tool || panelTool || "check").body);
@@ -1204,12 +1213,12 @@
         <div class="flex flex-wrap items-center gap-3 border-b px-3 py-1.5 text-sm {editorRole ? 'border-sky-400/20 bg-sky-400/[0.05] text-sky-200' : 'border-amber-300/20 bg-amber-300/[0.05] text-amber-200'}">
             Shared via project {#each shared as p, i}<a href={href("project", { id: p.id })} class="font-medium underline">{p.name}</a>{i < shared.length - 1 ? ", " : ""}{/each}
             {#if editorRole}· you can edit and save it; versions are kept under your account.{:else}· read-only for you (viewer); fork it to edit.{/if}
-            {#if !editorRole}<button type="button" onclick={fork} class="{btn} h-7 text-xs">Fork to my files</button>{/if}
+            {#if !editorRole}<button type="button" onclick={() => fork({ ...file, content: text })} class="{btn} h-7 text-xs">Fork to my files</button>{/if}
         </div>
     {:else if readOnly}
         <div class="flex flex-wrap items-center gap-3 border-b border-amber-300/20 bg-amber-300/[0.05] px-3 py-1.5 text-sm text-amber-200">
             This is someone else's public file. You can run tools on it; to edit it, fork it.
-            <button type="button" onclick={fork} class="{btn} h-7 text-xs">Fork to my files</button>
+            <button type="button" onclick={() => fork({ ...file, content: text })} class="{btn} h-7 text-xs">Fork to my files</button>
         </div>
     {/if}
 
@@ -1221,7 +1230,7 @@
                     onopen={(f, o) => openSavedFile(f, o)} onactivate={activate} onclose={closeTab}
                     onnewfile={(p) => (p ? (saveAs = { name: "", mode: "newInProject", project: p }) : newTab())} onnewproject={() => navigate(href("projects"))}
                     onanalyze={analyzeFromExplorer} onaddtoproject={addToProject}
-                    onrename={(f) => (saveAs = { name: f.name, mode: "renameFile", file: f })} ondelete={deleteFromExplorer} onfork={forkFromExplorer}
+                    onrename={(f) => (saveAs = { name: f.name, mode: "renameFile", file: f })} ondelete={deleteFromExplorer} onfork={(f) => fork(f, true)}
                     oncopylink={async (f) => toast((await copyText(location.origin + href("file", { id: f.id }))) ? "Link copied" : "Could not copy", { timeout: 1500 })}
                     onloaded={onExplorerLoaded} />
             </div>

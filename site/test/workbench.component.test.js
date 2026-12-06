@@ -4,7 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
-import { createFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
+import { createFile, forkFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
 import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
@@ -15,7 +15,7 @@ import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.
 vi.mock(import("../src/app/data/projects.js"), async original => ({
     ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
-vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
+vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), forkFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/explorer.js"), async original => ({ ...await original(), loadExplorer: vi.fn() }));
 vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn(), suggestionOf: vi.fn(), resolveRequest: vi.fn(), addLinks: vi.fn(), listLinks: vi.fn() }));
@@ -200,7 +200,7 @@ test("a diagnostic for a newly listed project file reads that file and leaves la
     await expect.element(page.getByText("Ln 1, Col 1", { exact: true })).toBeVisible();
 });
 
-test.each(["guest", "account"])("opening a shared line link as a %s selects its position in the loaded source", async mode => {
+async function showSharedFile(mode) {
     await unmount(workbench); workbench = null;
     const publicFile = { id: "line-link", user_id: "author", is_public: true, name: "Public.lean", content: helper + "\n\nexample : True := helper" };
     history.replaceState(null, "", "/app/files/line-link#L3");
@@ -208,6 +208,11 @@ test.each(["guest", "account"])("opening a shared line link as a %s selects its 
     getFile.mockResolvedValue(publicFile);
     fileProjects.mockResolvedValue([]); myMemberships.mockResolvedValue(new Map());
     workbench = mount(Workbench, { target: document.body, props: { route: { name: "file", params: { id: publicFile.id } } } });
+    return publicFile;
+}
+
+test.each(["guest", "account"])("opening a shared line link as a %s selects its position in the loaded source", async mode => {
+    const publicFile = await showSharedFile(mode);
     await expect.element(page.getByText("Ln 3, Col 1", { exact: true })).toBeVisible();
     expect(editorText()).toBe(publicFile.content);
     await expect.element(sourceEditor()).toHaveAttribute("contenteditable", "false");
@@ -833,6 +838,71 @@ test("two project head notifications apply the newest Git snapshot to the open e
     saveFile.mockRejectedValueOnce(new Error("conflict"));
     await saveCurrent();
     expect(saveFile.mock.calls.at(-1)[1].base).toBe("newest");
+});
+
+async function forkExplorerFile() {
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, repo: true, role: "owner", files }], files: [] });
+    prefs.explorer = true;
+    await page.getByRole("button", { name: "Actions for Helper.lean", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Fork (copy to my files)", exact: true }).click();
+}
+
+test("an Explorer fork copies the saved revision while a later tab keeps its draft and focus", async () => {
+    const copy = { id: "personal-copy", user_id: "tester", name: "Helper.lean (copy)", content: helper };
+    await sourceEditor().fill(helper + "\n-- unsaved helper edit");
+    const writing = Promise.withResolvers();
+    getFile.mockResolvedValueOnce(files[0]);
+    forkFile.mockReturnValueOnce(writing.promise);
+    await forkExplorerFile();
+    await vi.waitFor(() => expect(forkFile).toHaveBeenCalledWith(files[0]));
+    await openSecondFile();
+    const draft = main + "\n-- newer tab";
+    await sourceEditor().fill(draft);
+    writing.resolve(copy);
+    await expect.element(page.getByRole("tab", { name: copy.name, exact: true })).toHaveAttribute("aria-selected", "false");
+    expect(editorText()).toBe(draft);
+    await activateFile(copy.name);
+    expect(editorText()).toBe(helper);
+});
+
+test("a failed Explorer fork keeps the source open and a successful retry selects the copy", async () => {
+    const copy = { id: "second-copy", user_id: "tester", name: "Helper.lean (copy)", content: helper };
+    getFile.mockRejectedValueOnce(new Error("read failed")).mockResolvedValue(files[0]);
+    forkFile.mockRejectedValueOnce(new Error("copy failed")).mockResolvedValueOnce(copy);
+    await forkExplorerFile();
+    await vi.waitFor(() => expect(toasts.list.at(-1).message).toBe("read failed"));
+    expect(forkFile).not.toHaveBeenCalled();
+    await forkExplorerFile();
+    await vi.waitFor(() => expect(toasts.list.at(-1).message).toBe("copy failed"));
+    expect(editorText()).toBe(helper);
+    await forkExplorerFile();
+    await expect.element(page.getByRole("tab", { name: copy.name })).toHaveAttribute("aria-selected", "true");
+    expect(editorText()).toBe(helper);
+});
+
+test.each(["guest", "account"])("forking the displayed file as a %s", async mode => {
+    const original = await showSharedFile(mode);
+    const copy = { ...original, id: "owned-copy", user_id: "tester", name: "Public.lean (copy)" };
+    forkFile.mockResolvedValue(copy);
+    await page.getByRole("button", { name: "Fork to my files" }).click();
+    if (mode === "guest") {
+        expect(forkFile).not.toHaveBeenCalled();
+        expect(toasts.list.at(-1).message).toBe("Sign in to keep a copy.");
+        expect(location.pathname).toBe("/app/files/line-link");
+    } else {
+        await vi.waitFor(() => expect(location.pathname).toBe("/app/files/owned-copy"));
+        expect(forkFile).toHaveBeenCalledWith(original);
+    }
+});
+
+test("leaving the workbench during the source read ends the pending Explorer fork", async () => {
+    const reading = Promise.withResolvers();
+    getFile.mockReturnValueOnce(reading.promise);
+    await forkExplorerFile();
+    await unmount(workbench); workbench = null;
+    reading.resolve(files[0]);
+    await reading.promise;
+    expect(forkFile).not.toHaveBeenCalled();
 });
 
 async function askWhileOpeningFile() {

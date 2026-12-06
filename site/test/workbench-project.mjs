@@ -128,9 +128,47 @@ async function checkReaderEditor(page, sharedSource) {
     assert.equal(await editor.innerText(), sharedSource);
     assert.ok(await insert.isDisabled());
     assert.equal(await editor.evaluate(el => el.classList.contains("cm-lineWrapping")), !wasWrapped);
-    await page.getByRole("tab", { name: "Untitled.lean", exact: true }).getByRole("button").first().click();
+    const pending = Promise.withResolvers(), release = Promise.withResolvers();
+    const inserts = "**/rest/v1/engine_files*";
+    const holdCopy = async route => {
+        if (route.request().method() !== "POST") return route.fallback();
+        try {
+            const response = await route.fetch();
+            assert.equal(response.status(), 201);
+            pending.resolve(await response.json());
+            await release.promise;
+            await route.fulfill({ response });
+        } catch (error) { pending.reject(error); throw error; }
+    };
+    await page.route(inserts, holdCopy);
+    let copy;
+    try {
+        const posted = page.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === "/rest/v1/engine_files");
+        await page.getByRole("button", { name: "Fork to my files" }).click();
+        await posted;
+        copy = await pending.promise;
+        assert.equal(copy.content, sharedSource);
+        assert.equal(copy.is_public, false);
+        await page.getByRole("tab", { name: "Untitled.lean", exact: true }).getByRole("button").first().click();
+    } finally { release.resolve(); }
+    const copiedTab = page.getByRole("tab", { name: copy.name, exact: true });
+    await copiedTab.waitFor();
+    await page.unroute(inserts, holdCopy);
+    assert.equal(await copiedTab.getAttribute("aria-selected"), "false");
     assert.equal(await editor.innerText(), draft);
     assert.equal(await editor.getAttribute("contenteditable"), "true");
+    await copiedTab.getByRole("button").first().click();
+    const reread = page.waitForResponse(r => r.request().method() === "GET" &&
+        new URL(r.url()).searchParams.get("id") === "eq." + copy.id);
+    await page.reload();
+    const reply = await reread;
+    assert.equal(reply.status(), 200);
+    const result = await reply.json();
+    const rows = Array.isArray(result) ? result : [result];
+    assert.deepEqual(rows.map(row => [row.id, row.content, row.is_public]), [[copy.id, sharedSource, false]]);
+    await page.waitForFunction(expected => document.querySelector(".cm-content")?.innerText === expected, sharedSource);
+    assert.equal(await editor.getAttribute("contenteditable"), "true");
+    console.log("Passed a delayed personal fork with the newer draft in focus and the copy read back after reload");
 }
 
 async function checkProjectWithEngine(page, origin, environment, source, helper) {
