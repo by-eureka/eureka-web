@@ -4,7 +4,7 @@ import { mount, tick, unmount } from "svelte";
 import { writable, fromStore } from "svelte/store";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
-import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
+import { addSelectedFiles, analyzeProject, createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
 import { createFile, deleteFile, forkFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
 import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
@@ -14,7 +14,7 @@ import { EXAMPLES } from "../src/app/lib/examples.js";
 import { cliSnippet, curlSnippet, pythonSnippet } from "../src/app/lib/snippets.js";
 
 vi.mock(import("../src/app/data/projects.js"), async original => ({
-    ...await original(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
+    ...await original(), addSelectedFiles: vi.fn(), analyzeProject: vi.fn(), createProjectFile: vi.fn(), getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(),
 }));
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), deleteFile: vi.fn(), forkFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
@@ -974,6 +974,56 @@ test("deletion uses the listed revision for a closed file and the open revision 
         expect(editorText()).not.toContain("-- keep this active proof");
         expect(loadDrafts()[files[1].id]).toBeUndefined();
     } finally { confirm.mockRestore(); }
+});
+
+test("Explorer analysis uses the chosen project's saved files and environment and leaves the draft open", async () => {
+    const target = { id: "geometry", name: "Geometry", role: "editor", repo: true, environment: "geometry-core" };
+    const saved = [asFile(target.id, "Angles.lean", "theorem angle : True := trivial", { head: "geometry-head" })];
+    loadExplorer.mockResolvedValue({ projects: [{ ...target, files: saved }], files: [] });
+    catalog.environments = [...catalog.environments, { name: target.environment }];
+    prefs.explorer = true;
+    const draft = helper + "\n-- unsaved work";
+    await sourceEditor().fill(draft);
+
+    const analyze = async () => {
+        await page.getByRole("button", { name: "Actions for project Geometry", exact: true }).click();
+        await page.getByRole("menuitem", { name: "Analyze", exact: true }).click();
+    };
+    projectFiles.mockImplementation(async id => id === target.id ? [] : files);
+    await analyze();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("The project has no files."));
+    expect(analyzeProject).not.toHaveBeenCalled();
+
+    projectFiles.mockImplementation(async id => id === target.id ? saved : files);
+    analyzeProject.mockRejectedValueOnce(new Error("Engine unavailable")).mockResolvedValueOnce({ id: "snap" });
+    await analyze();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("Analysis failed: Engine unavailable"));
+    const explorerReads = loadExplorer.mock.calls.length;
+    await analyze();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("Geometry analysed"));
+    expect(analyzeProject.mock.calls.map(call => call.slice(0, 3))).toEqual([
+        [{ id: target.id }, saved, target.environment], [{ id: target.id }, saved, target.environment],
+    ]);
+    await vi.waitFor(() => expect(loadExplorer.mock.calls.length).toBeGreaterThan(explorerReads));
+    expect(editorText()).toBe(draft);
+    await expect.element(page.getByRole("tab", { name: "Helper.lean", selected: true })).toBeVisible();
+});
+
+test("Explorer adds the listed file revision to the chosen project and lets a failed add retry", async () => {
+    const target = { id: "geometry", name: "Geometry", role: "owner", repo: true, files: [] };
+    loadExplorer.mockResolvedValue({ projects: [{ ...project, name: "Algebra", role: "owner", repo: true, files }, target], files: [] });
+    addSelectedFiles.mockRejectedValueOnce(new Error("The target already has this file")).mockResolvedValueOnce(undefined);
+    prefs.explorer = true;
+    const add = async () => {
+        await page.getByRole("button", { name: "Actions for Helper.lean", exact: true }).click();
+        await page.getByRole("menuitem", { name: "Geometry", exact: true }).click();
+    };
+    await add();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("The target already has this file"));
+    await add();
+    await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("Added to Geometry"));
+    expect(addSelectedFiles.mock.calls).toEqual([[target, [files[0]]], [target, [files[0]]]]);
+    expect(editorText()).toBe(helper);
 });
 
 async function forkExplorerFile() {
