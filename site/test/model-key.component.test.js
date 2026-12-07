@@ -59,6 +59,28 @@ test("editing a saved model keeps its key and requires a replacement when changi
     expect(update).toHaveBeenCalledTimes(1);
 });
 
+test("clearing model prices updates the spending help and leaves both price fields editable", async () => {
+    update.mockResolvedValue({ error: null });
+    show({ modelKey: { ...existing, price_input: 0, price_output: 1.25 } });
+    const inputPrice = field("Input, $ per million tokens");
+    const outputPrice = field("Output, $ per million tokens");
+    const counted = page.getByText("Counted at the prices you give below.", { exact: false });
+    const unknown = page.getByText(/We know no price for this gateway/);
+    await expect.element(counted).toBeVisible();
+    await expect.element(inputPrice).toHaveValue(0);
+
+    await inputPrice.fill("");
+    await expect.element(unknown).toBeVisible();
+    await expect.element(outputPrice).toBeVisible();
+    await button("Save changes").click();
+    await expect.element(page.getByText("Give both the input and the output price, or neither.")).toBeVisible();
+    expect(update).not.toHaveBeenCalled();
+
+    await outputPrice.fill("");
+    await button("Save changes").click();
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ price_input: null, price_output: null }), "user_id", "reader");
+});
+
 test("cancelled removal, refusal by the server and removal show distinct outcomes", async () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValue(true);
     remove.mockResolvedValueOnce({ error: { message: "removal refused" } }).mockResolvedValue({ error: null });
