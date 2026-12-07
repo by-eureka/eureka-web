@@ -98,6 +98,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             await verifyRepairedSource(page, origin, args, result);
         }
     }
+    await checkImportPolicy(page, origin, environment);
     await checkSavedDiagnostic(page, origin, environment);
     await checkQuantifiedDisproof(page, origin, environment);
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
@@ -175,6 +176,51 @@ async function verifyRepairedSource(page, origin, args, repaired) {
     assert.notEqual(verdict.info.request_id, repaired.info.request_id);
     await page.getByRole("status").filter({ hasText: "okay: true" }).filter({ hasText: verdict.info.request_id.slice(0, 8) }).waitFor();
     console.log("Verified the repaired editor text against the original theorem through the signed-in workbench");
+}
+
+async function checkImportPolicy(page, origin, environment) {
+    const body = "theorem env_refl (env : Lean.Environment) : env = env := rfl";
+    const content = "import Lean.Environment\n" + body;
+    const share = encodeShare("check", { content, environment });
+    await page.goto(origin + "/app/" + share.replace("#", "?"));
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for check", exact: true }).click();
+    const form = page.getByRole("form", { name: "check arguments" });
+    const ignoreImports = form.getByRole("checkbox", { name: /^ignore_imports/ });
+    if (!await ignoreImports.isVisible()) await form.locator("summary").click();
+    assert.equal(await ignoreImports.isChecked(), true);
+
+    let strict;
+    for (const substitute of [false, true]) {
+        await ignoreImports.setChecked(substitute);
+        const [response] = await Promise.all([
+            page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
+            page.getByRole("button", { name: "Run check", exact: true }).click(),
+        ]);
+        assert.equal(response.status(), 200);
+        const request = response.request().postDataJSON();
+        assert.equal(request.content, content);
+        assert.equal(request.ignore_imports ?? true, substitute);
+        const result = await response.json();
+        assert.equal(result.okay, !substitute, JSON.stringify(result));
+        const status = page.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) });
+        await status.waitFor();
+        assert.ok((await status.innerText()).includes("okay: " + !substitute));
+        const processed = page.getByText("content (as processed)", { exact: true }).locator("../..").locator("pre code");
+        assert.equal(await processed.textContent(), result.content);
+        if (substitute) {
+            assert.equal(result.content, "import Init\n" + body + "\n");
+            assert.ok(result.lean_messages.errors.some(message => message.includes("Lean.Environment")));
+        } else {
+            strict = result;
+            assert.equal(strict.content, content + "\n");
+            assert.deepEqual(strict.failed_declarations, []);
+            assert.deepEqual(strict.lean_messages.errors, []);
+        }
+    }
+    const saved = await openSavedResponse(page, origin, strict.info.request_id);
+    const processed = saved.getByText("content (as processed)", { exact: true }).locator("../..").locator("pre code");
+    assert.equal(await processed.textContent(), strict.content);
 }
 
 async function checkSavedDiagnostic(page, origin, environment) {
