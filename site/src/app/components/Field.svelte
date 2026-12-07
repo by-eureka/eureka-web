@@ -24,10 +24,11 @@
                     <span><span class="font-mono text-xs text-zinc-300">{input.name}</span> <span class="text-zinc-400">— {input.description}</span></span>
                 </label>
             {:else}
-                <label for={id} class="block text-sm font-medium text-zinc-200">
+                <svelte:element this={input.type === "textarea_list" ? "p" : "label"} id="{id}-label"
+                    for={input.type === "textarea_list" ? undefined : id} class="block text-sm font-medium text-zinc-200">
                     <span class="font-mono text-xs text-zinc-300">{input.name}</span>
-                    {#if input.required}<span class="ml-1 text-rose-300" title="Required">*</span><span class="sr-only"> (required)</span>{/if}
-                </label>
+                    {#if input.required}<span aria-hidden="true" class="ml-1 text-rose-300" title="Required">*</span><span class="sr-only"> (required)</span>{/if}
+                </svelte:element>
                 <p id="{id}-help" class="mt-0.5 text-xs text-zinc-500">{input.description}</p>
             {/if}
         </div>
@@ -49,13 +50,13 @@
             aria-describedby="{id}-help" aria-required={input.required || undefined} class="mt-2 {textareaClass}"></textarea>
 
     {:else if input.type === "textarea_list"}
-        <div class="mt-2 space-y-3" role="group" aria-labelledby={id}>
+        <div class="mt-2 space-y-3" role="group" aria-labelledby="{id}-label" aria-describedby="{id}-help">
             {#each value ?? [] as _, i}
                 <div>
                     <div class="flex items-center justify-between">
                         <label for="{id}-{i}" class="text-xs text-zinc-500">Document {i + 1}</label>
                         {#if (value?.length ?? 0) > 1}
-                            <button type="button" onclick={() => removeDocument(i)} class={small}>Remove</button>
+                            <button type="button" onclick={() => removeDocument(i)} aria-label="Remove document {i + 1}" class={small}>Remove</button>
                         {/if}
                     </div>
                     <textarea id="{id}-{i}" bind:value={value[i]} rows="6" spellcheck="false" autocapitalize="off" placeholder={placeholder || "theorem foo : 1 = 1 := rfl"}

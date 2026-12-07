@@ -9,8 +9,15 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     for (const [tool, sample] of Object.entries(contract.tools)) {
         const args = { ...sample.args, environment, timeout_seconds: 30 };
         if (!args.documents) args.content ??= contract.source;
-        const share = encodeShare(tool, args);
+        const sharedArgs = tool === "merge"
+            ? { ...args, documents: [args.documents[0], "def discardedDraft := 0", ...args.documents.slice(1)] }
+            : args;
+        const share = encodeShare(tool, sharedArgs);
         await page.goto(origin + "/app/" + share.replace("#", "?"));
+        if (tool === "merge") {
+            const docs = page.getByRole("group", { name: /^documents/ });
+            await docs.getByRole("button", { name: "Remove document 1", exact: true }).click();
+        }
         const posted = page.waitForResponse(r => r.url() === origin + "/api/v1/" + tool && r.request().method() === "POST");
         await page.getByRole("button", { name: "Run " + tool, exact: true }).click();
         const response = await posted;
