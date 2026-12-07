@@ -183,9 +183,11 @@ async function checkImportPolicy(page, origin, environment) {
     const content = "import Lean.Environment\n" + body;
     const share = encodeShare("check", { content, environment });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for check", exact: true }).click();
     const form = page.getByRole("form", { name: "check arguments" });
     const ignoreImports = form.getByRole("checkbox", { name: /^ignore_imports/ });
-    if (!await ignoreImports.isVisible()) await form.locator("summary").filter({ hasText: /^Options/ }).click();
+    if (!await ignoreImports.isVisible()) await form.locator("summary").click();
     assert.equal(await ignoreImports.isChecked(), true);
 
     let strict;
