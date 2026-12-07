@@ -18,7 +18,7 @@ export async function checkProjectBlueprint(page, origin, environment) {
     assert.equal(init.status(), 200);
     let { head } = await init.json();
     const helperSource = "namespace Snapshot\n\n/-- A proved building block. -/\ntheorem helper : True := True.intro\n\nend Snapshot";
-    async function saveAndAnalyze(proof, alreadyAnalyzed, helper = helperSource) {
+    async function saveAndAnalyze(proof, alreadyAnalyzed, helper = helperSource, { fromExplorer = false } = {}) {
         const header = "-- Application module\nimport Lib.Helper\n";
         const source = proof ? [header, "namespace Snapshot", "/-- The result shown in the blueprint. -/\ntheorem result : True := by\n  " + proof,
             "end Snapshot"].join("\n\n") : header;
@@ -27,14 +27,23 @@ export async function checkProjectBlueprint(page, origin, environment) {
         } });
         assert.equal(saved.status(), 200);
         head = (await saved.json()).head;
-        await page.goto(origin + "/app/projects/" + pid);
-        await page.getByRole("tab", { name: "Files · 2" }).waitFor();
+        const projectPage = origin + "/app/projects/" + pid;
+        await page.goto(fromExplorer ? origin + "/app/?project=" + pid : projectPage);
+        if (fromExplorer) {
+            const toggle = page.getByRole("button", { name: "Toggle Explorer", exact: true });
+            if (await toggle.getAttribute("aria-pressed") === "false") await toggle.click();
+            await page.getByRole("button", { name: "Actions for project Proof snapshots", exact: true }).click();
+        } else {
+            await page.getByRole("tab", { name: "Files · 2" }).waitFor();
+        }
         const inserted = page.waitForResponse(r => r.request().method() === "POST" &&
-            new URL(r.url()).pathname === "/rest/v1/engine_project_snapshots");
-        await page.getByRole("button", { name: alreadyAnalyzed ? "Analyze again" : "Analyze now", exact: true }).first().click();
+            new URL(r.url()).pathname === "/rest/v1/engine_project_snapshots" && r.request().postDataJSON()?.project_id === pid);
+        if (fromExplorer) await page.getByRole("menuitem", { name: "Analyze", exact: true }).click();
+        else await page.getByRole("button", { name: alreadyAnalyzed ? "Analyze again" : "Analyze now", exact: true }).first().click();
         const reply = await inserted;
         assert.equal(reply.status(), 201);
-        await page.getByText("Snapshot taken", { exact: true }).waitFor();
+        if (fromExplorer) await page.getByText("Proof snapshots analysed", { exact: true }).waitFor();
+        else await page.getByText("Snapshot taken", { exact: true }).waitFor();
         return reply.json();
     }
 
@@ -43,7 +52,9 @@ export async function checkProjectBlueprint(page, origin, environment) {
     const unfinished = await saveAndAnalyze("sorry", true);
     assert.equal(unfinished.summary.sorries, 1);
     assert.equal(unfinished.declarations.find(d => d.name === "Snapshot.result").status, "sorry");
-    const complete = await saveAndAnalyze("exact helper", true);
+    const complete = await saveAndAnalyze("exact helper", true, helperSource, { fromExplorer: true });
+    assert.equal(complete.project_id, pid);
+    assert.equal(complete.summary.environment, environment);
     assert.equal(complete.summary.proved, 2);
     assert.deepEqual(complete.summary.problems, []);
     assert.deepEqual(complete.declarations.map(d => [d.name, d.file, d.line, d.docstring]).sort(), [
@@ -52,7 +63,7 @@ export async function checkProjectBlueprint(page, origin, environment) {
     ]);
     assert.deepEqual(complete.declarations.find(d => d.name === "Snapshot.result").local_value_dependencies, ["Snapshot.helper"]);
 
-    await page.reload();
+    await page.goto(origin + "/app/projects/" + pid);
     await page.getByText("2 / 2 proved", { exact: true }).waitFor();
     await page.getByRole("tab", { name: "Graph", exact: true }).click();
     const node = page.getByRole("button", { name: "Snapshot.result, theorem, proved", exact: true });

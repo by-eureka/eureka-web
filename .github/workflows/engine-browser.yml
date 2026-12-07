@@ -4,6 +4,10 @@ on:
     paths-ignore:
       - '**/*.md'
   workflow_dispatch:
+concurrency:
+  group: engine-browser-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
@@ -18,7 +22,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: 9cbcfb4878c918cd66b4bf68bdb4fc7d421d7881
+          ref: f172b20f5c23f53dd259275fa11e4fbb65f16076
           path: engine
           persist-credentials: false
       - uses: ./web/.github/actions/engine-browser
