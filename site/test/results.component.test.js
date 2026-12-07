@@ -133,6 +133,20 @@ test("shows both disproof verdicts and the failed negation declarations", async 
     await expect.element(page.getByText("failed: Bad", { exact: true })).toBeVisible();
 });
 
+test("a counterexample report is distinct from a proved negation", async () => {
+    show({
+        results: { FalseClaim: "Disprove: Plausible reported a counterexample.\n\nx := ()", Unequal: "Proof of negation by decide.", Certain: "Disprove: failed to prove negation." },
+        disproved_theorems: ["FalseClaim", "Unequal"],
+        disproof_outcomes: { FalseClaim: "counterexample", Unequal: "negation_proved", Certain: "inconclusive" },
+    });
+    await expect.element(page.getByRole("heading", { name: "Disprove 1 negation proved · 1 counterexample reported" })).toBeVisible();
+    const row = (name) => page.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+    await expect.element(row("FalseClaim").getByText("counterexample reported", { exact: true })).toBeVisible();
+    await expect.element(row("FalseClaim").getByText(/x := \(\)/)).toBeVisible();
+    await expect.element(row("Unequal").getByText("negation proved", { exact: true })).toBeVisible();
+    await expect.element(row("Certain").getByText("inconclusive", { exact: true })).toBeVisible();
+});
+
 test("renders named lemmas and distinguishes timings from numeric and structured statistics", async () => {
     show({ lemma_names: ["Demo.answer"], timings: { elaborate: 1500 }, repair_stats: { replaced: 2 },
         simplification_stats: { changes: { goals: 4 } }, normalize_stats: {},

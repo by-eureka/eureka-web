@@ -75,9 +75,16 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         if (result.disproved_theorems) {
             const verdict = page.getByRole("heading", { name: /^Disprove/ }).locator("..");
             assert.deepEqual(result.disproved_theorems, sample.expected.disproved_theorems);
+            const typedOutcomes = catalog[tool].outputs.some(field => field.name === "disproof_outcomes");
+            if (typedOutcomes) {
+                const outcomes = Object.keys(sample.expected.results).map(name => [name,
+                    sample.expected.disproved_theorems.includes(name) ? "negation_proved" : "inconclusive"]);
+                assert.deepEqual(result.disproof_outcomes, Object.fromEntries(outcomes));
+            }
             for (const [name, message] of Object.entries(sample.expected.results)) {
                 const row = verdict.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
-                const label = result.disproved_theorems.includes(name) ? "disproved" : "not disproved";
+                const accepted = result.disproved_theorems.includes(name);
+                const label = typedOutcomes ? (accepted ? "negation proved" : "inconclusive") : (accepted ? "disproved" : "not disproved");
                 await row.getByText(label, { exact: true }).waitFor();
                 await row.getByText(sample.expected.negated[name], { exact: true }).waitFor();
                 assert.equal(await row.locator("pre").textContent(), message);
