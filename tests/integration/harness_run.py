@@ -30,7 +30,7 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def export_recovery(base, recheck, destination, job, expected):
+def export_recovery(base, recheck, destination, job, expected, rejected_tool):
     """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
     winner, = recheck.glob("store/pool-*/results/**/winner/project")
     pool, = recheck.glob("store/pool-*")
@@ -47,7 +47,7 @@ def export_recovery(base, recheck, destination, job, expected):
         shutil.copyfile(source, target)
     inputs = {**job, "lean": (base / "problem" / next(iter(expected))).read_text()}
     (destination / "expected.json").write_text(json.dumps({"job": inputs, "files": [
-        {"path": name, "content": content} for name, content in expected.items()]}))
+        {"path": name, "content": content} for name, content in expected.items()], "rejected_tool": rejected_tool}))
 
 
 def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export, *, compact=False, patch=None):
@@ -102,7 +102,8 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
             commands = ["example : 1 + 1 = 2 := rfl"]
             if compact:
                 commands.extend(["#check absent_probe_fixture", "#check Nat -- " + "λ" * 36000])
-            return [call("lean_check", {"commands": commands})]
+            calls = [call("read_file", None)] if job_id == "autoprove" else []
+            return [*calls, call("lean_check", {"commands": commands})]
         assert turns == 2, f"{workflow} unexpectedly requested turn {turns}"
         if workflow == "review":
             return [call("finish_report", {"note": NOTE})]
@@ -165,6 +166,12 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         "input_tokens": 22, "cached_input_tokens": 0, "output_tokens": 14, "reasoning_tokens": 0}
     assert live["run_end"] == record["usage"] == live["usage"] == live["agents"][record["id"]]["usage"] == usage
     assert live["turns"] == record["turns"] == turns
+    rejected_tool = None
+    if job_id == "autoprove":
+        rejected, = [e["data"] for e in live["pending"] if e["event"] == "tool" and e["data"]["name"] == "read_file"]
+        assert rejected["error"] and rejected["arguments"] == "null", rejected
+        assert rejected["output"] == "ERROR: tool arguments must be a JSON object", rejected
+        rejected_tool = {field: rejected[field] for field in ("name", "arguments", "output")}
     preview = None
     if compact:
         replay = worker.new_trace_state(built["sources"])
@@ -224,7 +231,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert (receipt.parent / "verification.txt").is_file()
         assert turns == 2 and not server.errors
         if export is not None:
-            export_recovery(base, check_dir, export / job_id, job, expected)
+            export_recovery(base, check_dir, export / job_id, job, expected, rejected_tool)
     print(f"{job_id}: controller {verdict}, Web {web_status}, VS Code {verdict}", flush=True)
 
 

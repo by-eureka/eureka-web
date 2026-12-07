@@ -27,6 +27,14 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             await page.getByRole("dialog").getByRole("link", { name: "Open all 2 verified files" }).click();
         } else await page.goto(origin + "/app/prove/" + job.id);
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
+        if (job.rejectedTool) {
+            const timeline = page.getByRole("region", { name: "Timeline" });
+            const tool = timeline.getByRole("listitem").filter({ has: page.getByText(job.rejectedTool.name, { exact: true }) }).last();
+            await tool.getByText("error", { exact: true }).waitFor();
+            await tool.getByRole("button", { name: "output", exact: true }).click();
+            await tool.getByText(job.rejectedTool.output, { exact: true }).waitFor();
+            await timeline.getByText("1/1 ok", { exact: true }).waitFor();
+        }
         const region = page.getByRole("region", { name: "Lean files" });
         for (const edit of job.edits) {
             if (job.files.length > 1) await region.getByRole("tab", { name: edit.path, exact: true }).click();

@@ -223,7 +223,12 @@ def deliver(root, settings, fixtures, probe_trace=None):
             assert edit["output"] == "Updated " + ", ".join(sorted(paths))
             winner, = (source / "launch").glob("recheck-*/store/pool-*/results/**/winner/project")
             edits = [{"path": path, "content": (winner / path).read_bytes().decode()} for path in paths]
-        cases.append({"id": job_id, "files": expected["files"], "edits": edits})
+        rejected_tool = expected.get("rejected_tool")
+        if rejected_tool:
+            tool_events = request(f"/rest/v1/job_events?job_id=eq.{job_id}&event=eq.tool&select=data")
+            error, = [row["data"] for row in tool_events if row["data"].get("name") == rejected_tool["name"]]
+            assert error["error"] and {key: error[key] for key in rejected_tool} == rejected_tool, error
+        cases.append({"id": job_id, "files": expected["files"], "edits": edits, "rejectedTool": rejected_tool})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
     batch = replay_lean_batch(root, request, account["id"], env, probe_trace or fixtures / "multi-file/launch/run/trace.jsonl")
