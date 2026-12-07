@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { encodeShare } from "../src/app/lib/form.js";
-import { lineOffset } from "../src/app/lib/messages.js";
+import { lineOffset, parseMessage } from "../src/app/lib/messages.js";
 import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
 
 export async function checkToolResults(page, origin, environment, contractPath) {
@@ -114,7 +114,11 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         }
     }
     await checkImportPolicy(page, origin, environment);
-    await checkSavedDiagnostic(page, origin, environment);
+    await checkSavedDiagnostic(page, origin, environment, {
+        name: "type error after import substitution",
+        args: { content: "theorem broken : False := by\n  exact True.intro", timeout_seconds: 30 },
+        okay: false,
+    }, 2);
     await checkDisproofResult(page, origin, environment, {
         name: "disproof of a direct answer",
         args: {
@@ -129,6 +133,9 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     const proofResults = JSON.parse(await readFile(join(dirname(contractPath), "proof-results.json"), "utf8"));
     for (const sample of proofResults) {
         if (sample.tool === "verify_proof" && sample.negation) await checkDisproofResult(page, origin, environment, sample);
+        if (sample.tool === "check" && !sample.okay && sample.failed_declarations?.length) {
+            await checkSavedDiagnostic(page, origin, environment, sample);
+        }
     }
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
 }
@@ -282,26 +289,44 @@ async function checkImportPolicy(page, origin, environment) {
     assert.equal(await processed.textContent(), strict.content);
 }
 
-async function checkSavedDiagnostic(page, origin, environment) {
-    const content = "theorem broken : False := by\n  exact True.intro";
-    const share = encodeShare("check", { content, environment, timeout_seconds: 30 });
+async function checkSavedDiagnostic(page, origin, environment, sample, expectedEditorLine) {
+    const share = encodeShare("check", { timeout_seconds: 30, ...sample.args, environment });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
-    const posted = page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST");
-    await page.getByRole("button", { name: "Run check", exact: true }).click();
-    const result = await (await posted).json();
-    assert.equal(result.okay, false);
-    const diagnostic = result.lean_messages.errors.find(message => /^-:3:\d+/.test(message));
-    assert.ok(diagnostic, "The worker reports the second source line after adding the import");
-    const column = diagnostic.match(/^-:3:(\d+)/)[1];
-    const location = "line 2:" + column;
-    const message = diagnostic.slice(diagnostic.indexOf("error: ") + "error: ".length).trimEnd();
-    const entry = scope => scope.getByRole("listitem").filter({ has: page.getByText(message, { exact: true }) });
+    const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
+    await editor.getByText(sample.args.content.split("\n")[0], { exact: true }).waitFor();
+    const [posted] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
+        page.getByRole("button", { name: "Run check", exact: true }).click(),
+    ]);
+    assert.equal(posted.status(), 200, sample.name);
+    assert.equal(posted.request().postDataJSON().content, sample.args.content, sample.name);
+    const result = await posted.json();
+    assert.equal(result.okay, sample.okay, sample.name);
+    if (sample.failed_declarations) {
+        assert.deepEqual(result.failed_declarations, sample.failed_declarations, sample.name);
+    }
+
+    const offset = lineOffset(sample.args.content, result.content);
+    const diagnostic = result.lean_messages.errors.map(raw => parseMessage(raw, "error"))
+        .find(message => message.line !== null &&
+            (expectedEditorLine === undefined || message.line - offset === expectedEditorLine));
+    assert.ok(diagnostic, "Missing source diagnostic for " + sample.name);
+    const location = `line ${diagnostic.line - offset}:${diagnostic.col}`;
+    const entry = scope => scope.getByRole("listitem").filter({ has: page.getByText(diagnostic.text, { exact: true }) });
     await entry(page).getByRole("button", { name: location, exact: true }).waitFor();
+    if (sample.failed_declarations) await checkFailedDeclarations(page, sample.failed_declarations, sample.name);
 
     const response = await openSavedResponse(page, origin, result.info.request_id);
     await entry(response).getByText(location, { exact: true }).waitFor();
     assert.equal(await response.getByRole("button", { name: location, exact: true }).count(), 0);
-    console.log("Passed editor and saved run readback of the same line in a failed Lean proof");
+    if (sample.failed_declarations) await checkFailedDeclarations(response, sample.failed_declarations, sample.name);
+    console.log("Checked live and saved Workbench diagnostics for " + sample.name);
+}
+
+async function checkFailedDeclarations(scope, expected, name) {
+    const heading = scope.getByRole("heading", { name: "Failed declarations", exact: true });
+    await heading.waitFor();
+    assert.deepEqual(await heading.locator("..").getByRole("listitem").allTextContents(), expected, name);
 }
 
 async function openSavedResponse(page, origin, requestId) {
@@ -347,8 +372,7 @@ async function checkDisproofResult(page, origin, environment, sample) {
             .filter({ hasText: "okay: " + okay }).waitFor();
         const label = negation.okay ? "content proves the negation" : "does not prove the negation";
         await scope.getByRole("heading", { name: "Negation " + label, exact: true }).waitFor();
-        const failed = scope.getByRole("heading", { name: "Failed declarations", exact: true }).locator("..").getByRole("listitem");
-        assert.deepEqual(await failed.allTextContents(), failed_declarations, name);
+        await checkFailedDeclarations(scope, failed_declarations, name);
     }
     await checkVerdicts(page);
     const saved = await openSavedResponse(page, origin, result.info.request_id);
