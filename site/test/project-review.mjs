@@ -87,7 +87,70 @@ export async function checkProjectReview(page, origin, fixture, environment) {
     console.log("Passed persisted passage link, same-name declaration navigation and accepted source readback");
     await checkThreadReply(page, repo, headers, snapshot.request, stopped);
     await checkSourcePassage(page, origin, project, headers, path);
+    await checkDelayedAsk(page, origin, project, path, headers);
     console.log("Passed worker suggestion delivery, stale review, reload and Git acceptance in signed-in Chromium");
+}
+
+async function checkDelayedAsk(page, origin, project, path, headers) {
+    const repo = origin + "/repo/" + project;
+    const endpoint = repo + "/requests";
+    const file = encodeURIComponent(`repo:${project}:${path}`);
+    await page.goto(`${origin}/app/files/${file}?project=${project}`);
+    await page.getByRole("tab", { name: path.split("/").at(-1), selected: true }).waitFor();
+    const eureka = page.getByRole("tab", { name: "Eureka", exact: true });
+    const open = page.getByTitle("Ask Eureka about the declaration or lines at the cursor (⌘I)");
+    const draft = page.getByRole("dialog", { name: "Ask Eureka" });
+    const prompt = "Review the saved theorem.";
+    const followUp = "Draft a separate corollary here.";
+    const received = Promise.withResolvers(), release = Promise.withResolvers();
+    const hold = async route => {
+        try {
+            const response = await route.fetch();
+            assert.equal(response.status(), 200);
+            received.resolve(await response.json());
+            await release.promise;
+            await route.fulfill({ response });
+        } catch (error) {
+            received.reject(error);
+            throw error;
+        }
+    };
+    await page.route(endpoint, hold, { times: 1 });
+    try {
+        await open.click();
+        await draft.getByRole("button", { name: "Review", exact: true }).click();
+        const input = draft.getByRole("textbox");
+        await input.fill(prompt);
+        await input.press("Control+Enter");
+        const accepted = await received.promise;
+        assert.equal(accepted.workflow, "review");
+        assert.equal(accepted.prompt, prompt);
+        assert.ok(accepted.job_id);
+
+        await draft.getByRole("button", { name: "Dismiss", exact: true }).click();
+        await open.click();
+        await draft.getByRole("button", { name: "Draft here", exact: true }).click();
+        await draft.getByRole("textbox").fill(followUp);
+        const delivered = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "POST");
+        release.resolve();
+        await (await delivered).finished();
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+        assert.equal(await draft.getByRole("textbox").inputValue({ timeout: 2500 }), followUp);
+        assert.equal(await eureka.getAttribute("aria-selected"), "false");
+        const persisted = await page.request.get(`${endpoint}/${accepted.id}`, { headers });
+        assert.equal(persisted.status(), 200);
+        const { request } = await persisted.json();
+        assert.equal(request.job_id, accepted.job_id);
+        assert.equal(request.prompt, prompt);
+        await draft.getByRole("button", { name: "Cancel", exact: true }).click();
+        await eureka.click();
+        await page.getByText(prompt, { exact: true }).waitFor();
+    } finally {
+        release.resolve();
+        await page.unroute(endpoint, hold);
+    }
+    console.log("Passed a delayed project submission without losing the new Ask Eureka draft");
 }
 
 function stoppedSubscription(page, project) {

@@ -343,7 +343,9 @@
     const welcome = $derived(!!auth.session && explorerLoaded && !explorerData.projects.length && !welcomeOff && !route.params.id && !currentProject);
     function closeWelcome() { welcomeOff = true; try { sessionStorage.setItem("wb.welcome", "off"); } catch { /* fine */ } }
     $effect(() => { const id = currentProject?.id; if (id) { try { localStorage.setItem("wb.project", id); } catch { /* fine */ } } });
-    let asking = $state(null); // the context of the Ask box, or null
+    let asking = $state.raw(null);
+    const askIsCurrent = (draft) => !disposed && canWrite && draft.project.id === repoProject?.id && draft.account === auth.session?.user?.id;
+    $effect(() => { if (asking && !askIsCurrent(asking)) asking = null; });
     let reviewing = $state.raw(null);
     let linksVersion = $state(0);
     $effect(() => { if (reviewing && reviewing.projectId !== repoProject?.id) reviewing = null; });
@@ -370,15 +372,17 @@
         finally { saving = false; }
     }
     async function openAsk(source = null, anchor = null) {
+        const account = auth.session?.user?.id;
         const target = openingFile;
         if (target) {
             try { await target.read; } catch { return; } // The file opener reports the read error.
             if (disposed || file?.id !== target.id || openingFile) return;
         }
+        if (disposed || auth.session?.user?.id !== account) return;
         if (!repoProject) { toast("Open a project to ask Eureka in place. Projects keep your files with their history.", { tone: "amber", action: { label: "Projects", run: () => navigate(href("projects")) } }); return; }
-        if (!canWrite) { toast("You can read this project but not ask for changes to it.", { tone: "amber" }); return; }
+        if (!account || !canWrite) { toast("You can read this project but not ask for changes to it.", { tone: "amber" }); return; }
         const pid = repoProject.id, selectedFile = file?.id;
-        if (!(await commitOpenEdits()) || disposed || repoProject?.id !== pid || file?.id !== selectedFile || openingFile) return;
+        if (!(await commitOpenEdits()) || disposed || repoProject?.id !== pid || auth.session?.user?.id !== account || file?.id !== selectedFile || openingFile) return;
         const selection = editor?.selection?.() ?? null;
         const coords = anchor ?? (() => { const c = editor?.cursorCoords?.(); return c ? { x: c.left, y: c.bottom } : null; })();
         const onLean = activePath && isLean(activePath);
@@ -388,14 +392,20 @@
                 asking = null;
                 const updated = await renameSavedFile(original, name);
                 toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 });
-                if (file?.id === updated.id) await openAsk();
+                if (!asking && askIsCurrent(draft) && file?.id === updated.id) await openAsk();
             }
             catch (error) { toast(error.message || String(error), { tone: "rose" }); }
         };
-        asking = { project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
+        const draft = { account, project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
             declaration: onLean && selection ? declarationAt(text, selection.cursorLine) : null, source, files: leanNow, anchor: coords };
+        asking = draft;
     }
-    function asked() { asking = null; rightTab = "eureka"; toast("Sent. Keep working; the result will be in the Eureka tab as a suggestion.", { timeout: 3500 }); }
+    function asked(draft) {
+        if (asking !== draft || !askIsCurrent(draft)) return;
+        asking = null;
+        rightTab = "eureka";
+        toast("Sent. Keep working; the result will be in the Eureka tab as a suggestion.", { timeout: 3500 });
+    }
     async function review(request, readonly = false) {
         const projectId = repoProject.id;
         const account = auth.session?.user?.id;
@@ -1021,7 +1031,7 @@
 
     // -- shortcuts --------------------------------------------------------------------------
     function keydown(event) {
-        if (event.defaultPrevented || event.target.closest?.('[role="dialog"][aria-modal="true"]')) return;
+        if (asking || event.defaultPrevented || event.target.closest?.('[role="dialog"][aria-modal="true"]')) return;
         const mod = event.ctrlKey || event.metaKey;
         // Tabs and quick-open work from anywhere, the editor included.
         if (auth.session && mod && (event.key === "p" || event.key === "P") && !event.shiftKey) { event.preventDefault(); showQuickOpen(); return; }
@@ -1385,7 +1395,10 @@
     </div>
 </div>
 {#if asking}
-    <AskBox context={asking} onclose={() => (asking = null)} onsent={asked} />
+    {@const draft = asking}
+    {#key draft}
+        <AskBox context={draft} onclose={() => { if (asking === draft) asking = null; }} onsent={() => asked(draft)} />
+    {/key}
 {/if}
 
 {#if saveAs}
