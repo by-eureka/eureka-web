@@ -7,7 +7,7 @@ import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores
 import { addSelectedFiles, analyzeProject, createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
 import { createFile, deleteFile, forkFile, getFile, listFileNames, listVersions, loadDrafts, saveFile } from "../src/app/data/files.js";
 import { fileProjects, listMembers, myMemberships } from "../src/app/data/collab.js";
-import { repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
+import { ask, repoFiles, asFile, listRequests, watchProject, suggestionOf, resolveRequest, addLinks, listLinks } from "../src/app/data/repo.js";
 import { loadExplorer } from "../src/app/data/explorer.js";
 import { getJSON, runTool } from "../src/lib/engine.js";
 import { EXAMPLES } from "../src/app/lib/examples.js";
@@ -19,7 +19,7 @@ vi.mock(import("../src/app/data/projects.js"), async original => ({
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), getFile: vi.fn(), createFile: vi.fn(), deleteFile: vi.fn(), forkFile: vi.fn(), listFileNames: vi.fn(), saveFile: vi.fn(), listVersions: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), fileProjects: vi.fn(), myMemberships: vi.fn(), listMembers: vi.fn() }));
 vi.mock(import("../src/app/data/explorer.js"), async original => ({ ...await original(), loadExplorer: vi.fn() }));
-vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn(), suggestionOf: vi.fn(), resolveRequest: vi.fn(), addLinks: vi.fn(), listLinks: vi.fn() }));
+vi.mock(import("../src/app/data/repo.js"), async original => ({ ...await original(), ask: vi.fn(), repoFiles: vi.fn(), listRequests: vi.fn(), watchProject: vi.fn(), suggestionOf: vi.fn(), resolveRequest: vi.fn(), addLinks: vi.fn(), listLinks: vi.fn() }));
 vi.mock(import("../src/lib/engine.js"), async original => ({ ...await original(), getJSON: vi.fn(), runTool: vi.fn() }));
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 
@@ -1119,6 +1119,65 @@ test("a failed Explorer read leaves the previous file open without composing a r
     await vi.waitFor(() => expect(toasts.list.at(-1)?.message).toBe("cannot read the selected file"));
     expect(page.getByRole("dialog", { name: "Ask Eureka" }).query()).toBeNull();
     expect(editorText()).toBe(helper);
+});
+
+async function openAskDraft(prompt) {
+    await page.getByTitle("Ask Eureka about the declaration or lines at the cursor (⌘I)").click();
+    const draft = page.getByRole("dialog", { name: "Ask Eureka" });
+    await draft.getByRole("button", { name: "Draft here", exact: true }).click();
+    await draft.getByRole("textbox").fill(prompt);
+    return draft;
+}
+
+test.each(["success", "failure"])("an older Ask submission (%s) leaves a new draft and the active pane alone", async outcome => {
+    const submitted = Promise.withResolvers();
+    ask.mockReturnValueOnce(submitted.promise).mockResolvedValueOnce({ id: "new-request" });
+    const first = await openAskDraft("Draft a first lemma");
+    await first.getByRole("button", { name: /⌘↵/ }).click();
+    expect(ask).toHaveBeenCalledOnce();
+    await first.getByRole("button", { name: "Dismiss", exact: true }).click();
+
+    const current = await openAskDraft("Draft a second lemma");
+    if (outcome === "success") submitted.resolve({ id: "old-request" });
+    else submitted.reject(new Error("The first request was refused"));
+    await submitted.promise.catch(() => {});
+    await tick();
+
+    await expect.element(current.getByRole("textbox")).toHaveValue("Draft a second lemma");
+    await expect.element(page.getByRole("tab", { name: "Eureka", exact: true })).toHaveAttribute("aria-selected", "false");
+    expect(toasts.list.map(t => t.message)).not.toContain("The first request was refused");
+
+    await current.getByRole("button", { name: /⌘↵/ }).click();
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(ask).toHaveBeenLastCalledWith(project.id, expect.objectContaining({ workflow: "draft", prompt: "Draft a second lemma" }));
+    await expect.element(current).not.toBeInTheDocument();
+    await expect.element(page.getByRole("tab", { name: "Eureka", exact: true })).toHaveAttribute("aria-selected", "true");
+});
+
+test("sending Ask Eureka from the keyboard does not also check Lean", async () => {
+    ask.mockResolvedValue({ id: "requested" });
+    const draft = await openAskDraft("Draft with the keyboard");
+    expect(shortcut(draft.getByRole("textbox").element(), "Enter", { ctrlKey: true })).toBe(true);
+    await expect.element(draft).not.toBeInTheDocument();
+    expect(ask).toHaveBeenCalledOnce();
+    expect(runTool).not.toHaveBeenCalled();
+});
+
+test("changing accounts closes an Ask draft and ignores its late reply", async () => {
+    const submitted = Promise.withResolvers();
+    ask.mockReturnValueOnce(submitted.promise);
+    const draft = await openAskDraft("This belongs to the previous account");
+    await draft.getByRole("button", { name: /⌘↵/ }).click();
+    expect(ask).toHaveBeenCalledOnce();
+    auth.session = { user: { id: "another-user" } };
+    await tick();
+
+    expect(draft.query()).toBeNull();
+    submitted.resolve({ id: "old-request" });
+    await submitted.promise;
+    await tick();
+    await expect.element(page.getByRole("tab", { name: "Eureka", exact: true })).toHaveAttribute("aria-selected", "false");
+    expect(toasts.list.map(t => t.message)).not.toContainEqual(expect.stringMatching(/^Sent\./));
 });
 
 test("result actions follow the submitted file and its revision across tab switches and history", async () => {

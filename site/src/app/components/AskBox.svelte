@@ -2,8 +2,8 @@
     // Ask Eureka, in place: opened on a declaration, a selection, a file or a passage of a
     // source. It says in plain words what will be worked on and what may change before
     // anything is sent; the request then lives as a thread in the Eureka rail.
-    import { onMount } from "svelte";
-    import { theoremsWithSorry, projectTheorems, fileProblem, moduleOf } from "../../lib/lean.js";
+    import { onDestroy, onMount, untrack } from "svelte";
+    import { theoremsWithSorry, projectTheorems, fileProblem } from "../../lib/lean.js";
     import { ask } from "../data/repo.js";
     import { toast } from "../lib/stores.svelte.js";
     import { focus, primary, btn, textarea as textareaClass, small, kbd } from "../lib/styles.js";
@@ -20,14 +20,18 @@
         { id: "explain", workflow: "learn", label: "Explain", hint: "A written explanation grounded in what Lean reports. Nothing is changed." },
         { id: "review", workflow: "review", label: "Review", hint: "A read-only review. Nothing is changed." },
     ];
-    const fromSource = !!context.source;
+    // The workbench mounts one composer for each selected context.
+    const initialContext = untrack(() => context);
+    const fromSource = !!initialContext.source;
     // A real selection: several lines, or a good part of one (a stray click-drag is not one).
-    const hasSelection = !!context.selection && (context.selection.toLine > context.selection.fromLine || (context.selection.text ?? "").trim().length >= 12);
+    const selection = initialContext.selection;
+    const hasSelection = !!selection && (selection.toLine > selection.fromLine || (selection.text ?? "").trim().length >= 12);
     const lineText = (s) => (s.toLine > s.fromLine ? `lines ${s.fromLine}–${s.toLine}` : `line ${s.fromLine}`);
-    let scope = $state(fromSource ? "selection" : hasSelection ? "selection" : context.declaration ? "declaration" : context.path ? "file" : "project");
-    let action = $state(fromSource ? "formalize" : context.declaration && /\bsorry\b/.test(context.text ?? "") ? "prove" : hasSelection ? "draft" : "prove");
+    let scope = $state(fromSource ? "selection" : hasSelection ? "selection" : initialContext.declaration ? "declaration" : initialContext.path ? "file" : "project");
+    let action = $state(fromSource ? "formalize" : initialContext.declaration && /\bsorry\b/.test(initialContext.text ?? "") ? "prove" : hasSelection ? "draft" : "prove");
     let prompt = $state("");
     let sending = $state(false);
+    let closed = false;
     let box;
     const chosen = $derived(ACTIONS.find((a) => a.id === action));
     const files = $derived(context.files ?? []);
@@ -60,15 +64,17 @@
             // Source offsets refer to the paper. The destination in Lean is the cursor.
             if (context.path && (fromSource || (action === "draft" && scope !== "selection"))) { body.scope.kind = "selection"; body.scope.from_line = sel?.cursorLine ?? 1; body.scope.to_line = sel?.cursorLine ?? 1; }
             const row = await ask(context.project.id, body);
-            onsent?.(row);
-        } catch (e) { toast(e.message || String(e), { tone: "rose" }); }
-        finally { sending = false; }
+            if (!closed) onsent?.(row);
+        } catch (e) {
+            if (!closed) toast(e.message || String(e), { tone: "rose" });
+        } finally { sending = false; }
     }
     function keydown(e) {
         if (e.key === "Escape") { e.stopPropagation(); onclose?.(); }
         else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); send(); }
     }
     onMount(() => { box?.querySelector("textarea")?.focus(); });
+    onDestroy(() => { closed = true; });
     const style = $derived.by(() => {
         const a = context.anchor;
         if (!a) return "top: 6rem; left: 50%; transform: translateX(-50%);";
@@ -121,7 +127,7 @@
         {/if}
         <div class="mt-2 flex items-center gap-2">
             <button type="button" onclick={send} disabled={!!blocked || sending} class={primary}>{sending ? "Sending…" : `${chosen.label}`} <span class="{kbd} ml-1 border-zinc-400 text-zinc-600">⌘↵</span></button>
-            <button type="button" onclick={onclose} class={btn}>Cancel</button>
+            <button type="button" onclick={onclose} class={btn}>{sending ? "Dismiss" : "Cancel"}</button>
             <span class="ml-auto text-xs {blocked ? 'text-amber-300' : 'text-zinc-500'}">{blocked || (credit ?? "")}</span>
         </div>
     </div>
