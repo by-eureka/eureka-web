@@ -475,7 +475,8 @@ async function checkFileHistorySave(page, repo, base, original) {
     assert.equal(conflict.request().postDataJSON().base, head);
     assert.equal(conflict.status(), 409);
     assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), localDraft);
-    await page.getByRole("button", { name: "Actions for Main.lean", exact: true }).click();
+    await page.getByRole("treeitem", { name: "Proof pair", exact: true })
+        .getByRole("button", { name: "Actions for Main.lean", exact: true }).click();
     page.once("dialog", dialog => dialog.accept());
     const deleting = page.waitForResponse(r => r.url() === repo + "/commit" && r.request().method() === "POST");
     await page.getByRole("menuitem", { name: "Delete…", exact: true }).click();

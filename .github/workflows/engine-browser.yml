@@ -4,6 +4,10 @@ on:
     paths-ignore:
       - '**/*.md'
   workflow_dispatch:
+concurrency:
+  group: engine-browser-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 jobs:
