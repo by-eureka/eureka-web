@@ -939,17 +939,17 @@
         const current = () => !disposed && auth.session?.user?.id === user;
         try {
             const original = readSaved ? await getFile(source.id) : source;
-            if (!isCurrentSelection(ticket, user)) return;
+            if (!current()) return;
             if (!original) throw new Error("That file does not exist or is private.");
             const copy = await forkFile(original);
-            if (!isCurrentSelection(ticket, user)) return;
+            if (!current()) return;
             const focus = ticket === selection;
             explorer?.refresh();
             if (readSaved || !focus) openTab(copy, { activate: focus });
             else navigate(href("file", { id: copy.id }));
             toast("Forked to your files", { tone: "emerald" });
         } catch (error) {
-            if (isCurrentSelection(ticket, user)) toast(error.message, { tone: "rose" });
+            if (current()) toast(error.message, { tone: "rose" });
         }
     }
     async function copyShare() {
