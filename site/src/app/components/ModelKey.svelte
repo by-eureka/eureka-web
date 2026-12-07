@@ -3,27 +3,32 @@
     // which model of it, the account's API key, the spend limit it may not cross, and when to
     // use it. The key is written to model_keys and never read back; the worker tries a new
     // setting once and says here whether it works; usage counters come from the worker.
+    import { untrack } from "svelte";
     import { saveModelKey, removeModelKey, keyBudget, keyCheck, usd, tokens, GATEWAYS, gatewayOf, hostOf } from "../data/prover.js";
     import { when } from "../lib/format.js";
     import { btn, primary, danger, input as inputClass, select as selectClass, link, panel } from "../lib/styles.js";
 
     let { modelKey = null, serviceModel = false, onchange, onclose } = $props();
-    let gateway = $state(modelKey?.gateway ?? "openrouter");
-    let baseUrl = $state(modelKey?.gateway === "custom" ? modelKey.base_url : "");
-    let model = $state(modelKey?.model ?? "");
+    // The worker refreshes the saved key status while this form is being edited.
+    const initial = untrack(() => modelKey);
+    let gateway = $state(initial?.gateway ?? "openrouter");
+    let baseUrl = $state(initial?.gateway === "custom" ? initial.base_url : "");
+    let model = $state(initial?.model ?? "");
     let apiKey = $state("");
-    let spendLimit = $state(modelKey ? String(modelKey.spend_limit_usd) : "5");
-    let useWhen = $state(modelKey?.use_when ?? "always");
-    let priceInput = $state(modelKey?.price_input ?? "");
-    let priceCached = $state(modelKey?.price_cached ?? "");
-    let priceOutput = $state(modelKey?.price_output ?? "");
+    let spendLimit = $state(initial ? String(initial.spend_limit_usd) : "5");
+    let useWhen = $state(initial?.use_when ?? "always");
+    let priceInput = $state(initial?.price_input ?? "");
+    let priceCached = $state(initial?.price_cached ?? "");
+    let priceOutput = $state(initial?.price_output ?? "");
     let saving = $state(false);
     let message = $state({ tone: "", text: "" });
     const budget = $derived(keyBudget(modelKey));
     const check = $derived(keyCheck(modelKey));
     const preset = $derived(gatewayOf(gateway));
     const target = $derived(hostOf(preset.base || baseUrl) || "the gateway you name");
-    const hasPrices = $derived(priceInput !== "" && priceOutput !== "");
+    const hasPricePair = (input, output) => input != null && input !== "" && output != null && output !== "";
+    const pricesInitiallyOpen = hasPricePair(initial?.price_input, initial?.price_output);
+    const hasPrices = $derived(hasPricePair(priceInput, priceOutput));
 
     async function save(event) {
         event.preventDefault();
@@ -110,7 +115,7 @@
                 <option value="offline">only when Eureka provides no model</option>
             </select>
         </div>
-        <details class="sm:col-span-2" open={hasPrices}>
+        <details class="sm:col-span-2" open={pricesInitiallyOpen}>
             <summary class="cursor-pointer text-xs font-medium text-zinc-300">Prices, to count the spend limit {#if preset.priced}<span class="font-normal text-zinc-500">(optional: {preset.label}'s list price is used otherwise)</span>{/if}</summary>
             <div class="mt-2 grid gap-3 sm:grid-cols-3">
                 <label class="block text-[11px] text-zinc-400">Input, $ per million tokens<input type="number" min="0" step="any" bind:value={priceInput} class="mt-1 {inputClass}" /></label>
