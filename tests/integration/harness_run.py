@@ -4,6 +4,7 @@ Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKA
     python3 tests/integration/harness_run.py /path/to/eureka /path/to/eureka-vscode
 Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
 and run npm ci && npm run compile in the extension first.
+Pass --engine-contract under Engine's core_gateway to use a lifted lemma for autoprove.
 """
 import argparse
 from http.server import ThreadingHTTPServer
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Thread
+from urllib.request import Request, urlopen
 from jsonschema import Draft202012Validator
 
 WEB = Path(__file__).resolve().parents[2]
@@ -28,6 +30,23 @@ OPEN = "theorem demo : 1 + 1 = 2 := by sorry\n"
 PROOF = "theorem demo : 1 + 1 = 2 := by decide\n"
 LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
+
+
+def lifted_proof(catalog):
+    case, = (case for case in json.loads(catalog.read_text())["additional_cases"]
+             if case["name"] == "lifting a proof inside a term-local open")
+    args = dict(case["args"], environment=os.environ["EUREKA_ENGINE_ENVIRONMENT"])
+    url = os.environ["EUREKA_ENGINE_URL"].rstrip("/") + "/api/v1/" + case["tool"]
+    req = Request(url, data=json.dumps(args).encode(), headers={"Content-Type": "application/json"})
+    with urlopen(req, timeout=30) as response:
+        result = json.load(response)
+    assert result["lemma_names"] == case["expected"]["lemma_names"], result
+    assert not result["lean_messages"]["errors"] and not result["tool_messages"]["errors"], result
+    candidate = result["content"]
+    marker = case["contains"]
+    assert candidate.count(marker) == 1, candidate
+    statement, _ = marker.rsplit(" := ", 1)
+    return candidate.replace(marker, statement + " := sorry"), candidate, result["lemma_names"]
 
 
 def export_recovery(base, recheck, destination, job, expected, rejected_tool):
@@ -240,6 +259,7 @@ def main():
     parser.add_argument("controller", type=Path)
     parser.add_argument("extension", type=Path)
     parser.add_argument("--export-recovery", type=Path)
+    parser.add_argument("--engine-contract", type=Path, help="Use a lifted proof from Engine's tool-result catalog")
     args = parser.parse_args()
     controller, extension = args.controller.resolve(), args.extension.resolve()
     worker.EUREKA = controller
@@ -250,17 +270,21 @@ def main():
     Draft202012Validator.check_schema(schema)
     contract = Draft202012Validator(schema)
 
+    if args.engine_contract:
+        open_proof, verified_proof, theorems = lifted_proof(args.engine_contract)
+    else:
+        open_proof, verified_proof, theorems = OPEN, PROOF, ["demo"]
     with tempfile.TemporaryDirectory(prefix="eureka-cross-repo-") as directory, ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         server.errors = []
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            for workflow, source, candidate, verdict, web_status in (
-                ("autoprove", OPEN, PROOF, "verified", "verified"),
-                ("review", OPEN, OPEN, "reported", "reported"),
-                ("golf", LONG_PROOF, OPEN, "rejected", "none"),
+            for workflow, source, candidate, names, verdict, web_status in (
+                ("autoprove", open_proof, verified_proof, theorems, "verified", "verified"),
+                ("review", OPEN, OPEN, ["demo"], "reported", "reported"),
+                ("golf", LONG_PROOF, OPEN, ["demo"], "rejected", "none"),
             ):
-                job = {"workflow": workflow, "lean": source, "theorems": ["demo"]}
+                job = {"workflow": workflow, "lean": source, "theorems": names}
                 check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
                           {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
