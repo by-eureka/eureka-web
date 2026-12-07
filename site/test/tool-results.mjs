@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { encodeShare } from "../src/app/lib/form.js";
 import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
 
@@ -110,7 +111,21 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     }
     await checkImportPolicy(page, origin, environment);
     await checkSavedDiagnostic(page, origin, environment);
-    await checkQuantifiedDisproof(page, origin, environment);
+    await checkDisproofResult(page, origin, environment, {
+        name: "disproof of a direct answer",
+        args: {
+            formal_statement: "def answer : Nat := sorry\ntheorem claim : answer < answer := sorry",
+            content: "theorem claim : ∀ n : Nat, ¬ n < n := Nat.lt_irrefl",
+            verify_negation: true,
+        },
+        okay: false,
+        failed_declarations: ["answer", "claim"],
+        negation: { okay: true, failed_declarations: [], tool_messages: { errors: [] } },
+    });
+    const proofResults = JSON.parse(await readFile(join(dirname(contractPath), "proof-results.json"), "utf8"));
+    for (const sample of proofResults) {
+        if (sample.tool === "verify_proof" && sample.negation) await checkDisproofResult(page, origin, environment, sample);
+    }
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
 }
 
@@ -273,32 +288,36 @@ async function openSavedResponse(page, origin, requestId) {
     return page.getByRole("region", { name: "Response" });
 }
 
-async function checkQuantifiedDisproof(page, origin, environment) {
-    const formal = "def answer : Nat := sorry\ntheorem claim : answer < answer := sorry";
-    const content = "theorem claim : ∀ n : Nat, ¬ n < n := Nat.lt_irrefl";
-    const share = encodeShare("verify_proof", { formal_statement: formal, content, environment, verify_negation: true });
+async function checkDisproofResult(page, origin, environment, sample) {
+    const { name, args, okay, failed_declarations, negation } = sample;
+    const share = encodeShare("verify_proof", { ...args, environment });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/verify_proof" && r.request().method() === "POST"),
         page.getByRole("button", { name: "Run verify_proof", exact: true }).click(),
     ]);
     assert.equal(response.status(), 200);
+    assert.deepEqual(response.request().postDataJSON(), { ...args, environment }, name);
     const result = await response.json();
     assert.deepEqual(result.lean_messages.errors, []);
-    assert.equal(result.okay, false);
-    assert.deepEqual(result.failed_declarations, ["answer", "claim"]);
-    assert.equal(result.negation.okay, true);
-    assert.deepEqual(result.negation.failed_declarations, []);
-    assert.deepEqual(result.negation.tool_messages.errors, []);
+    assert.equal(result.okay, okay, name);
+    assert.deepEqual(result.failed_declarations, failed_declarations, name);
+    assert.equal(result.negation.okay, negation.okay, name);
+    assert.deepEqual(result.negation.failed_declarations, negation.failed_declarations, name);
+    for (const [level, messages] of Object.entries(negation.tool_messages)) {
+        assert.deepEqual(result.negation.tool_messages[level], messages, name);
+    }
 
     async function checkVerdicts(scope) {
         await scope.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) })
-            .filter({ hasText: "okay: false" }).waitFor();
-        await scope.getByRole("heading", { name: "Negation content proves the negation", exact: true }).waitFor();
+            .filter({ hasText: "okay: " + okay }).waitFor();
+        const label = negation.okay ? "content proves the negation" : "does not prove the negation";
+        await scope.getByRole("heading", { name: "Negation " + label, exact: true }).waitFor();
         const failed = scope.getByRole("heading", { name: "Failed declarations", exact: true }).locator("..").getByRole("listitem");
-        assert.deepEqual(await failed.allTextContents(), ["answer", "claim"]);
+        assert.deepEqual(await failed.allTextContents(), failed_declarations, name);
     }
     await checkVerdicts(page);
     const saved = await openSavedResponse(page, origin, result.info.request_id);
     await checkVerdicts(saved);
+    console.log("Checked live and saved Workbench verdicts for " + name);
 }
