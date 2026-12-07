@@ -67,7 +67,7 @@ python3 tests/integration/queued_proof.py /path/to/eureka --prepare-only
 
 Use the harness toolchain in `examples/simple/lean-toolchain` and the signed-in browser prerequisites above. The test edits the Git project after the form opens it, then compiles the submitted snapshot with Lean. On the native Linux release runner the same test also submits a candidate through the harness and reopens the verified files in Chromium.
 
-The [packaged harness workflow](.github/workflows/packaged-harness.yml) runs one-file and two-file jobs on Linux using the published Beam image. It checks the controller’s result and terminal event against the harness contract, then compares the files delivered to Web and VS Code. It uses pinned revisions on pull requests and follows both public `dev` branches weekly.
+The [packaged harness workflow](.github/workflows/packaged-harness.yml) runs one-file and two-file jobs on Linux using the published Beam image. It checks the controller’s result and terminal event against the harness contract, then compares the files delivered to Web and VS Code. It uses pinned revisions on pull requests and follows the public development branches weekly. On `dev`, the one-file proof comes from the compiled Engine's lemma extraction contract. The harness proves the lifted theorem and the signed-in browser opens the recovered file.
 
 The workflow kills a Web worker before its final job update commits. A fresh process must deliver the complete, independently verified project after the original candidate is withdrawn. A second runner restores the published proof files in an isolated Supabase project and interrupts the database write once. Chromium signs in through the TACC test tenant and opens and copies every verified file from the job page.
 
