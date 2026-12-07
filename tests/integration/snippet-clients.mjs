@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { toBody, fromBody } from "../../site/src/app/lib/form.js";
 import { curlSnippet, pythonSnippet, cliSnippet, KEY_PLACEHOLDER } from "../../site/src/app/lib/snippets.js";
+import { toolResultCases } from "./tool-result-cases.mjs";
 
 const run = promisify(execFile);
 const gateway = new URL(process.env.EUREKA_ENGINE_URL);
@@ -52,7 +53,7 @@ const languages = [
 ];
 let count = 0;
 try {
-    const samples = Object.entries(contract.tools);
+    const samples = toolResultCases(contract);
     // Exercise the native verify-proof command and the Eureka comparator option separately.
     const verify = contract.tools.verify_proof;
     const { use_comparator, ...verifyArgs } = verify.args;
@@ -73,7 +74,7 @@ try {
             assert.deepEqual(effective, value, tool + "." + field);
         }
         for (const [language, generate, command] of languages) {
-            const label = language + " " + tool;
+            const label = language + " " + (sample.name ?? tool);
             const cwd = await mkdtemp(join(root, "example-"));
             const code = generate(origin, tool, body).replace(KEY_PLACEHOLDER, key);
             calls = [];
