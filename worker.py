@@ -991,7 +991,7 @@ def note_event(state: dict, event: dict) -> None:
         agent.update(label=event.get("label") or attempt, role=event.get("role") or "", artifacts=event.get("artifacts"),
                      phase="starting sandbox", since=ts)
     elif kind == "model_start" and agent:
-        agent.update(phase="thinking", since=ts, tool=None, request_number=request_number(event), turns=max(agent["turns"], int(event.get("turn") or 0)))
+        agent.update(phase="thinking", since=ts, tool=None, request_number=request_number(event), stream_try=1, turns=max(agent["turns"], int(event.get("turn") or 0)))
     elif kind in ("model", "compaction_model") and agent:
         for k in USAGE_KEYS:
             agent["usage"][k] += int((event.get("usage") or {}).get(k, 0))
@@ -1026,7 +1026,11 @@ def note_event(state: dict, event: dict) -> None:
             state["tracker"].seed(attempt, saved)
     elif kind == "agent_error" and agent:
         agent.update(phase="error", since=ts)
-    elif kind == "request_retry" and agent:
+    elif kind == "request_start" and agent and agent["phase"] in ("thinking", "retrying"):
+        agent.update(phase="thinking", since=ts)
+        if type(event.get("try")) is int and event["try"] > 0:
+            agent["stream_try"] = event["try"]
+    elif kind == "request_retry" and agent and agent["phase"] != "compacting":
         agent.update(phase="retrying", since=ts)
 
 
@@ -1114,10 +1118,20 @@ def stream_activity(agent: dict) -> dict:
         return {}
     out = {"stream_bytes": size, "stream_turn": agent["turns"]}
     text = []
+    current_try = agent.get("stream_try", 1)
     for line in lines:
         try:
             row = json.loads(line)
-            data = row.get("data") if isinstance(row, dict) else None
+            if not isinstance(row, dict):
+                continue
+            row_try = row.get("try", 1)
+            if type(row_try) is not int or row_try < current_try:
+                continue
+            if row_try > current_try:
+                current_try = row_try
+                text.clear()
+                out.pop("streaming", None)
+            data = row.get("data")
             if isinstance(data, str):
                 data = json.loads(data)
         except ValueError:

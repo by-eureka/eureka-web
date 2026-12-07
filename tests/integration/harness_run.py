@@ -65,11 +65,13 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     turns = 0
     overflowed = False
     summaries = 0
+    abandoned_body = None
+    abandoned_note = "Abandoned partial response."
     progress_note = "Check the goal after the context handoff."
     handoff = "The arithmetic check passed. Continue the proof in the two-file project."
 
     def respond(body):
-        nonlocal turns, overflowed, summaries
+        nonlocal turns, overflowed, summaries, abandoned_body
         server.stream_prefix = []
         server.response_extra = {}
         if body["tool_choice"] == "none":
@@ -89,6 +91,12 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
                 return context_error()
         if overflowed:
             assert summaries == 1 and handoff in json.dumps(body["input"])
+            if abandoned_body is None:
+                abandoned_body = body
+                server.stream_prefix = [{"type": "response.output_text.delta", "delta": abandoned_note}]
+                server.disconnect_once = True
+                return []
+            assert body == abandoned_body
         turns += 1
         if turns == 1:
             commands = ["example : 1 + 1 = 2 := rfl"]
@@ -162,11 +170,19 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         replay = worker.new_trace_state(built["sources"])
         for event in map(json.loads, trace.read_text().splitlines()):
             worker.note_event(replay, event)
-            if event["event"] == "model_start" and event["turn"] == 2 and event["request_number"] > 2:
+            if event["event"] == "request_retry":
+                retrying, = worker.progress_record(replay, None)["agents"]
+                assert retrying["phase"] == "retrying" and "thinking" not in retrying, retrying
+            if event["event"] == "request_start" and event["try"] == 2:
                 preview, = worker.progress_record(replay, None)["agents"]
                 break
         assert preview and preview["stream_turn"] == 2 and preview["streaming"] == "reasoning", preview
         assert preview["thinking"] == progress_note, preview
+        agent = replay["agents"][record["id"]]
+        capture = Path(agent["artifacts"]) / f"stream-{agent['request_number']:04}.jsonl"
+        rows = [json.loads(line) for line in capture.read_text().splitlines()]
+        deltas = [(row["try"], json.loads(row["data"]).get("delta")) for row in rows if row["event"] == "sse"]
+        assert [(n, text) for n, text in deltas if text] == [(1, abandoned_note), (2, progress_note)], deltas
         completed, = [r for r in live["pending"] if r["event"] == "model" and r["turn"] == 2]
         assert completed["data"]["reasoning"] == progress_note, completed
     comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,

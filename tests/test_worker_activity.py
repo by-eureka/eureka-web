@@ -29,6 +29,35 @@ class WorkerActivity(unittest.TestCase):
             print(json.dumps({"try": 1, "data": json.dumps(data)}), file=f)
         return path
 
+    def test_preview_resumes_on_the_new_provider_try_and_waits_for_its_own_text(self):
+        self.event("model_start", turn=1)
+        self.event("request_start")  # Older traces omitted the try number.
+        capture = self.stream(1, {"type": "response.reasoning_text.delta", "delta": "Old answer"})
+        self.assertEqual(self.row()["thinking"], "Old answer")
+        self.event("request_retry", **{"try": 1})
+        self.assertNotIn("thinking", self.row())
+        self.event("request_start", **{"try": 2})
+        self.assertEqual(self.row()["phase"], "thinking")
+        self.assertNotIn("thinking", self.row())  # Capture writer has not recorded try 2 yet.
+        with capture.open("a") as stream:
+            print(json.dumps({"event": "request", "try": 2, "body": {}}), file=stream)
+            print(json.dumps({"try": 2, "data": {"type": "response.output_text.delta", "delta": "New"}}), file=stream)
+        row = self.row()
+        self.assertEqual((row["stream_turn"], row["streaming"], row["thinking"]), (1, "answer", "New"))
+        with capture.open("a") as stream:
+            print(json.dumps({"event": "request", "try": 3}), file=stream)
+        # The capture can also arrive before its corresponding trace notification.
+        self.assertNotIn("thinking", self.row())
+        self.assertNotIn("streaming", self.row())
+        self.event("compaction_start", number=1)
+        self.event("request_retry", **{"try": 1})
+        self.event("request_start", **{"try": 2})
+        self.assertEqual(self.row()["phase"], "compacting")
+        self.assertNotIn("thinking", self.row())
+        self.event("model_start", turn=1, request_number=2)
+        self.stream(2, {"type": "response.output_text.delta", "delta": "After compaction"})
+        self.assertEqual(self.row()["thinking"], "After compaction")
+
     def test_compaction_selects_request_artifacts_without_changing_the_displayed_proof_turn(self):
         self.stream(1, {"type": "response.output_text.delta", "delta": "Previous answer"})
         self.event("model_start", turn=2, request_number=3)

@@ -13,6 +13,14 @@ import worker
 
 
 class HarnessJobContract(unittest.TestCase):
+    def test_retried_provider_capture_displays_only_the_second_answer(self):
+        capture = (HARNESS / "harness/contracts/v1/retried-stream.jsonl").read_bytes()
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "stream-0001.jsonl").write_bytes(capture)
+            activity = worker.stream_activity({"artifacts": root, "request_number": 1, "turns": 1})
+        self.assertEqual(activity, {"stream_turn": 1, "stream_bytes": len(capture),
+                                    "thinking": "Use λ.", "streaming": "answer"})
+
     def test_trace_replays_the_verified_multi_file_patch(self):
         fixture = json.loads((HARNESS / "harness/contracts/v1/patch-trace.json").read_text())
         self.assertEqual(fixture["version"], 1)
