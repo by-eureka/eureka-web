@@ -52,7 +52,7 @@
     let editor = $state.raw(null); // the createEditor handle (not proxied: it holds the CodeMirror view)
     let file = $state(null); // {id, user_id, name, environment, is_public, content} when a saved file is open
     let fileName = $state("Untitled.lean");
-    let loadingFile = $state(false);
+    let loadingFile = $state(null); // selection number of the pending direct file read
     const owned = $derived(!file || (auth.session && file.user_id === auth.session.user.id));
     const fileRoles = new SvelteMap();
     const mayWrite = (p) => p?.role === "owner" || p?.role === "editor";
@@ -93,6 +93,9 @@
     let selection = 0, openingFile = null;
     let disposed = false;
     onDestroy(() => { disposed = true; });
+    function isCurrentSelection(ticket, user) {
+        return !disposed && selection === ticket && auth.session?.user?.id === user;
+    }
     function activate(key) {
         selection++; openingFile = null;
         const t = tabs.find((x) => x.key === key);
@@ -234,14 +237,14 @@
     }
     async function loadProjectFromQuery(id) {
         // A direct ?project= link: current project, before the explorer has loaded.
-        const ticket = selection;
+        const ticket = selection, user = auth.session?.user?.id;
         try {
             const [p, files, snap, members] = await Promise.all([getProject(id), projectFiles(id), latestSnapshot(id).catch(() => null), listMembers(id).catch(() => [])]);
-            if (!p || disposed || (ticket !== selection && currentProject?.id !== id)) return null;
+            if (!p || !isCurrentSelection(ticket, user)) return null;
             currentProject = { id: p.id, name: p.name, user_id: p.user_id, environment: p.environment, role: roleOf(p, members), files, summary: snap?.summary ?? null, repo: !!p.repo_ready, head: p.head, github: p.github, auto_accept: p.auto_accept };
             if (p.environment && environments.some((e) => e.name === p.environment)) prefs.environment = p.environment;
             return currentProject;
-        } catch (error) { toast(error.message || String(error), { tone: "rose" }); return null; }
+        } catch (error) { if (isCurrentSelection(ticket, user)) toast(error.message || String(error), { tone: "rose" }); return null; }
     }
     async function analyzeFromExplorer(p) {
         try {
@@ -721,9 +724,12 @@
     }
 
     async function openFile(id, { projectHint = null } = {}) {
-        loadingFile = true;
+        const ticket = ++selection, user = auth.session?.user?.id;
+        openingFile = null;
+        loadingFile = ticket;
         try {
             const f = await getFile(id);
+            if (!isCurrentSelection(ticket, user)) return;
             if (!f) { toast("That file does not exist or is private.", { tone: "rose" }); navigate(href("workbench"), { replace: true }); return; }
             const m = /^#L(\d+)/.exec(location.hash);
             const line = m ? Number(m[1]) : null;
@@ -733,11 +739,19 @@
                     const [projects, memberships] = await Promise.all([fileProjects(id), myMemberships()]);
                     roles = projects.map((p) => ({ ...p, role: p.user_id === auth.session.user.id ? "owner" : memberships.get(p.id) ?? null }));
                 } catch { /* not shared with me */ }
+                if (!isCurrentSelection(ticket, user)) return;
             }
             fileRoles.set(id, roles);
             // A file inside one of my projects makes that the current project (the Explorer expands it).
             const pid = projectHint ?? roles.find((p) => p.role)?.id ?? null;
-            if (pid && currentProject?.id !== pid) { const known = explorerData.projects.find((p) => p.id === pid); if (known) currentProject = known; else await loadProjectFromQuery(pid); }
+            if (pid && currentProject?.id !== pid) {
+                const known = explorerData.projects.find((p) => p.id === pid);
+                if (known) currentProject = known;
+                else {
+                    await loadProjectFromQuery(pid);
+                    if (!isCurrentSelection(ticket, user)) return;
+                }
+            }
             if (auth.session) openTab(f, { line, project: currentProject?.files.some((x) => x.id === f.id) ? currentProject : null });
             else {
                 // Anonymous: the single document.
@@ -748,10 +762,11 @@
                 if (line) pendingLine = line;
             }
             if (f.environment && !currentProject && environments.some((e) => e.name === f.environment)) prefs.environment = f.environment;
+            return true;
         } catch (error) {
-            toast(error.message || String(error), { tone: "rose" });
+            if (isCurrentSelection(ticket, user)) toast(error.message || String(error), { tone: "rose" });
         } finally {
-            loadingFile = false;
+            if (loadingFile === ticket) loadingFile = null;
         }
     }
 
@@ -924,17 +939,17 @@
         const current = () => !disposed && auth.session?.user?.id === user;
         try {
             const original = readSaved ? await getFile(source.id) : source;
-            if (!current()) return;
+            if (!isCurrentSelection(ticket, user)) return;
             if (!original) throw new Error("That file does not exist or is private.");
             const copy = await forkFile(original);
-            if (!current()) return;
+            if (!isCurrentSelection(ticket, user)) return;
             const focus = ticket === selection;
             explorer?.refresh();
             if (readSaved || !focus) openTab(copy, { activate: focus });
             else navigate(href("file", { id: copy.id }));
             toast("Forked to your files", { tone: "emerald" });
         } catch (error) {
-            if (current()) toast(error.message, { tone: "rose" });
+            if (isCurrentSelection(ticket, user)) toast(error.message, { tone: "rose" });
         }
     }
     async function copyShare() {
@@ -1089,7 +1104,10 @@
         if (sharedReq?.tool && tools?.[sharedReq.tool]) { const { tool: name, ...body } = sharedReq; if (loadRequest(name, body)) return; }
         const draft = loadDraft();
         if (draft && typeof draft.text === "string" && draft.text.trim()) {
-            if (draft.fileId && auth.session) { await openFile(draft.fileId); if (file && draft.text !== file.content) setText(draft.text); return; }
+            if (draft.fileId && auth.session) {
+                if (await openFile(draft.fileId) && file?.id === draft.fileId && draft.text !== file.content) setText(draft.text);
+                return;
+            }
             setText(draft.text);
             fileName = draft.name || "Untitled.lean";
             return;
@@ -1113,10 +1131,12 @@
         const id = route.params.id;
         untrack(() => {
             if (!initialised) return;
-            if (id && id !== file?.id) {
+            if (id && (id !== file?.id || loadingFile)) {
                 const open = tabs.find((t) => t.file?.id === id);
                 if (open) { activate(open.key); const m = /^#L(\d+)/.exec(location.hash); if (m) pendingLine = Number(m[1]); }
                 else openFile(id, { projectHint: queryProject() ?? null });
+            } else if (!id && loadingFile) {
+                selection++;
             }
         });
     });

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { page } from "vitest/browser";
 import { mount, tick, unmount } from "svelte";
+import { writable, fromStore } from "svelte/store";
 import Workbench from "../src/app/routes/Workbench.svelte";
 import { auth, catalog, prefs, sessionRuns, toasts } from "../src/app/lib/stores.svelte.js";
 import { createProjectFile, getProject, projectFiles, latestSnapshot } from "../src/app/data/projects.js";
@@ -638,6 +639,78 @@ test("renaming a file keeps a sharing change confirmed during the rename", async
     await page.getByRole("button", { name: "File", exact: true }).click();
     await expect.element(page.getByRole("menuitem", { name: "Make private" })).toBeEnabled();
     expect(editorText()).toBe(helper);
+});
+
+test.each(["file", "memberships", "project", "read error"])("opening a new tab during a direct file %s lookup keeps its draft selected", async stage => {
+    await unmount(workbench);
+    const linked = { id: "linked", name: "Linked.lean", content: main, user_id: "tester" };
+    const read = Promise.withResolvers();
+    const projects = [{ id: project.id, user_id: project.user_id }];
+    getFile.mockResolvedValue(linked);
+    fileProjects.mockResolvedValue(projects);
+    myMemberships.mockResolvedValue(new Map());
+    const lookup = stage === "memberships" ? fileProjects : stage === "project" ? getProject : getFile;
+    lookup.mockClear().mockReturnValueOnce(read.promise);
+    history.replaceState(null, "", "/app/files/linked#L2");
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "file", params: { id: linked.id } } } });
+    await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+    await fileAction("New");
+    const draft = "example : True := trivial";
+    await sourceEditor().fill(draft);
+    if (stage === "read error") read.reject(new Error("Earlier file read failed"));
+    else read.resolve(stage === "memberships" ? projects : stage === "project" ? project : linked);
+    await expect.element(page.getByText("loading…", { exact: true })).not.toBeInTheDocument();
+    expect(editorText()).toBe(draft);
+    expect(page.getByRole("tab", { name: linked.name, exact: true }).elements()).toHaveLength(0);
+    expect(toasts.list.some(t => t.message === "Earlier file read failed")).toBe(false);
+});
+
+test("returning to the open file while another link loads keeps its edit and revision", async () => {
+    await unmount(workbench);
+    const route = fromStore(writable({ name: "file", params: { id: files[0].id } }));
+    getFile.mockResolvedValueOnce(files[0]);
+    fileProjects.mockResolvedValue([]); myMemberships.mockResolvedValue(new Map());
+    workbench = mount(Workbench, { target: document.body, props: { get route() { return route.current; } } });
+    await expect.element(sourceEditor()).toHaveTextContent(helper);
+    const edited = helper + "\n-- keep this draft";
+    await sourceEditor().fill(edited);
+    const late = Promise.withResolvers();
+    getFile.mockReturnValueOnce(late.promise);
+    route.current = { name: "file", params: { id: files[1].id } };
+    await expect.element(page.getByText("loading…", { exact: true })).toBeVisible();
+    route.current = { name: "file", params: { id: files[0].id } };
+    await tick();
+    late.resolve(files[1]);
+    await expect.element(page.getByText("loading…", { exact: true })).not.toBeInTheDocument();
+    expect(editorText()).toBe(edited);
+    saveFile.mockResolvedValueOnce({ ...files[0], content: edited });
+    await saveCurrent();
+    expect(saveFile.mock.calls[0]).toEqual([files[0].id, { content: edited, environment: project.environment, base: "opened" }, helper]);
+});
+
+test("a late legacy draft cannot replace the text of the Git file opened meanwhile", async () => {
+    await unmount(workbench);
+    history.replaceState(null, "", "/app/");
+    const stale = "theorem old_draft : True := trivial";
+    localStorage.setItem("wb.draft", JSON.stringify({ fileId: "old", text: stale }));
+    try {
+        const late = Promise.withResolvers();
+        getFile.mockReturnValueOnce(late.promise);
+        loadExplorer.mockResolvedValue({ projects: [{ ...project, files }], files: [] });
+        workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+        await vi.waitFor(() => expect(getFile).toHaveBeenCalledWith("old"));
+        shortcut(sourceEditor().element(), "p", { ctrlKey: true });
+        const picker = page.getByRole("dialog", { name: "Open a project file" });
+        await picker.getByRole("textbox").fill("Main");
+        await picker.getByRole("option").getByRole("button").click();
+        await expect.poll(editorText).toBe(main);
+        late.resolve({ id: "old", name: "Old.lean", content: "", user_id: "tester" });
+        await expect.element(page.getByText("loading…", { exact: true })).not.toBeInTheDocument();
+        expect(editorText()).toBe(main);
+        expect(page.getByRole("tab", { name: "Old.lean" }).elements()).toHaveLength(0);
+    } finally {
+        localStorage.removeItem("wb.draft");
+    }
 });
 
 test.each(["viewer", "editor"])("an unrelated open project leaves a shared file's %s role intact", async role => {

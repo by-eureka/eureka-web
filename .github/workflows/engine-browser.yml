@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: 38a4c8ae74c70658d2c132e66c8743418099311b
+          ref: a9f15d32924e00c22a3795a9f4f284a35c7c9b1c
           path: engine
           persist-credentials: false
       - uses: ./web/.github/actions/engine-browser
