@@ -35,5 +35,11 @@
     "@lezer/highlight": "^1.2.5",
     "@supabase/supabase-js": "^2.118.0",
     "katex": "^0.19.1"
+  },
+  "overrides": {
+    "test-exclude": {
+      "minimatch": "^11.0.10",
+      "glob": "^15.0.2"
+    }
   }
 }
