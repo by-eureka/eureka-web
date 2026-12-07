@@ -665,6 +665,23 @@ test.each(["file", "memberships", "project", "read error"])("opening a new tab d
     expect(toasts.list.some(t => t.message === "Earlier file read failed")).toBe(false);
 });
 
+test("the initial project read sets the environment when Explorer opens its first file sooner", async () => {
+    await unmount(workbench);
+    history.replaceState(null, "", "/app/?project=" + project.id);
+    prefs.explorer = true;
+    prefs.environment = "other-toolchain";
+    catalog.environments = [...catalog.environments, { name: prefs.environment }];
+    const details = Promise.withResolvers(), tree = Promise.withResolvers();
+    getProject.mockClear().mockReturnValueOnce(details.promise);
+    loadExplorer.mockReturnValueOnce(tree.promise);
+    workbench = mount(Workbench, { target: document.body, props: { route: { name: "workbench", params: {} } } });
+    await vi.waitFor(() => expect(getProject).toHaveBeenCalledWith(project.id));
+    tree.resolve({ projects: [{ ...project, files }], files: [] });
+    await expect.element(page.getByRole("tab", { name: "Helper.lean", exact: true })).toHaveAttribute("aria-selected", "true");
+    details.resolve(project);
+    await vi.waitFor(() => expect(prefs.environment).toBe(project.environment));
+});
+
 test("returning to the open file while another link loads keeps its edit and revision", async () => {
     await unmount(workbench);
     const route = fromStore(writable({ name: "file", params: { id: files[0].id } }));

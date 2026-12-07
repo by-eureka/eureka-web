@@ -240,7 +240,9 @@
         const ticket = selection, user = auth.session?.user?.id;
         try {
             const [p, files, snap, members] = await Promise.all([getProject(id), projectFiles(id), latestSnapshot(id).catch(() => null), listMembers(id).catch(() => [])]);
-            if (!p || !isCurrentSelection(ticket, user)) return null;
+            if (!p || disposed || auth.session?.user?.id !== user) return null;
+            // Explorer can open the project's first tab before the project settings arrive.
+            if (ticket !== selection && currentProject?.id !== id) return null;
             currentProject = { id: p.id, name: p.name, user_id: p.user_id, environment: p.environment, role: roleOf(p, members), files, summary: snap?.summary ?? null, repo: !!p.repo_ready, head: p.head, github: p.github, auto_accept: p.auto_accept };
             if (p.environment && environments.some((e) => e.name === p.environment)) prefs.environment = p.environment;
             return currentProject;
