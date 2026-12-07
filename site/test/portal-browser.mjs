@@ -69,8 +69,7 @@ try {
             allowed.add(url);
         }
     }
-    await context.route("**/*", route =>
-        allowed.has(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+    await context.route(url => !allowed.has(url.origin), route => route.abort());
     if (paired) {
         await checkToolExamples(origin);
         if (!signedIn) {

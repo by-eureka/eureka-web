@@ -9,7 +9,7 @@ export async function newVisitorContext(page, origin) {
     try {
         await context.addCookies([{ name: "eureka_test_account", value: "visitor",
             domain: new URL(tenant).hostname, path: "/v3/oauth2/authorize" }]);
-        await context.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+        await context.route(url => !allowed.includes(url.origin), route => route.abort());
         return context;
     } catch (error) {
         await context.close();

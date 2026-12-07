@@ -128,10 +128,16 @@ export async function submitBrowserProject(page, origin, { fromGit = false } = {
     await page.getByText(/Queued\. You can leave/).waitFor();
     const entry = page.getByRole("listitem").filter({ has: page.getByRole("button", { name, exact: true }) });
     await entry.getByText("Queued", { exact: true }).waitFor();
-    const savedList = page.waitForResponse(r => new URL(r.url()).pathname === "/rest/v1/jobs"
-        && r.request().method() === "GET" && r.ok());
-    await page.reload();
-    const rows = await (await savedList).json();
+    // A poll from the outgoing document can finish during reload. Chromium discards
+    // its body. Read the job list requested by the new document after navigation.
+    const savedList = page.waitForEvent("framenavigated", frame => frame === page.mainFrame())
+        .then(() => page.waitForRequest(r => new URL(r.url()).pathname === "/rest/v1/jobs" && r.method() === "GET"))
+        .then(async request => {
+            const response = await request.response();
+            assert.ok(response?.ok(), "The reloaded job list should be available");
+            return response.json();
+        });
+    const [rows] = await Promise.all([savedList, page.reload()]);
     const matches = rows.filter(row => row.theorems?.includes(name));
     assert.equal(matches.length, 1);
     const { id, spec_files } = matches[0];

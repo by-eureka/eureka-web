@@ -51,7 +51,7 @@ const root = await mkdtemp(join(tmpdir(), "eureka-snippets-"));
 const languages = [
     ["curl", curlSnippet, "sh"], ["python", pythonSnippet, "python"], ["cli", cliSnippet, "sh"],
 ];
-let count = 0;
+let count = 0, checkedSources = 0;
 try {
     const samples = toolResultCases(contract);
     // Exercise the native verify-proof command and the Eureka comparator option separately.
@@ -78,8 +78,9 @@ try {
             const cwd = await mkdtemp(join(root, "example-"));
             const code = generate(origin, tool, body).replace(KEY_PLACEHOLDER, key);
             calls = [];
-            const { stdout } = await run(command, ["-c", code], { cwd, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
-                env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PYTHONUTF8: "1" } });
+            const options = { cwd, timeout: 45000, maxBuffer: 4 * 1024 * 1024,
+                env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd, PYTHONUTF8: "1" } };
+            const { stdout } = await run(command, ["-c", code], options);
             assert.ok(stdout.trim(), label + " shows a result");
             assert.equal(calls.length, 1, label);
             const [call] = calls;
@@ -110,12 +111,26 @@ try {
             else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);
             if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, label);
+            if (language === "cli" && sample.consumer) {
+                const source = sample.document
+                    ? await readFile(join(cwd, spec.cli_output.output_dir_default, sample.document + ".lean"), "utf8")
+                    : stdout;
+                const checkArgs = { content: source + "\n" + sample.consumer, environment, timeout_seconds: 30 };
+                const checkCode = cliSnippet(origin, "check", checkArgs, key);
+                const checked = JSON.parse((await run("sh", ["-c", checkCode], options)).stdout);
+                assert.equal(checked.okay, true, label + " consumer proof");
+                assert.equal(checked.info.environment, environment, label);
+                assert.deepEqual(checked.lean_messages.errors, [], label);
+                assert.deepEqual(checked.failed_declarations, sample.unfinished ?? [], label);
+                checkedSources++;
+            }
             const entries = await readdir(cwd);
             assert.ok(!entries.some(name => name.endsWith(".lean")), label + " leaves no input files in the current directory");
             count++;
         }
     }
-    console.log("Passed " + count + " generated examples against " + Object.keys(catalog).length + " compiled Engine tools");
+    console.log("Passed " + count + " generated examples against " + Object.keys(catalog).length +
+        " compiled Engine tools and checked " + checkedSources + " returned sources with the CLI");
 } finally {
     proxy.closeAllConnections();
     await new Promise(resolve => proxy.close(resolve));
