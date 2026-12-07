@@ -91,6 +91,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         }
     }
     await checkSavedDiagnostic(page, origin, environment);
+    await checkQuantifiedDisproof(page, origin, environment);
     console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
 }
 
@@ -157,6 +158,13 @@ async function checkSavedDiagnostic(page, origin, environment) {
     const entry = scope => scope.getByRole("listitem").filter({ has: page.getByText(message, { exact: true }) });
     await entry(page).getByRole("button", { name: location, exact: true }).waitFor();
 
+    const response = await openSavedResponse(page, origin, result.info.request_id);
+    await entry(response).getByText(location, { exact: true }).waitFor();
+    assert.equal(await response.getByRole("button", { name: location, exact: true }).count(), 0);
+    console.log("Passed editor and saved run readback of the same line in a failed Lean proof");
+}
+
+async function openSavedResponse(page, origin, requestId) {
     // Gateway history writes asynchronously. Read it through the signed-in Runs page.
     const deadline = Date.now() + 15000;
     let row;
@@ -167,12 +175,39 @@ async function checkSavedDiagnostic(page, origin, environment) {
                 && response.request().method() === "GET" && response.ok();
         }).then(response => response.json());
         const [rows] = await Promise.all([history, page.goto(origin + "/app/runs")]);
-        row = rows.find(r => r.request_id === result.info.request_id);
+        row = rows.find(r => r.request_id === requestId);
     } while (!row && Date.now() < deadline);
-    assert.ok(row, "The failed proof is present in signed-in history");
+    assert.ok(row, "Missing signed-in history for request " + requestId);
     await page.locator('a[href="/app/runs/' + row.id + '"]').click();
-    const response = page.getByRole("region", { name: "Response" });
-    await entry(response).getByText(location, { exact: true }).waitFor();
-    assert.equal(await response.getByRole("button", { name: location, exact: true }).count(), 0);
-    console.log("Passed editor and saved run readback of the same line in a failed Lean proof");
+    return page.getByRole("region", { name: "Response" });
+}
+
+async function checkQuantifiedDisproof(page, origin, environment) {
+    const formal = "def answer : Nat := sorry\ntheorem claim : answer < answer := sorry";
+    const content = "theorem claim : ∀ n : Nat, ¬ n < n := Nat.lt_irrefl";
+    const share = encodeShare("verify_proof", { formal_statement: formal, content, environment, verify_negation: true });
+    await page.goto(origin + "/app/" + share.replace("#", "?"));
+    const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + "/api/v1/verify_proof" && r.request().method() === "POST"),
+        page.getByRole("button", { name: "Run verify_proof", exact: true }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const result = await response.json();
+    assert.deepEqual(result.lean_messages.errors, []);
+    assert.equal(result.okay, false);
+    assert.deepEqual(result.failed_declarations, ["answer", "claim"]);
+    assert.equal(result.negation.okay, true);
+    assert.deepEqual(result.negation.failed_declarations, []);
+    assert.deepEqual(result.negation.tool_messages.errors, []);
+
+    async function checkVerdicts(scope) {
+        await scope.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) })
+            .filter({ hasText: "okay: false" }).waitFor();
+        await scope.getByRole("heading", { name: "Negation content proves the negation", exact: true }).waitFor();
+        const failed = scope.getByRole("heading", { name: "Failed declarations", exact: true }).locator("..").getByRole("listitem");
+        assert.deepEqual(await failed.allTextContents(), ["answer", "claim"]);
+    }
+    await checkVerdicts(page);
+    const saved = await openSavedResponse(page, origin, result.info.request_id);
+    await checkVerdicts(saved);
 }
