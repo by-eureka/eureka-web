@@ -64,7 +64,14 @@ let fullInflight = null;
 export function loadFullCatalog() {
     if (catalog.full) return Promise.resolve(catalog.full);
     if (fullInflight) return fullInflight;
-    fullInflight = getJSON("/v1/catalog").then((list) => { catalog.full = Array.isArray(list) ? list : []; return catalog.full; }).catch(() => (catalog.full = [])).finally(() => (fullInflight = null));
+    fullInflight = getJSON("/v1/catalog")
+        .then((list) => {
+            if (!Array.isArray(list)) return [];
+            catalog.full = list;
+            return catalog.full;
+        })
+        .catch(() => [])
+        .finally(() => (fullInflight = null));
     return fullInflight;
 }
 // The catalog entry for an environment name, from the available list or the full catalog.
