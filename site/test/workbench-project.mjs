@@ -716,7 +716,7 @@ async function checkSavedFileProject(page, origin, database, headers, records, g
     assert.equal((await versions.json())[0].content, newFile.content);
     console.log("Passed concurrent appends, ordered replacement, rollback, Git copy retries and initial versions for saved-file projects");
     await checkSharedQuickOpen(page, origin, api, headers, id, newFile);
-
+    await checkDelayedFileLink(page, origin, gitProject, newFile.id);
 }
 
 async function checkSharedQuickOpen(page, origin, api, headers, first, file) {
@@ -746,4 +746,62 @@ async function checkSharedQuickOpen(page, origin, api, headers, first, file) {
         assert.equal((await page.getByRole("textbox", { name: "Lean source" }).locator(".cm-line").allTextContents()).join("\n"), file.content);
     }
     console.log("Passed keyboard file search and tab return for a saved file attached to two projects");
+}
+
+async function checkDelayedFileLink(page, origin, project, linkedId) {
+    const isLinked = url => url.pathname === "/rest/v1/engine_files" && url.searchParams.get("id") === "eq." + linkedId;
+    const requested = Promise.withResolvers(), release = Promise.withResolvers();
+    const hold = async route => {
+        const response = await route.fetch();
+        requested.resolve(response.status());
+        await release.promise;
+        await route.fulfill({ response });
+    };
+    await page.route(isLinked, hold);
+    const path = "FromExplorer.lean", repoPath = "/repo/" + project;
+    const draft = "#check Nat\nexample : Nat := 7";
+    const editor = page.getByRole("textbox", { name: "Lean source" });
+    let base;
+    try {
+        await page.goto(origin + "/app/files/" + linkedId, { waitUntil: "domcontentloaded" });
+        assert.equal(await requested.promise, 200);
+        await page.keyboard.press("Control+p");
+        const picker = page.getByRole("dialog", { name: "Open a project file" });
+        await picker.getByRole("textbox").fill(path);
+        const opened = page.waitForResponse(r => {
+            const url = new URL(r.url());
+            return url.pathname === repoPath + "/file" && url.searchParams.get("path") === path;
+        });
+        await picker.getByRole("option").filter({ has: page.getByText("Proof pair", { exact: true }) }).getByRole("button").click();
+        const response = await opened;
+        assert.equal(response.status(), 200);
+        ({ head: base } = await response.json());
+        assert.match(base, /^[a-f0-9]{40}$/);
+        await page.getByRole("tab", { name: path, exact: true, selected: true }).waitFor();
+        await editor.fill(draft);
+        const late = page.waitForResponse(r => isLinked(new URL(r.url())));
+        release.resolve();
+        await (await late).finished();
+        await page.getByText("loading…", { exact: true }).waitFor({ state: "hidden" });
+        assert.equal(new URL(page.url()).searchParams.get("project"), project);
+        assert.equal(await editor.innerText(), draft);
+    } finally {
+        release.resolve();
+        await page.unroute(isLinked, hold);
+    }
+    const save = page.waitForResponse(r => new URL(r.url()).pathname === repoPath + "/commit" && r.request().method() === "POST");
+    await page.getByRole("button", { name: "File", exact: true }).click();
+    await page.getByRole("menuitem", { name: /^Save ⌘S$/ }).click();
+    const response = await save;
+    assert.equal(response.status(), 200);
+    const payload = response.request().postDataJSON();
+    assert.equal(payload.base, base);
+    assert.deepEqual(payload.changes, [{ path, content: draft }]);
+    const { head } = await response.json();
+    const snapshot = await reloadProjectFiles(page, repoPath);
+    assert.equal(snapshot.head, head);
+    assert.equal(snapshot.files.find(f => f.path === path)?.content, draft);
+    await page.getByRole("tab", { name: path, exact: true, selected: true }).waitFor();
+    assert.equal((await editor.locator(".cm-line").allTextContents()).join("\n"), draft);
+    console.log("Passed a delayed file link, switching to a Git draft, saving against its revision and reopening it");
 }

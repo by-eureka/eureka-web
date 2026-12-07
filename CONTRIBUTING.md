@@ -49,7 +49,7 @@ From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eure
 Chromium signs in through the Tapis callback and checks two workflows.
 
 - **Submit a proof.** The workbench submits a complete proof, a placeholder, a changed theorem and a proof with a long Unicode comment. It repeats the complete proof while Comparator is unavailable and checks that the gateway attempts it again. The browser checks every verdict, finds each submission in the exported history, and opens the truncated run.
-- **Edit a Git project.** The workbench saves a file that imports a second module, leaves that module edited, and checks both files against Lean with a valid draft and a broken one. It delays one Git reply while switching tabs, saves the next file, and reloads both committed sources.
+- **Edit a Git project.** The workbench saves a file that imports a second module, leaves that module edited, and checks both files against Lean with a valid draft and a broken one. It delays a Git save while switching tabs and reloads both committed sources. A separate case delays a saved-file link while the user edits another file. It checks the subsequent Git commit’s path, contents and base revision, then reloads the editor.
 
 The project Git service, Supabase Auth, Postgres, PostgREST, the gateway and Lean run locally. A fixture supplies the external TACC tenant. The build uses the temporary project's `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY`. The test removes its project and volumes at the end.
 
