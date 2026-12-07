@@ -121,7 +121,7 @@ async function checkPersonalFileSharing(page, origin) {
             if (visible) {
                 const anonymous = await page.context().browser().newContext({ serviceWorkers: "block" });
                 try {
-                    await anonymous.route("**/*", route => allowed.includes(new URL(route.request().url()).origin) ? route.continue() : route.abort());
+                    await anonymous.route(url => !allowed.includes(url.origin), route => route.abort());
                     const signedOut = await anonymous.newPage();
                     await signedOut.goto(link);
                     await signedOut.getByRole("heading", { name: "Sign in to use Eureka", exact: true }).waitFor();
