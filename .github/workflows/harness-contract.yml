@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '92b2feced66611b68fd2317841158bf8f394098f' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || 'f5e5fe80ad7d7f6194a1ec028ef2918e6970fb08' }}
           path: controller
           persist-credentials: false
       - run: git -C controller rev-parse HEAD

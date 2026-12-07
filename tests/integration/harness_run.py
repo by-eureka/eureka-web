@@ -50,7 +50,7 @@ def export_recovery(base, recheck, destination, job, expected):
         {"path": name, "content": content} for name, content in expected.items()]}))
 
 
-def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export, *, compact=False):
+def check_run(controller, extension, base, server, job, expected, verdict, web_status, contract, export, *, compact=False, patch=None):
     from lifecycle import call, context_error, message
 
     job_id = base.parent.name
@@ -98,8 +98,11 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert turns == 2, f"{workflow} unexpectedly requested turn {turns}"
         if workflow == "review":
             return [call("finish_report", {"note": NOTE})]
-        edits = [call("write_file", {"path": p, "content": content})
-                 for p, content in expected.items() if content != built["sources"][p]]
+        if patch:
+            edits = [call("apply_patch", {"patch": patch})]
+        else:
+            edits = [call("write_file", {"path": p, "content": content})
+                     for p, content in expected.items() if content != built["sources"][p]]
         if workflow == "autoprove":
             edits.append(call("submit", {}))
         if compact:
@@ -168,6 +171,14 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert completed["data"]["reasoning"] == progress_note, completed
     comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,
                   "probes": [e for e in live["pending"] if e["event"] == "tool" and e["data"].get("name") == "lean_check"]}
+    if patch:
+        edits = [e for e in live["pending"] if e["event"] in ("tool_start", "tool") and e["data"].get("name") == "apply_patch"]
+        assert [e["event"] for e in edits] == ["tool_start", "tool"], edits
+        assert edits[1]["data"]["error"] is False
+        assert {f["path"]: f["content"] for f in edits[1]["data"]["changed"]} == expected
+        for e in edits:
+            assert e["data"]["summary"] == {"paths": list(expected), "added": 2, "removed": 2}, e
+        comparison["patchEvents"] = edits
     subprocess.run(["node", WEB / "tests/integration/harness_reader.cjs", extension, run, record["id"], verdict],
                    input=json.dumps(comparison), text=True, check=True)
     if len(expected) > 1 and verdict == "verified":
@@ -233,10 +244,14 @@ def main():
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
             project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary,
-                       "files": [{"path": helper, "content": basic}, {"path": primary, "content": original}]}}
+                       "files": [{"path": helper, "content": basic.replace("rfl", "by sorry")}, {"path": primary, "content": original}]}}
+            patch = "\r\n".join(["*** Begin Patch", "*** Update File: " + primary, "@@",
+                                 "-theorem demo : (2 : Nat) = 2 := by sorry", "+theorem demo : (2 : Nat) = 2 := two_is_two",
+                                 "*** Update File: " + helper, "@@", "-" + basic.strip().replace("rfl", "by sorry"),
+                                 "+" + basic.strip(), "*** End Patch"])
             check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
                       {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified",
-                      contract, args.export_recovery, compact=True)
+                      contract, args.export_recovery, compact=True, patch=patch)
         finally:
             server.shutdown()
             thread.join()

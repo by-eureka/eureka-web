@@ -9,9 +9,27 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import harness_jobs as jobs
+import worker
 
 
 class HarnessJobContract(unittest.TestCase):
+    def test_trace_replays_the_verified_multi_file_patch(self):
+        fixture = json.loads((HARNESS / "harness/contracts/v1/patch-trace.json").read_text())
+        self.assertEqual(fixture["version"], 1)
+        tool = {"attempt": "lead", "ts_ms": 1000, "name": "apply_patch", "arguments": json.dumps(fixture["arguments"])}
+        events = [dict(tool, event="tool_start"), dict(tool, event="tool", error=True),
+                  dict(tool, event="tool", error=False)]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "trace.jsonl"
+            path.write_text("".join(json.dumps(e) + "\n" for e in events))
+            state = worker.read_trace(path, worker.new_trace_state(fixture["before"]))
+        started, failed, applied = [row["data"] for row in state["pending"]]
+        for row in (started, failed, applied):
+            self.assertEqual(row["summary"], fixture["summary"])
+        for row in (started, failed):
+            self.assertNotIn("changed", row)
+        self.assertEqual({f["path"]: f["content"] for f in applied["changed"]}, fixture["after"])
+
     def test_browser_project_inputs_build_the_pinned_harness_template(self):
         fixture = json.loads(Path(__file__).with_name("proof-input.json").read_text())
         self.assertEqual(fixture["limits"], {"file": jobs.MAX_FILE, "project": jobs.MAX_PROJECT,
