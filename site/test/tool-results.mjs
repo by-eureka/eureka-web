@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { encodeShare } from "../src/app/lib/form.js";
+import { lineOffset } from "../src/app/lib/messages.js";
 import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
 
 export async function checkToolResults(page, origin, environment, contractPath) {
@@ -9,6 +10,15 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     const catalog = await (await page.request.get(origin + "/v1/tools")).json();
     assert.deepEqual(Object.keys(contract.tools).sort(), Object.keys(catalog).sort());
     const cases = toolResultCases(contract);
+    cases.push(["extract_theorems", {
+        name: "extraction without local dependencies",
+        args: { content: "import Init\nnamespace Standalone\ntheorem truth : True := trivial\nend Standalone\n" },
+        expected: { documents: { "Standalone.truth": {
+            line_pos: 3, end_line_pos: 3, local_type_dependencies: [], local_value_dependencies: [],
+        } } },
+        document: "Standalone.truth",
+        consumer: "example : True := Standalone.truth",
+    }]);
     for (const [tool, sample] of cases) {
         const args = { ...sample.args, environment, timeout_seconds: 30 };
         if (!args.documents) args.content ??= contract.source;
@@ -53,13 +63,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             }
         }
         if (result.documents) {
-            const doc = result.documents["Demo.answer"];
-            const item = page.getByRole("listitem").filter({ has: page.getByText("Demo.answer", { exact: true }) });
-            await item.getByText(doc.signature, { exact: true }).waitFor();
-            await item.getByRole("button", { name: "lines 5–7", exact: true }).click();
-            await item.getByText("Content and dependencies", { exact: true }).click();
-            const values = item.getByText("local_value", { exact: true }).locator("xpath=following-sibling::dd[1]");
-            assert.equal(await values.innerText(), doc.local_value_dependencies.join(", "));
+            await checkExtractedDocument(page, args, result, sample);
         }
         if (result.proof_states) {
             const states = page.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
@@ -127,6 +131,36 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         if (sample.tool === "verify_proof" && sample.negation) await checkDisproofResult(page, origin, environment, sample);
     }
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function checkExtractedDocument(page, args, result, sample) {
+    const name = sample.document ?? Object.keys(sample.expected?.documents ?? result.documents)[0];
+    const doc = result.documents[name];
+    assert.ok(doc, "Expected an extracted document for " + name);
+    const item = page.getByRole("listitem").filter({ has: page.getByText(name, { exact: true }) });
+    if (doc.signature) await item.getByText(doc.signature, { exact: true }).waitFor();
+    const offset = lineOffset(args.content, result.content);
+    const start = doc.line_pos - offset;
+    const end = (doc.end_line_pos ?? doc.line_pos) - offset;
+    const lines = start === end ? `line ${start}` : `lines ${start}–${end}`;
+    await item.getByRole("button", { name: lines, exact: true }).click();
+
+    const dependencies = Object.entries(doc).filter(([key]) => key.endsWith("_dependencies"));
+    const expected = sample.expected?.documents?.[name] ?? {};
+    for (const [key, values] of dependencies) {
+        if (key in expected) assert.deepEqual(values, expected[key], name + " " + key);
+    }
+    const groups = dependencies.filter(([, values]) => values.length)
+        .map(([key, values]) => [key.replace(/_dependencies$/, ""), values.join(", ")]);
+    const details = item.getByText("Content and dependencies", { exact: true });
+    if (doc.content || groups.length) await details.click();
+    else assert.equal(await details.count(), 0, name + " dependency details");
+    assert.deepEqual((await item.locator("dt").allTextContents()).sort(),
+                     groups.map(([label]) => label).sort(), name + " dependency groups");
+    for (const [label, value] of groups) {
+        const values = item.getByText(label, { exact: true }).locator("xpath=following-sibling::dd[1]");
+        assert.equal(await values.innerText(), value, name + " " + label);
+    }
 }
 
 async function checkReturnedSource(page, origin, block, source, consumer, environment, unfinished) {
