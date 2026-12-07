@@ -303,7 +303,7 @@ class Patches(unittest.TestCase):
 
     def test_update_several_files(self):
         patch = ("*** Begin Patch\n*** Update File: A.lean\n@@\n theorem a : True := by\n-  sorry\n+  trivial\n"
-                 "*** Update File: B.lean\n@@ theorem b\n-  sorry\n+  exact a\n*** End Patch")
+                 "*** Update File: B.lean\n@@ theorem b : True := by\n-  sorry\n+  exact a\n*** End Patch")
         changed = hj.apply_patch(self.FILES, patch)
         self.assertEqual(changed, {"A.lean": "theorem a : True := by\n  trivial\n", "B.lean": "import A\ntheorem b : True := by\n  exact a\n"})
 
@@ -314,9 +314,38 @@ class Patches(unittest.TestCase):
     def test_multiple_hunks_insertions_and_missing_trailing_newline(self):
         text = ("*** Update File: A.lean\n-first\n+changed\n@@\n-last\n+final\n \n"
                 "*** Add File: Other.lean\n+untracked\n*** Update File: A.lean\n@@\n+appended")
-        self.assertEqual(hj.apply_patch({"A.lean": "first\nlast"}, text), {"A.lean": "changed\nfinal\n\nappended"})
+        self.assertEqual(hj.apply_patch({"A.lean": "first\nlast"}, text), {"A.lean": "changed\nfinal\nappended\n"})
         with self.assertRaisesRegex(ValueError, "unknown file"):
             hj.apply_patch({}, "*** Update File: Missing.lean\n@@\n+example : True := trivial")
+
+    def test_patch_keeps_source_endings_and_context_after_selecting_a_repeated_line(self):
+        path = "Proofs/Shared lemma α.lean"
+        source = "old\r\nmarker\n context  \rold"
+        patch = "\r\n".join(["*** Begin Patch", "*** Update File: " + path, "@@ marker",
+                              "  context", "-old", "+new", "*** End of File", "*** End Patch"])
+        self.assertEqual(hj.apply_patch({path: source}, patch), {path: "old\r\nmarker\n context  \rnew\r\n"})
+
+    def test_unmatched_selector_cannot_replace_an_earlier_similar_line(self):
+        patch = "*** Update File: A.lean\n@@ missing declaration\n-  sorry\n+  trivial"
+        with self.assertRaisesRegex(ValueError, "context does not match"):
+            hj.apply_patch(self.FILES, patch)
+
+    def test_empty_file_and_final_newline_context(self):
+        patch = "*** Update File: A.lean\n@@\n \n+new"
+        self.assertEqual(hj.apply_patch({"A.lean": ""}, patch), {"A.lean": "\nnew\n"})
+        patch = "*** Update File: A.lean\n-old\n-\n+new"
+        self.assertEqual(hj.apply_patch({"A.lean": "old"}, patch), {"A.lean": "new\n"})
+
+    def test_failed_replay_marks_the_whole_path_unknown_until_reseeded(self):
+        path = "Proofs/Shared lemma α.lean"
+        tracker = hj.FileTracker({path: "old\n"})
+        edit = {"patch": "*** Update File: " + path + "\n@@\n-absent\n+new"}
+        self.assertEqual(tracker.edit("lead", "apply_patch", json.dumps(edit)), [])
+        self.assertEqual(tracker.unknown["lead"], {path})
+        edit["patch"] = edit["patch"].replace("-absent", "-old")
+        self.assertEqual(tracker.edit("lead", "apply_patch", json.dumps(edit)), [])
+        tracker.seed("lead", [{"path": path, "content": "old\n"}])
+        self.assertEqual(tracker.edit("lead", "apply_patch", json.dumps(edit))[0]["content"], "new\n")
 
     def test_irrelevant_or_incomplete_tool_records_leave_the_live_sources_intact(self):
         tracker = hj.FileTracker(self.FILES)

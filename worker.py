@@ -933,7 +933,7 @@ def tool_summary(name: str, arguments: str, output: str) -> dict | None:
         if name == "apply_patch":
             patch = str(json.loads(arguments or "{}").get("patch") or "")
             lines = patch.split("\n")
-            return {"paths": re.findall(r"(?m)^\*\*\* Update File:\s*(\S+)", patch)[:20],
+            return {"paths": [p for line in lines if (p := harness_jobs.patch_path(line))][:20],
                     "added": sum(1 for l in lines if l.startswith("+")), "removed": sum(1 for l in lines if l.startswith("-"))}
     except (ValueError, AttributeError, TypeError):
         return None

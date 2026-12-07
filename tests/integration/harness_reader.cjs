@@ -31,7 +31,7 @@ async function main() {
   const { TraceReader, streamPreview, reasoningText } = require(path.join(extension, 'dist/src/trace'));
   const { readArtifact } = require(path.join(extension, 'dist/src/paths'));
   const { candidateReceipt, checkCandidateReceipt } = require(path.join(extension, 'dist/src/candidate'));
-  const { paths, result: web, usage, turns, preview, probes } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const { paths, result: web, usage, turns, preview, probes, patchEvents } = JSON.parse(fs.readFileSync(0, 'utf8'));
   const trace = path.join(run, 'trace.jsonl');
   const size = fs.statSync(trace).size;
   const reader = new TraceReader(trace);
@@ -43,6 +43,14 @@ async function main() {
   }
   assert.equal(reader.malformed, 0);
   await checkProbes(reader, probes);
+  if (patchEvents) {
+    const edits = reader.events.filter(e => e.attempt === id && e.data.name === 'apply_patch');
+    assert.deepEqual(edits.map(e => e.event), ['tool_start', 'tool']);
+    for (const [index, event] of edits.entries()) {
+      assert.equal(event.data.call_id, patchEvents[index].data.call_id);
+      assert.deepEqual({ ...event.data.summary }, patchEvents[index].data.summary);
+    }
+  }
   const agent = reader.agents.get(id);
   assert.ok(agent, id);
   assert.equal(agent.status, verdict);

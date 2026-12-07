@@ -211,13 +211,19 @@ def deliver(root, settings, fixtures, probe_trace=None):
         assert saved["status"] == "verified" and saved["finished_at"]
         assert saved["proof"] == expected["files"][0]["content"] and saved["result_files"] == expected["files"]
         assert request(events_query) == events, "Replaying the trace must preserve the original events"
-        # Read the expected editor text from the native trace, independently of the worker and portal.
-        paths = {f["path"] for f in expected["files"]}
-        raw_events = map(json.loads, (source / "launch/run/trace.jsonl").read_text().splitlines())
-        first_write = next(e for e in raw_events if e["event"] == "tool" and e.get("name") == "write_file"
-                           and not e.get("error") and json.loads(e["arguments"]).get("path") in paths)
-        edit = json.loads(first_write["arguments"])
-        cases.append({"id": job_id, "files": expected["files"], "edit": {"path": edit["path"], "content": edit["content"]}})
+        # Each fixture has one successful edit. Use native artifacts as the oracle
+        # for what the signed-in reader sees in the history of each changed file.
+        raw = map(json.loads, (source / "launch/run/trace.jsonl").read_text().splitlines())
+        edit, = [e for e in raw if e["event"] == "tool" and e.get("name") in ("write_file", "apply_patch") and not e["error"]]
+        if edit["name"] == "write_file":
+            args = json.loads(edit["arguments"])
+            edits = [{"path": args["path"], "content": args["content"]}]
+        else:
+            paths = [f["path"] for f in expected["files"]]
+            assert edit["output"] == "Updated " + ", ".join(sorted(paths))
+            winner, = (source / "launch").glob("recheck-*/store/pool-*/results/**/winner/project")
+            edits = [{"path": path, "content": (winner / path).read_bytes().decode()} for path in paths]
+        cases.append({"id": job_id, "files": expected["files"], "edits": edits})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
     batch = replay_lean_batch(root, request, account["id"], env, probe_trace or fixtures / "multi-file/launch/run/trace.jsonl")

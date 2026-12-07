@@ -441,72 +441,106 @@ def lead_note(pool: Path) -> str | None:
 
 # -- The proof files as the agent edits them -------------------------------------------------
 
+_PATCH_HEADER = "*** Update File: "
+
+
+def patch_path(line: str) -> str | None:
+    header = line.rstrip()
+    return header[len(_PATCH_HEADER):] if header.startswith(_PATCH_HEADER) else None
+
+
 def apply_patch(files: dict[str, str], patch: str) -> dict[str, str]:
-    """Apply a Codex-style patch (`*** Update File:` sections with @@ hunks) to `files`.
-    Returns the changed files' new contents; raises ValueError when a hunk does not fit."""
+    """Replay the Update File sections of a successful harness call."""
     changed: dict[str, str] = {}
-    path, hunks, hunk = None, [], None
+    path, section = None, []
 
     def flush():
-        nonlocal hunk, hunks, path
-        if hunk:
-            hunks.append(hunk)
-        if path is not None and hunks:
-            text = changed.get(path, files.get(path))
-            if text is None:
+        if path is not None and section:
+            source = changed.get(path, files.get(path))
+            if source is None:
                 raise ValueError(f"unknown file {path}")
-            lines = text.split("\n")
-            cursor = 0
-            for old, new in hunks:
-                at = _find(lines, old, cursor)
-                if at < 0:
-                    raise ValueError(f"hunk does not apply to {path}")
-                lines[at:at + len(old)] = new
-                cursor = at + len(new)
-            changed[path] = "\n".join(lines)
-        hunk, hunks = None, []
+            changed[path] = _patch_source(path, source, section)
 
-    for line in patch.split("\n"):
-        if line.startswith("*** Update File:"):
+    for line in patch.replace("\r\n", "\n").strip("\n").split("\n"):
+        if line.startswith("*** ") and line.rstrip() != "*** End of File":
             flush()
-            path = line.split(":", 1)[1].strip()
-        elif line.startswith(("*** Begin Patch", "*** End Patch", "*** End of File")):
-            continue
-        elif line.startswith("*** "):          # Add / Delete File, Move to: not tracked
-            flush()
-            path = None
-        elif line.startswith("@@"):
-            if hunk:
-                hunks.append(hunk)
-            hunk = ([], [])
+            path, section = patch_path(line), []
         elif path is not None:
-            if hunk is None:
-                hunk = ([], [])
-            if line.startswith("+"):
-                hunk[1].append(line[1:])
-            elif line.startswith("-"):
-                hunk[0].append(line[1:])
-            else:
-                text = line[1:] if line.startswith(" ") else line
-                hunk[0].append(text)
-                hunk[1].append(text)
+            section.append(line)
     flush()
     return changed
 
 
-def _find(lines: list[str], old: list[str], start: int) -> int:
+def _patch_source(path: str, source: str, section: list[str]) -> str:
+    # Keep original terminators on context and untouched lines. Insertions use the
+    # first ending in the source, independently of the patch's transport encoding.
+    parts = re.split(r"(\r\n|\r|\n)", source)
+    ending = parts[1] if len(parts) > 1 else "\n"
+    lines = list(zip(parts[::2], parts[1::2]))
+    if parts[-1]:
+        lines.append((parts[-1], ending))
+    texts = [text for text, _ in lines]
+    edits = []
+    cursor = 0
+    anchor, rows = None, []
+
+    def flush(eof=False):
+        nonlocal cursor
+        if not rows:
+            return
+        if anchor:
+            match = _find(texts, [anchor], cursor)
+            if match < 0:
+                raise ValueError(f"context does not match {path}")
+            cursor = match + 1
+        old, new, context = [], [], []
+        for line in rows:
+            if line.startswith(" "):
+                context.append((len(old), len(new)))
+            if not line.startswith("+"):
+                old.append(line[1:])
+            if not line.startswith("-"):
+                new.append((line[1:], ending))
+        at = _find(texts, old, cursor, eof) if old else len(lines)
+        if at < 0 and old[-1:] == [""]:
+            old.pop()
+            if new and new[-1][0] == "":
+                new.pop()
+            at = _find(texts, old, cursor, eof)
+        if at < 0:
+            raise ValueError(f"hunk does not apply to {path}")
+        for old_offset, new_offset in context:
+            if old_offset < len(old) and new_offset < len(new):
+                new[new_offset] = lines[at + old_offset]
+        edits.append((at, at + len(old), new))
+        if old:
+            cursor = at + len(old)
+
+    for line in section:
+        if line.startswith("@@"):
+            flush()
+            anchor, rows = line.rstrip()[3:], []
+        elif line.rstrip() == "*** End of File":
+            flush(eof=True)
+            anchor, rows = None, []
+        else:
+            rows.append(line or " ")
+    flush()
+    for start, stop, replacement in reversed(sorted(edits, key=lambda edit: edit[0])):
+        lines[start:stop] = replacement
+    return "".join(text + sep for text, sep in lines)
+
+
+def _find(lines: list[str], old: list[str], start: int, eof: bool = False) -> int:
     if not old:
-        return len(lines)
-    # Exact first, then ignoring trailing whitespace (as the harness's own matcher does).
+        return start
+    if eof:
+        start = max(start, len(lines) - len(old))
     for normalize in (lambda s: s, str.rstrip, str.strip):
         want = [normalize(s) for s in old]
-        for begin in (start, 0):
-            for i in range(begin, len(lines) - len(old) + 1):
-                if [normalize(s) for s in lines[i:i + len(old)]] == want:
-                    return i
-    # A trailing empty context line may stand for the end of the file.
-    if old and old[-1] == "":
-        return _find(lines, old[:-1], start) if len(old) > 1 else -1
+        for i in range(start, len(lines) - len(old) + 1):
+            if [normalize(s) for s in lines[i:i + len(old)]] == want:
+                return i
     return -1
 
 
@@ -543,7 +577,7 @@ class FileTracker:
                 changed = {p: t for p, t in apply_patch(known, args["patch"]).items() if p in self.sources}
             except ValueError:
                 # The harness applied it (the call succeeded) but this copy has drifted.
-                unknown.update(re.findall(r"(?m)^\*\*\* Update File:\s*(\S+)", args["patch"]))
+                unknown.update(p for line in args["patch"].split("\n") if (p := patch_path(line)) in self.sources)
                 return []
         files.update(changed)
         return [{"path": p, "content": t, "sorries": len(re.findall(r"\bsorry\b", t)), "lines": t.count("\n") + 1}
