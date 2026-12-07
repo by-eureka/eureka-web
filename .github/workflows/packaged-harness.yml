@@ -64,14 +64,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '269557f16c8fd85581fd49317d797a6edb5c83ac' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '924add2a3163c6c080b4f85061331ff1762dd696' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
           path: extension
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -134,7 +134,7 @@ jobs:
           npx --no-install playwright install --with-deps --only-shell chromium
       - name: Submit a new job through the portal and verify both modules through Lean
         working-directory: web
-        run: "$RUNNER_TEMP/contracts/bin/python tests/integration/queued_proof.py ../controller"
+        run: '"$RUNNER_TEMP/contracts/bin/python" tests/integration/queued_proof.py ../controller'
       - name: Verify a Mathlib proof using the read-only packages from the published image
         working-directory: controller
         run: '"$RUNNER_TEMP/contracts/bin/python" harness/tests/lifecycle.py -v Lifecycle.test_mathlib_imports_work_from_readonly_packages'
