@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { encodeShare } from "../src/app/lib/form.js";
+import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
 
 export async function checkToolResults(page, origin, environment, contractPath) {
     const contract = JSON.parse(await readFile(contractPath, "utf8"));
     const catalog = await (await page.request.get(origin + "/v1/tools")).json();
     assert.deepEqual(Object.keys(contract.tools).sort(), Object.keys(catalog).sort());
-    for (const [tool, sample] of Object.entries(contract.tools)) {
+    const cases = toolResultCases(contract);
+    for (const [tool, sample] of cases) {
         const args = { ...sample.args, environment, timeout_seconds: 30 };
         if (!args.documents) args.content ??= contract.source;
         const sharedArgs = tool === "merge"
@@ -31,6 +33,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         assert.deepEqual(result.lean_messages.errors, [], tool);
         assert.deepEqual(result.tool_messages.errors, [], tool);
         assert.equal(result.info.environment, environment);
+        if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, sample.name ?? tool);
         const status = page.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) });
         await status.waitFor();
         if (typeof result.okay === "boolean") assert.ok((await status.innerText()).includes("okay: " + result.okay), tool);
@@ -91,7 +94,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             const source = documentName ? result.documents[documentName].content : result.content;
             const checkedSource = await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
             if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checkedSource);
-            console.log("Checked " + (documentName ?? tool + " result") + " in a new workbench tab");
+            console.log("Checked " + (documentName ?? sample.name ?? tool + " result") + " in a new workbench tab");
         }
         if (tool === "repair_proofs") {
             assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
@@ -101,7 +104,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     await checkImportPolicy(page, origin, environment);
     await checkSavedDiagnostic(page, origin, environment);
     await checkQuantifiedDisproof(page, origin, environment);
-    console.log("Passed all " + Object.keys(contract.tools).length + " compiled Lean tool results through the signed-in workbench");
+    console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
 }
 
 async function checkReturnedSource(page, origin, block, source, consumer, environment, unfinished) {
