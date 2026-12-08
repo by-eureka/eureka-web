@@ -53,7 +53,7 @@ jobs:
           npx --no-install c8 check-coverage --include=src/lib/lean.js --include=src/lib/markdown.js --include=src/app/editor/completion.js --include=src/app/editor/abbreviations.js --include=src/app/editor/palette.js --include=src/app/editor/theme.js --include=src/app/editor/lean.js --include=src/app/editor/diagnostics.js --include=src/app/lib/tex.js --per-file --100
           npx --no-install c8 check-coverage --include=src/app/lib/blueprint.js --include=src/app/lib/messages.js --include=src/app/lib/trust.js --include=src/app/lib/examples.js --per-file --100
           npm run build
-          npx --no-install playwright install --with-deps chromium
+          bash ../tests/integration/install-chromium-ci.sh
           npm run test:components
           npm run test:browser
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

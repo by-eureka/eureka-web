@@ -32,7 +32,7 @@ jobs:
         run: |
           bash ../tests/integration/install-supabase-ci.sh
           npm ci
-          npx --no-install playwright install --with-deps --only-shell chromium
+          bash ../tests/integration/install-chromium-ci.sh --only-shell
       - name: Page and export run history, then create, rename, save and restore project files
         run: python3 tests/integration/signed_in.py --project-files
 
@@ -160,7 +160,7 @@ jobs:
         run: |
           bash ../tests/integration/install-supabase-ci.sh
           npm ci
-          npx --no-install playwright install --with-deps --only-shell chromium
+          bash ../tests/integration/install-chromium-ci.sh --only-shell
       - name: Submit a new job through the portal and verify both modules through Lean
         working-directory: web
         run: '"$RUNNER_TEMP/contracts/bin/python" tests/integration/queued_proof.py ../controller'
@@ -191,7 +191,7 @@ jobs:
         working-directory: site
         run: |
           npm ci
-          npx --no-install playwright install --with-deps chromium
+          bash ../tests/integration/install-chromium-ci.sh
       - name: Read the recovered controller proofs through a signed-in account
         run: |
           python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery" \

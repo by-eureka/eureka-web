@@ -17,7 +17,7 @@ runs:
       run: |
         npm ci
         npm run build
-        npx --no-install playwright install --with-deps chromium
+        bash ../tests/integration/install-chromium-ci.sh
     - name: Install the local Supabase test runner
       shell: bash
       run: bash web/tests/integration/install-supabase-ci.sh
