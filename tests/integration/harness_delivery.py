@@ -162,8 +162,9 @@ def deliver(root, settings, fixtures, probe_trace=None):
            "BUILD_CACHE_DIR": str(root / "cache"), "EUREKA_ROOT": str(root / "offline-controller")}
     cases = []
     fixture_names = ["autoprove"]
-    if (fixtures / "engine-repair").is_dir():
-        fixture_names.append("engine-repair")
+    for case in ("engine-repair", "engine-merge", "engine-merge-type"):
+        if (fixtures / case).is_dir():
+            fixture_names.append(case)
     fixture_names.append("multi-file")
     for case in fixture_names:
         source = fixtures / case
