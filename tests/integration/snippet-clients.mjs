@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { toBody, fromBody } from "../../site/src/app/lib/form.js";
 import { curlSnippet, pythonSnippet, cliSnippet, KEY_PLACEHOLDER } from "../../site/src/app/lib/snippets.js";
@@ -17,6 +17,7 @@ assert.equal(gateway.hostname, "127.0.0.1");
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
 assert.ok(environment);
 const contract = JSON.parse(await readFile(process.argv[2], "utf8"));
+const proofResults = JSON.parse(await readFile(join(dirname(process.argv[2]), "proof-results.json"), "utf8"));
 const catalog = await (await fetch(new URL("/v1/tools", gateway))).json();
 assert.deepEqual(Object.keys(catalog).sort(), Object.keys(contract.tools).sort());
 const key = "local-snippet-fixture";
@@ -63,6 +64,13 @@ try {
     samples.push(["verify_proof", { args: verifyArgs, expected: verifyExpected }]);
     samples.push(["check", { args: { content: "theorem incomplete : False := by\n  exact True.intro\n" },
         expected: { okay: false }, invalid: true }]);
+    for (const sample of proofResults) {
+        if (sample.tool !== "verify_proof" || !sample.tool_errors) continue;
+        const { name, args, okay, failed_declarations, tool_errors } = sample;
+        samples.push(["verify_proof", { name, args, expected: {
+            okay, failed_declarations, tool_messages: { errors: tool_errors },
+        } }]);
+    }
     for (const [tool, sample] of samples) {
         const args = { environment, timeout_seconds: 30, ...sample.args };
         if (!args.documents) args.content ??= contract.source;
@@ -106,7 +114,7 @@ try {
                     assert.equal(await readFile(join(output, name), "utf8"), declaration.content, label + " " + name);
                 }
             }
-            assert.deepEqual(result.tool_messages.errors, [], label);
+            assert.deepEqual(result.tool_messages.errors, sample.expected?.tool_messages?.errors ?? [], label);
             if (sample.invalid) assert.ok(result.lean_messages.errors.length, label);
             else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);

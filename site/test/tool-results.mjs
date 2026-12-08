@@ -124,7 +124,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         args: { content: "theorem broken : False := by\n  exact True.intro", timeout_seconds: 30 },
         okay: false,
     }, 2);
-    await checkDisproofResult(page, origin, environment, {
+    await checkVerificationResult(page, origin, environment, {
         name: "disproof of a direct answer",
         args: {
             formal_statement: "def answer : Nat := sorry\ntheorem claim : answer < answer := sorry",
@@ -137,7 +137,9 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     });
     const proofResults = JSON.parse(await readFile(join(dirname(contractPath), "proof-results.json"), "utf8"));
     for (const sample of proofResults) {
-        if (sample.tool === "verify_proof" && sample.negation) await checkDisproofResult(page, origin, environment, sample);
+        if (sample.tool === "verify_proof" && (sample.negation || sample.okay === false)) {
+            await checkVerificationResult(page, origin, environment, sample);
+        }
         if (sample.tool === "check" && !sample.okay && sample.failed_declarations?.length) {
             await checkSavedDiagnostic(page, origin, environment, sample);
         }
@@ -375,8 +377,8 @@ async function openSavedResponse(page, origin, requestId) {
     return page.getByRole("region", { name: "Response" });
 }
 
-async function checkDisproofResult(page, origin, environment, sample) {
-    const { name, args, okay, failed_declarations, negation } = sample;
+async function checkVerificationResult(page, origin, environment, sample) {
+    const { name, args, okay, failed_declarations, negation, tool_errors } = sample;
     const share = encodeShare("verify_proof", { ...args, environment });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
     const [response] = await Promise.all([
@@ -388,19 +390,26 @@ async function checkDisproofResult(page, origin, environment, sample) {
     const result = await response.json();
     assert.deepEqual(result.lean_messages.errors, []);
     assert.equal(result.okay, okay, name);
-    assert.deepEqual(result.failed_declarations, failed_declarations, name);
-    assert.equal(result.negation.okay, negation.okay, name);
-    assert.deepEqual(result.negation.failed_declarations, negation.failed_declarations, name);
-    for (const [level, messages] of Object.entries(negation.tool_messages)) {
-        assert.deepEqual(result.negation.tool_messages[level], messages, name);
+    if (failed_declarations) assert.deepEqual(result.failed_declarations, failed_declarations, name);
+    if (tool_errors) assert.deepEqual(result.tool_messages.errors, tool_errors, name);
+    if (negation) {
+        assert.equal(result.negation.okay, negation.okay, name);
+        assert.deepEqual(result.negation.failed_declarations, negation.failed_declarations, name);
+        for (const [level, messages] of Object.entries(negation.tool_messages)) {
+            assert.deepEqual(result.negation.tool_messages[level], messages, name);
+        }
     }
 
     async function checkVerdicts(scope) {
         await scope.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) })
             .filter({ hasText: "okay: " + okay }).waitFor();
-        const label = negation.okay ? "content proves the negation" : "does not prove the negation";
-        await scope.getByRole("heading", { name: "Negation " + label, exact: true }).waitFor();
-        await checkFailedDeclarations(scope, failed_declarations, name);
+        if (negation) {
+            const label = negation.okay ? "content proves the negation" : "does not prove the negation";
+            await scope.getByRole("heading", { name: "Negation " + label, exact: true }).waitFor();
+        }
+        if (result.failed_declarations.length) await checkFailedDeclarations(scope, result.failed_declarations, name);
+        const messages = scope.getByText("Tool messages", { exact: true }).locator("../..");
+        for (const message of result.tool_messages.errors) await messages.getByText(message, { exact: true }).waitFor();
     }
     await checkVerdicts(page);
     const saved = await openSavedResponse(page, origin, result.info.request_id);
