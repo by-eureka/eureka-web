@@ -3,7 +3,9 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
     const { proofs: cases, history, batch } = JSON.parse(await readFile(casesFile, "utf8"));
-    assert.deepEqual(cases.map(job => job.files.length).sort(), cases.length === 3 ? [1, 1, 2] : [1, 2]);
+    assert.ok(cases.length >= 2, "Expected single-file and multi-file recovery fixtures");
+    const singleFileCases = Array(cases.length - 1).fill(1);
+    assert.deepEqual(cases.map(job => job.files.length).sort(), [...singleFileCases, 2]);
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
     if (batch) {

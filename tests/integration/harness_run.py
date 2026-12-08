@@ -304,6 +304,12 @@ def main():
                 job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": ["pairing"]}
                 check_run(controller, extension, Path(directory) / "runs" / "engine-repair" / "launch", server, job,
                           {TARGET: result["content"]}, "verified", "verified", contract, args.export_recovery)
+                case, result = engine_result(args.engine_contract, "merge declarations across renamed Lean universes")
+                challenge = case["args"]["documents"][0]
+                solution = result["content"] + "\n" + case["consumer"] + "\n"
+                job = {"workflow": "autoprove", "lean": challenge, "theorems": ["identity"]}
+                check_run(controller, extension, Path(directory) / "runs" / "engine-merge" / "launch", server, job,
+                          {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"

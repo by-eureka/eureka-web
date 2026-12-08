@@ -164,6 +164,8 @@ def deliver(root, settings, fixtures, probe_trace=None):
     fixture_names = ["autoprove"]
     if (fixtures / "engine-repair").is_dir():
         fixture_names.append("engine-repair")
+    if (fixtures / "engine-merge").is_dir():
+        fixture_names.append("engine-merge")
     fixture_names.append("multi-file")
     for case in fixture_names:
         source = fixtures / case
