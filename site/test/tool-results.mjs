@@ -108,7 +108,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             const source = documentName ? result.documents[documentName].content : result.content;
             const checked = await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
             verificationContent = checked.processed;
-            if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checked.submitted);
+            if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checked.submitted, sample.repair);
             console.log("Checked " + (documentName ?? sample.name ?? tool + " result") + " in a new workbench tab");
         }
         if (tool === "repair_proofs") {
@@ -217,14 +217,16 @@ async function checkReturnedSource(page, origin, block, source, consumer, enviro
     return { submitted: withConsumer, processed: checked.content };
 }
 
-async function repairLocalProofs(page, origin, originalArgs, checkedSource) {
+async function repairLocalProofs(page, origin, originalArgs, checkedSource, {
+    terminal_tactics = ["trivial"], applied = 2,
+} = {}) {
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("menuitem", { name: "Options for repair_proofs", exact: true }).click();
     const form = page.getByRole("form", { name: "repair_proofs arguments" });
     const repairs = form.getByLabel("repairs", { exact: true });
     if (!await repairs.isVisible()) await form.locator("summary").filter({ hasText: /^Options/ }).click();
     await repairs.fill("apply_terminal_tactics");
-    await form.getByLabel("terminal_tactics", { exact: true }).fill("trivial");
+    await form.getByLabel("terminal_tactics", { exact: true }).fill(terminal_tactics.join(", "));
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/repair_proofs" && r.request().method() === "POST"),
         form.getByRole("button", { name: "Run repair_proofs" }).click(),
@@ -234,11 +236,11 @@ async function repairLocalProofs(page, origin, originalArgs, checkedSource) {
     assert.equal(request.content, checkedSource);
     assert.equal(request.environment, originalArgs.environment);
     assert.deepEqual(request.repairs, ["apply_terminal_tactics"]);
-    assert.deepEqual(request.terminal_tactics, ["trivial"]);
+    assert.deepEqual(request.terminal_tactics, terminal_tactics);
     const repaired = await response.json();
     assert.deepEqual(repaired.lean_messages.errors, []);
     assert.deepEqual(repaired.tool_messages.errors, []);
-    assert.equal(repaired.repair_stats.apply_terminal_tactics, 2);
+    assert.equal(repaired.repair_stats.apply_terminal_tactics, applied);
     await page.getByRole("status").filter({ hasText: repaired.info.request_id.slice(0, 8) }).waitFor();
     await verifyRepairedSource(page, origin, originalArgs, repaired);
 }

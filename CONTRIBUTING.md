@@ -44,7 +44,7 @@ python3 -m tests.integration.core_gateway npm --prefix /path/to/eureka-web/site 
 
 Use the Engine revision pinned in the [paired browser workflow](.github/workflows/engine-browser.yml). Its shared tool fixtures cover all published tools against a compiled Lean worker and the signed-in workbench.
 
-For a `repair_proofs` case whose input fails to elaborate, put a compilable `formal_statement` beside `args` in the case. A `consumer` is an optional Lean snippet appended to the repaired source. The Workbench and CLI verify the repaired source and consumer against that statement.
+For a `repair_proofs` case whose input fails to elaborate, put a compilable `formal_statement` beside `args` in the case. A `consumer` is an optional Lean snippet appended to the repaired source. The Workbench and CLI verify the repaired source and consumer against that statement. A `have2sorry` case can supply `repair.terminal_tactics` and `repair.applied` for the Workbench's follow-up repair and verification.
 
 From the Web checkout, run `python3 tests/integration/signed_in.py /path/to/eureka-engine`. Use Git, Docker, Supabase CLI 3.5.0, the compiled Engine worker and the same Chromium installation as the portal tests. The runner creates its own network, ports, database and build directory. It applies the project SQL files and enables the TACC token hook.
 
