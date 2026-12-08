@@ -13,6 +13,18 @@ import worker
 
 
 class HarnessJobContract(unittest.TestCase):
+    def test_partial_tool_trace_keeps_explicit_turns(self):
+        fixture = HARNESS / "harness/contracts/v1/tool-turns.jsonl"
+        if not fixture.is_file():
+            self.skipTest("the pinned controller predates explicit tool turns")
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "trace.jsonl"
+            path.write_bytes(fixture.read_bytes())
+            state = worker.read_trace(path, worker.new_trace_state({}))
+        self.assertEqual([(row["event"], row["turn"], row["data"]["call_id"]) for row in state["pending"]],
+                         [("tool_start", 1, "read"), ("tool", 1, "read"),
+                          ("tool_start", 2, "done"), ("tool", 2, "done")])
+
     def test_retried_provider_capture_displays_only_the_second_answer(self):
         capture = (HARNESS / "harness/contracts/v1/retried-stream.jsonl").read_bytes()
         with tempfile.TemporaryDirectory() as root:
