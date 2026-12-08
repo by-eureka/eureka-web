@@ -79,7 +79,7 @@ jobs:
         if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '5fc1128811a33a63c1550476b1078e21f30859b3' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '3a3d3c4d8fcf8b89e85273aa49d75276be4bd00e' }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -100,7 +100,7 @@ jobs:
       - name: Resolve the portal's submitted theorem names with the harness compiler
         working-directory: web
         run: python3 tests/contracts/harness_jobs_contract.py ../controller --check-lean
-      - name: Build the Engine worker for the lifted proof
+      - name: Build the Engine worker for the one-file proofs
         if: env.RUN_ENGINE_FIXTURE == 'true'
         working-directory: engine/lean
         run: |
@@ -137,6 +137,7 @@ jobs:
             "$python" -m tests.integration.core_gateway "$python" ../web/tests/integration/harness_run.py \
               ../controller ../extension --engine-contract tests/contracts/tool-results.json \
               --export-recovery "$RUNNER_TEMP/recovery"
+            test -s "$RUNNER_TEMP/recovery/engine-repair/expected.json"
           else
             "$python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
           fi

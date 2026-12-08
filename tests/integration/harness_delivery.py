@@ -161,7 +161,11 @@ def deliver(root, settings, fixtures, probe_trace=None):
     env = {**{k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR") if k in os.environ}, "SUPABASE_URL": api, "SUPABASE_SERVICE_KEY_FILE": str(root / "service-key"),
            "BUILD_CACHE_DIR": str(root / "cache"), "EUREKA_ROOT": str(root / "offline-controller")}
     cases = []
-    for case in ("autoprove", "multi-file"):
+    fixture_names = ["autoprove"]
+    if (fixtures / "engine-repair").is_dir():
+        fixture_names.append("engine-repair")
+    fixture_names.append("multi-file")
+    for case in fixture_names:
         source = fixtures / case
         expected = json.loads((source / "expected.json").read_text())
         personal = case == "multi-file"

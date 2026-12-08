@@ -4,7 +4,7 @@ Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKA
     python3 tests/integration/harness_run.py /path/to/eureka /path/to/eureka-vscode
 Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
 and run npm ci && npm run compile in the extension first.
-Pass --engine-contract under Engine's core_gateway to use a lifted lemma for autoprove.
+Pass --engine-contract under Engine's core_gateway to verify lifted and repaired proofs.
 """
 import argparse
 from http.server import ThreadingHTTPServer
@@ -32,16 +32,21 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def lifted_proof(catalog):
+def engine_result(catalog, name):
     case, = (case for case in json.loads(catalog.read_text())["additional_cases"]
-             if case["name"] == "lifting a proof inside a term-local open")
+             if case["name"] == name)
     args = dict(case["args"], environment=os.environ["EUREKA_ENGINE_ENVIRONMENT"])
     url = os.environ["EUREKA_ENGINE_URL"].rstrip("/") + "/api/v1/" + case["tool"]
     req = Request(url, data=json.dumps(args).encode(), headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=30) as response:
         result = json.load(response)
-    assert result["lemma_names"] == case["expected"]["lemma_names"], result
     assert not result["lean_messages"]["errors"] and not result["tool_messages"]["errors"], result
+    return case, result
+
+
+def lifted_proof(catalog):
+    case, result = engine_result(catalog, "lifting a proof inside a term-local open")
+    assert result["lemma_names"] == case["expected"]["lemma_names"], result
     candidate = result["content"]
     marker = case["contains"]
     assert candidate.count(marker) == 1, candidate
@@ -287,6 +292,18 @@ def main():
                 job = {"workflow": workflow, "lean": source, "theorems": names}
                 check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
                           {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
+            if args.engine_contract:
+                case, result = engine_result(
+                    args.engine_contract, "close different open goals with different terminal tactics",
+                )
+                assert result["okay"] is True, result
+                assert result["repair_stats"]["apply_terminal_tactics"] == (
+                    case["expected"]["repair_stats"]["apply_terminal_tactics"]
+                ), result
+                assert case["contains"] in result["content"], result
+                job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": ["pairing"]}
+                check_run(controller, extension, Path(directory) / "runs" / "engine-repair" / "launch", server, job,
+                          {TARGET: result["content"]}, "verified", "verified", contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
