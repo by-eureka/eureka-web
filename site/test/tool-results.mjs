@@ -6,6 +6,7 @@ import { lineOffset, parseMessage } from "../src/app/lib/messages.js";
 import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
 
 export async function checkToolResults(page, origin, environment, contractPath) {
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin });
     const contract = JSON.parse(await readFile(contractPath, "utf8"));
     const catalog = await (await page.request.get(origin + "/v1/tools")).json();
     assert.deepEqual(Object.keys(contract.tools).sort(), Object.keys(catalog).sort());
@@ -18,6 +19,19 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         } } },
         document: "Standalone.truth",
         consumer: "example : True := Standalone.truth",
+    }]);
+    const lastStep = 40;
+    const steps = Array.from({ length: lastStep }, (_, index) =>
+        `def step${index + 1} : Nat := step${index} + 1`).join("\n");
+    cases.push(["extract_theorems", {
+        name: "extraction beyond the editor viewport",
+        args: {
+            content: `import Init\nnamespace LongResult\ndef step0 : Nat := 0\n${steps}\n` +
+                `theorem done : step${lastStep} = ${lastStep} := rfl\nend LongResult\n`,
+        },
+        expected: { documents: { "LongResult.done": { kind: "theorem" } } },
+        document: "LongResult.done",
+        consumer: `example : LongResult.step${lastStep} = ${lastStep} := LongResult.done`,
     }]);
     cases.push(["extract_proof_states", {
         name: "proof states with an explicit import",
@@ -199,9 +213,12 @@ async function checkExtractedDocument(page, args, result, sample) {
 async function checkReturnedSource(page, origin, block, source, consumer, environment, unfinished) {
     await block.getByRole("button", { name: "Open in new file", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
-    const opened = (await editor.locator(".cm-line").allTextContents()).join("\n");
-    assert.equal(opened, source);
-    const withConsumer = opened + "\n" + consumer;
+    // Copy the full document because CodeMirror only renders lines near the viewport.
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+    await editor.press("ControlOrMeta+a");
+    await editor.press("ControlOrMeta+c");
+    await page.waitForFunction(async expected => (await navigator.clipboard.readText()) === expected, source);
+    const withConsumer = source + "\n" + consumer;
     await editor.fill(withConsumer);
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
