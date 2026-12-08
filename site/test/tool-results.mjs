@@ -19,6 +19,14 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         document: "Standalone.truth",
         consumer: "example : True := Standalone.truth",
     }]);
+    cases.push(["extract_proof_states", {
+        name: "proof states with an explicit import",
+        args: { content: "import Init\ntheorem complete : True := by\n  trivial\n" },
+        expected: { truncated: false, proof_states: [
+            { line: 2, proof_state: "⊢ True" },
+            { line: 3, proof_state: "no goals" },
+        ] },
+    }]);
     for (const [tool, sample] of cases) {
         const args = { ...sample.args, environment, timeout_seconds: 30 };
         if (!args.documents) args.content ??= contract.source;
@@ -65,14 +73,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         if (result.documents) {
             await checkExtractedDocument(page, args, result, sample);
         }
-        if (result.proof_states) {
-            const states = page.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
-            assert.equal(await states.count(), result.proof_states.length);
-            for (const [i, state] of result.proof_states.entries()) {
-                await states.nth(i).getByRole("button", { name: "line " + (state.line - 1), exact: true }).waitFor();
-                assert.equal(await states.nth(i).locator("pre").textContent(), state.proof_state);
-            }
-        }
+        if (result.proof_states) await checkProofStates(page, args.content, result);
         if (result.lemma_names) {
             const names = page.getByRole("heading", { name: /^Lemma names/ }).locator("..").getByRole("listitem");
             assert.deepEqual(await names.allTextContents(), result.lemma_names);
@@ -142,6 +143,25 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         }
     }
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function checkProofStates(page, source, result) {
+    const rows = page.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
+    assert.equal(await rows.count(), result.proof_states.length);
+    const offset = lineOffset(source, result.content);
+    const panel = page.getByRole("region", { name: "Goals", exact: true });
+    if (result.proof_states.length && !(await panel.isVisible())) {
+        await page.getByRole("button", { name: "Show goals panel", exact: true }).click();
+    }
+    for (const [index, state] of result.proof_states.entries()) {
+        const row = rows.nth(index);
+        const line = "line " + (state.line - offset);
+        assert.equal(await row.locator("pre").textContent(), state.proof_state);
+        await row.getByRole("button", { name: line, exact: true }).click();
+        await panel.getByText(line, { exact: true }).waitFor();
+        const expected = state.proof_state === "no goals" ? ["no goals ✓"] : state.proof_state.split("\n");
+        assert.deepEqual(await panel.locator("pre > span").allTextContents(), expected, line);
+    }
 }
 
 async function checkExtractedDocument(page, args, result, sample) {
