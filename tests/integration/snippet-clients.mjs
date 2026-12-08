@@ -62,15 +62,15 @@ try {
     assert.equal(use_comparator, true);
     assert.ok(comparator);
     samples.push(["verify_proof", { args: verifyArgs, expected: verifyExpected }]);
-    samples.push(["check", { args: { content: "theorem incomplete : False := by\n  exact True.intro\n" },
-        expected: { okay: false }, invalid: true }]);
     for (const sample of proofResults) {
-        if (sample.tool !== "verify_proof" || (!sample.tool_errors && !sample.negation)) continue;
-        const { name, args, okay, failed_declarations, tool_errors, negation } = sample;
-        const expected = { okay, failed_declarations };
+        const { name, tool, args, okay, failed_declarations, tool_errors, negation } = sample;
+        const invalid = tool === "check" && okay === false;
+        if (!invalid && (tool !== "verify_proof" || (!tool_errors && !negation))) continue;
+        const expected = { okay };
+        if (failed_declarations) expected.failed_declarations = failed_declarations;
         if (tool_errors) expected.tool_messages = { errors: tool_errors };
         if (negation) expected.negation = negation;
-        samples.push(["verify_proof", { name, args, expected }]);
+        samples.push([tool, { name, args, expected, invalid }]);
     }
     for (const [tool, sample] of samples) {
         const args = { environment, timeout_seconds: 30, ...sample.args };
@@ -119,8 +119,12 @@ try {
             if (toolErrors || !sample.expected?.negation || sample.expected.okay) {
                 assert.deepEqual(result.tool_messages.errors, toolErrors ?? [], label);
             }
-            if (sample.invalid) assert.ok(result.lean_messages.errors.length, label);
-            else assert.deepEqual(result.lean_messages.errors, [], label);
+            if (sample.invalid) {
+                assert.ok(result.lean_messages.errors.length, label);
+                if (sample.expected?.failed_declarations) {
+                    assert.deepEqual(result.failed_declarations, sample.expected.failed_declarations, label);
+                }
+            } else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);
             if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, label);
             if (language === "cli" && (sample.consumer || sample.formal_statement)) {
