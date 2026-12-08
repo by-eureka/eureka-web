@@ -36,6 +36,7 @@
     let filters = $state({ kind: "", status: "", file: "", q: "", claimed: "" });
     let selected = $state(null); // declaration name shown in the side panel
     let analyzing = $state(null);
+    let changingVisibility = $state(false);
     let projectSignal;
     let comparisonRequest = 0;
 
@@ -81,6 +82,7 @@
     async function load(id, signal) {
         projectSignal = signal;
         analyzing = null;
+        changingVisibility = false; posting = false; inviting = false;
         project = undefined; snapshot = undefined; error = ""; compare = null; selected = null;
         files = []; history = []; members = []; notes = []; events = []; adding = null;
         const settle = async (promise, assign, fallback) => {
@@ -162,10 +164,22 @@
         finally { if (!signal.aborted) analyzing = null; }
     }
     async function togglePublic() {
-        try { project = await updateProject(project.id, { is_public: !project.is_public }); toast(project.is_public ? "Public: anyone with the link can read the dashboard, notes and activity" : "Private again"); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        if (changingVisibility) return;
+        const signal = projectSignal;
+        changingVisibility = true;
+        try {
+            const updated = await updateProject(project.id, { is_public: !project.is_public });
+            if (signal.aborted) return;
+            project = updated;
+            toast(project.is_public ? "Public: anyone with the link can read the dashboard, notes and activity" : "Private again");
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
+        finally { if (!signal.aborted) changingVisibility = false; }
     }
-    async function copyPublicLink() { toast((await copyText(location.origin + href("project_public", { id: project.id }))) ? "Public link copied" : "Could not copy"); }
+    async function copyPublicLink() {
+        const signal = projectSignal;
+        const copied = await copyText(location.origin + href("project_public", { id: project.id }));
+        if (!signal.aborted) toast(copied ? "Public link copied" : "Could not copy");
+    }
     function exportJSON() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-snapshot.json`, JSON.stringify({ project: { name: project.name, description: project.description }, snapshot, notes }, null, 2), "application/json"); }
     function exportMarkdown() { download(`${project.name.replace(/[^\w.-]+/g, "_")}-blueprint.md`, blueprintMarkdown(project, snapshot), "text/markdown"); }
     async function loadCompare(id) {
@@ -192,66 +206,105 @@
     // Notes
     let composer = $state({ kind: "note", body: "" });
     let posting = $state(false);
+    async function refreshNotes(id, signal) {
+        if (signal.aborted) return;
+        const [updatedNotes, updatedEvents] = await Promise.all([listNotes(id), listEvents(id)]);
+        if (signal.aborted) return;
+        notes = updatedNotes;
+        events = updatedEvents;
+    }
     async function post(declName, kind = composer.kind, body = composer.body) {
         if (!canNote || !body.trim() || posting) return;
+        const signal = projectSignal;
+        const id = project.id;
         posting = true;
         try {
-            await addNote(project.id, { decl_name: declName, kind, body: body.trim() });
+            await addNote(id, { decl_name: declName, kind, body: body.trim() });
+            if (signal.aborted) return;
             composer = { kind: "note", body: "" };
-            notes = await listNotes(project.id);
-            events = await listEvents(project.id);
-        } catch (e) { toast(e.message, { tone: "rose" }); }
-        finally { posting = false; }
+            await refreshNotes(id, signal);
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
+        finally { if (!signal.aborted) posting = false; }
     }
     function claim(declName) { post(declName, "claim", `Working on ${declName}.`); }
     async function toggleDone(note) {
-        try { await setNoteStatus(note, note.status === "open" ? "done" : "open"); notes = await listNotes(project.id); events = await listEvents(project.id); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const signal = projectSignal;
+        const id = project.id;
+        try {
+            await setNoteStatus(note, note.status === "open" ? "done" : "open");
+            await refreshNotes(id, signal);
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
     }
     async function remove(note) {
         if (!confirm("Delete this note?")) return;
-        try { await deleteNote(note); notes = notes.filter((n) => n.id !== note.id); } catch (e) { toast(e.message, { tone: "rose" }); }
+        const signal = projectSignal;
+        try {
+            await deleteNote(note);
+            if (!signal.aborted) notes = notes.filter((n) => n.id !== note.id);
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
     }
     function mayEditNote(note) { return !!me() && (note.user_id === me().id || isOwner); }
 
     // People
     let invite = $state({ email: "", role: "editor" });
     let inviting = $state(false);
+    async function refreshMembers(id, signal) {
+        if (signal.aborted) return;
+        const [updatedMembers, updatedEvents] = await Promise.all([listMembers(id), listEvents(id)]);
+        if (signal.aborted) return;
+        members = updatedMembers;
+        events = updatedEvents;
+    }
     async function sendInvite(event) {
         event.preventDefault();
         if (!invite.email.trim() || inviting) return;
+        const signal = projectSignal;
+        const id = project.id;
         inviting = true;
-        try { await inviteMember(project.id, invite.email, invite.role); invite = { email: "", role: "editor" }; members = await listMembers(project.id); events = await listEvents(project.id); toast("Invited. They see the project once they sign in with that email.", { tone: "emerald" }); }
-        catch (e) { toast(e.code === "23505" ? "Already a member." : e.message, { tone: "rose" }); }
-        finally { inviting = false; }
+        try {
+            await inviteMember(id, invite.email, invite.role);
+            if (signal.aborted) return;
+            invite = { email: "", role: "editor" };
+            await refreshMembers(id, signal);
+            if (!signal.aborted) toast("Invited. They see the project once they sign in with that email.", { tone: "emerald" });
+        } catch (e) {
+            if (!signal.aborted) toast(e.code === "23505" ? "Already a member." : e.message, { tone: "rose" });
+        } finally { if (!signal.aborted) inviting = false; }
     }
     async function changeRole(member, select) {
+        const signal = projectSignal;
         const id = project.id;
         const requested = select.value;
         select.value = member.role;
         select.disabled = true;
         try {
             await setMemberRole(id, member.email, requested);
-            const [updatedMembers, updatedEvents] = await Promise.all([listMembers(id), listEvents(id)]);
-            if (project?.id === id) {
-                members = updatedMembers;
-                events = updatedEvents;
-            }
+            await refreshMembers(id, signal);
         } catch (e) {
-            if (project?.id === id) toast(e.message, { tone: "rose" });
+            if (!signal.aborted) toast(e.message, { tone: "rose" });
         } finally {
             select.disabled = false;
         }
     }
     async function kick(m) {
         if (!confirm(`Remove ${m.email} from the project?`)) return;
-        try { await removeMember(project.id, m.email); members = await listMembers(project.id); events = await listEvents(project.id); } catch (e) { toast(e.message, { tone: "rose" }); }
+        const signal = projectSignal;
+        const id = project.id;
+        try {
+            await removeMember(id, m.email);
+            await refreshMembers(id, signal);
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
     }
     async function leave() {
         const mine = members.find((m) => m.user_id === me()?.id || m.email === myEmail());
         if (!mine || !confirm("Leave this project? You can be invited again.")) return;
-        try { await removeMember(project.id, mine.email); navigate(href("projects")); toast("You left the project."); }
-        catch (e) { toast(e.message, { tone: "rose" }); }
+        const signal = projectSignal;
+        try {
+            await removeMember(project.id, mine.email);
+            if (signal.aborted) return;
+            navigate(href("projects"));
+            toast("You left the project.");
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
     }
 
     // Files: add from my saved files, create a new one in the project, detach.
@@ -271,15 +324,18 @@
     async function addChosen() {
         const dialog = adding, target = project;
         if (!dialog?.chosen.size || dialog.saving) return;
+        const signal = projectSignal;
         dialog.saving = true;
         try {
             const selected = dialog.files.filter(f => dialog.chosen.has(f.id));
             await addSelectedFiles(target, selected);
+            if (signal.aborted) return;
             const [updatedFiles, updatedEvents] = await Promise.all([projectFiles(target.id), listEvents(target.id)]);
-            if (project?.id === target.id) { files = updatedFiles; events = updatedEvents; }
+            if (signal.aborted) return;
+            files = updatedFiles; events = updatedEvents;
             toast(`Added ${selected.length} file${selected.length === 1 ? "" : "s"} to ${target.name}.`, { tone: "emerald" });
             if (adding === dialog) adding = null;
-        } catch (e) { toast(e.message, { tone: "rose" }); }
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
         finally { dialog.saving = false; }
     }
     async function createInProject(event) {
@@ -287,6 +343,7 @@
         const dialog = adding, target = project;
         const name = dialog?.newName.trim();
         if (!name || dialog.saving) return;
+        const signal = projectSignal;
         dialog.saving = true;
         try {
             const env = target.environment && catalog.environments?.some((e) => e.name === target.environment) ? target.environment : prefs.environment;
@@ -295,20 +352,25 @@
             const content = `${header}\n\n`;
             const f = target.repo_ready ? await createProjectFile(target.id, path, content)
                 : await createAttachedFile(target.id, { name: path, content, environment: env });
-            if (adding === dialog) { adding = null; navigate(href("file", { id: f.id }) + `?project=${target.id}`); }
-        } catch (e) { toast(e.message, { tone: "rose" }); }
+            if (!signal.aborted && adding === dialog) {
+                adding = null;
+                navigate(href("file", { id: f.id }) + `?project=${target.id}`);
+            }
+        } catch (e) { if (!signal.aborted && adding === dialog) toast(e.message, { tone: "rose" }); }
         finally { dialog.saving = false; }
     }
     async function detach(f) {
+        const signal = projectSignal;
         const id = project.id;
         const detail = f.repo ? "Earlier versions remain in the project history." : "The file itself stays in its owner's files.";
         if (!confirm(`Remove ${f.name} from the project? ${detail}`)) return;
         try {
             if (f.repo) await deleteFile(f.id, f.repo.head);
             else await removeProjectFile(id, f.id, f.name);
+            if (signal.aborted) return;
             const updatedEvents = await listEvents(id);
-            if (project?.id === id) { files = files.filter(x => x.id !== f.id); events = updatedEvents; }
-        } catch (e) { toast(e.message, { tone: "rose" }); }
+            if (!signal.aborted) { files = files.filter(x => x.id !== f.id); events = updatedEvents; }
+        } catch (e) { if (!signal.aborted) toast(e.message, { tone: "rose" }); }
     }
     function statusOf(fileName) {
         const c = summary?.by_file?.[fileName];
@@ -371,7 +433,7 @@
                     <button type="button" onclick={exportJSON} class={btn}>Snapshot .json</button>
                 {/if}
                 {#if isOwner && !publicView}
-                    <button type="button" onclick={togglePublic} class={btn}>{project.is_public ? "Make private" : "Make public"}</button>
+                    <button type="button" onclick={togglePublic} disabled={changingVisibility} class={btn}>{project.is_public ? "Make private" : "Make public"}</button>
                     {#if project.is_public}<button type="button" onclick={copyPublicLink} class={btn}>Copy public link</button>{/if}
                 {/if}
                 {#if canEdit && !publicView}

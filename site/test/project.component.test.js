@@ -4,16 +4,17 @@ import { mount, tick, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import Project from "../src/app/routes/Project.svelte";
 import { auth, catalog, prefs, toasts } from "../src/app/lib/stores.svelte.js";
-import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, addSelectedFiles, createProjectFile, createAttachedFile, removeProjectFile } from "../src/app/data/projects.js";
+import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addSelectedFiles, createProjectFile, createAttachedFile, removeProjectFile } from "../src/app/data/projects.js";
 import { listFileNames, deleteFile } from "../src/app/data/files.js";
-import { addNote, inviteMember, setMemberRole, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
+import { addNote, deleteNote, inviteMember, setMemberRole, setNoteStatus, listEvents, listMembers, listNotes, subscribeProject } from "../src/app/data/collab.js";
 
 vi.mock(import("../src/lib/supabase.js"), () => ({ db: {} }));
 vi.mock(import("../src/app/data/projects.js"), async original => ({ ...await original(),
-    getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn(), addSelectedFiles: vi.fn(),
+    getProject: vi.fn(), projectFiles: vi.fn(), latestSnapshot: vi.fn(), listSnapshots: vi.fn(), getSnapshot: vi.fn(), analyzeProject: vi.fn(), updateProject: vi.fn(), addSelectedFiles: vi.fn(),
     createProjectFile: vi.fn(), createAttachedFile: vi.fn(), removeProjectFile: vi.fn() }));
 vi.mock(import("../src/app/data/collab.js"), async original => ({ ...await original(), listEvents: vi.fn(), listMembers: vi.fn(),
-    listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), inviteMember: vi.fn(), setMemberRole: vi.fn() }));
+    listNotes: vi.fn(), subscribeProject: vi.fn(), addNote: vi.fn(), deleteNote: vi.fn(), inviteMember: vi.fn(), setMemberRole: vi.fn(),
+    setNoteStatus: vi.fn() }));
 vi.mock(import("../src/app/data/files.js"), async original => ({ ...await original(), listFileNames: vi.fn(), deleteFile: vi.fn() }));
 
 const owner = { id: "owner", email: "owner@example.test" };
@@ -66,6 +67,72 @@ test("an unmounted project cannot open a delayed subscription", async () => {
     expect(subscribeProject).not.toHaveBeenCalled();
 });
 
+test("a completed visibility change does not replace the dashboard opened while saving", async () => {
+    const pending = Promise.withResolvers();
+    updateProject.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ ...repo("Geometry"), is_public: true });
+    const go = show();
+    await button("Make public").click();
+    expect(updateProject).toHaveBeenLastCalledWith("Algebra", { is_public: true });
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    pending.resolve({ ...repo("Algebra"), is_public: true });
+    await tick();
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    await button("Make public").click();
+    expect(updateProject).toHaveBeenLastCalledWith("Geometry", { is_public: true });
+    await expect.element(button("Make private")).toBeVisible();
+    updateProject.mockRejectedValueOnce(new Error("Could not update visibility")).mockResolvedValueOnce(repo("Geometry"));
+    await button("Make private").click();
+    await expect.element(button("Make private")).toBeEnabled();
+    await expect.poll(() => toasts.list.at(-1)?.message).toBe("Could not update visibility");
+    await button("Make private").click();
+    await expect.element(button("Make public")).toBeVisible();
+});
+
+test("a note posted to the previous project cannot clear the current note draft", async () => {
+    const pending = Promise.withResolvers();
+    addNote.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(undefined);
+    const go = show();
+    await tab(/^People/).click();
+    const draft = page.getByRole("textbox", { name: "Project note" });
+    await draft.fill("An Algebra note");
+    await button("Post").click();
+    expect(addNote).toHaveBeenLastCalledWith("Algebra", { decl_name: null, kind: "note", body: "An Algebra note" });
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    await tab(/^People/).click();
+    await draft.fill("A Geometry note");
+    await expect.element(button("Post")).toBeEnabled();
+    pending.resolve();
+    await tick();
+    await expect.element(draft).toHaveValue("A Geometry note");
+    await button("Post").click();
+    expect(addNote).toHaveBeenLastCalledWith("Geometry", { decl_name: null, kind: "note", body: "A Geometry note" });
+});
+
+test("a saved role refresh cannot replace membership on a later visit to the same project", async () => {
+    const viewer = { email: "reader@example.test", role: "viewer", user_id: "reader" };
+    const editor = { ...viewer, role: "editor" };
+    const pending = Promise.withResolvers();
+    listMembers.mockResolvedValueOnce([viewer]).mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([]).mockResolvedValueOnce([editor]);
+    setMemberRole.mockResolvedValue(undefined);
+    const go = show();
+    await tab(/^People/).click();
+    const role = page.getByRole("combobox", { name: "Role of reader@example.test" });
+    await role.selectOptions("editor");
+    await vi.waitFor(() => expect(listMembers).toHaveBeenCalledTimes(2));
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    go("Algebra");
+    await expect.element(page.getByRole("heading", { name: "Algebra", exact: true })).toBeVisible();
+    await tab(/^People/).click();
+    await expect.element(role).toHaveValue("editor");
+    pending.resolve([viewer]);
+    await tick();
+    await expect.element(role).toHaveValue("editor");
+});
+
 test("readers can search declarations and follow the blueprint back to the source", async () => {
     show("project_public");
     await button("demo").click();
@@ -92,6 +159,27 @@ test("owners invite a viewer and post a project note with the selected kind", as
     await page.getByRole("combobox", { name: "Kind" }).selectOptions("todo");
     await button("Post").click();
     expect(addNote).toHaveBeenCalledWith("Algebra", { decl_name: null, kind: "todo", body: "Check the helper." });
+});
+
+test("an owner can finish and delete a note after retrying a failed update", async () => {
+    const note = { id: "note-1", decl_name: null, user_id: owner.id, author_email: owner.email,
+        kind: "todo", body: "Check the helper.", status: "open", created_at: "2026-05-02T12:00:00Z" };
+    listNotes.mockResolvedValueOnce([note]).mockResolvedValueOnce([{ ...note, status: "done" }]);
+    setNoteStatus.mockRejectedValueOnce(new Error("Note update unavailable")).mockResolvedValueOnce(undefined);
+    deleteNote.mockResolvedValue(undefined);
+    vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    show();
+    await tab(/^People/).click();
+    await button("Mark done").click();
+    await expect.poll(() => toasts.list.at(-1)?.message).toBe("Note update unavailable");
+    await button("Mark done").click();
+    await expect.element(button("Reopen")).toBeVisible();
+    expect(setNoteStatus).toHaveBeenLastCalledWith(note, "done");
+    await button("Delete").click();
+    expect(deleteNote).not.toHaveBeenCalled();
+    await button("Delete").click();
+    await expect.element(page.getByText(note.body, { exact: true })).not.toBeInTheDocument();
+    expect(deleteNote).toHaveBeenCalledWith({ ...note, status: "done" });
 });
 
 test("an older saved-files lookup cannot replace the choices in a reopened dialog", async () => {
@@ -331,6 +419,34 @@ test("a failed import leaves the selection available for retry and updates the F
     await dialog.getByRole("button", { name: "Add 1 file" }).click();
     await expect.element(tab("Files · 2")).toBeVisible();
     expect(addSelectedFiles.mock.calls).toEqual([[repo("Algebra"), [chosen]], [repo("Algebra"), [chosen]]]);
+});
+
+test("an old attachment refresh cannot overwrite files after visiting the project again", async () => {
+    const chosen = { id: "saved", name: "Two.lean" };
+    const restored = { id: "restored", name: "Restored.lean", content: "" };
+    const pending = Promise.withResolvers();
+    projectFiles.mockResolvedValueOnce(files).mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([]).mockResolvedValueOnce([restored]);
+    listFileNames.mockResolvedValue([chosen]);
+    addSelectedFiles.mockResolvedValue(undefined);
+    const go = show();
+    await tab(/^Files/).click();
+    await button("Add file").click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByRole("checkbox", { name: /Two\.lean/ }).click();
+    await dialog.getByRole("button", { name: "Add 1 file" }).click();
+    await vi.waitFor(() => expect(projectFiles).toHaveBeenCalledTimes(2));
+    expect(addSelectedFiles).toHaveBeenCalledWith(repo("Algebra"), [chosen]);
+    go("Geometry");
+    await expect.element(page.getByRole("heading", { name: "Geometry", exact: true })).toBeVisible();
+    go("Algebra");
+    await expect.element(page.getByRole("heading", { name: "Algebra", exact: true })).toBeVisible();
+    await tab(/^Files/).click();
+    await expect.element(page.getByText("Restored.lean", { exact: true })).toBeVisible();
+    pending.resolve([...files, chosen]);
+    await tick();
+    await expect.element(page.getByText("Restored.lean", { exact: true })).toBeVisible();
+    expect(page.getByText("Two.lean", { exact: true }).elements()).toHaveLength(0);
 });
 
 test.each([false, true])("creating and removing files uses the project's storage (Git = %s)", async git => {
