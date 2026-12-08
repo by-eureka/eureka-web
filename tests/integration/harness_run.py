@@ -351,6 +351,25 @@ def main():
             check_run(controller, extension, Path(directory) / "runs" / "multi-file" / "launch", server, project,
                       {primary: original.replace("by sorry", "two_is_two"), helper: basic}, "verified", "verified",
                       contract, args.export_recovery, compact=True, patch=patch)
+            if args.engine_contract:
+                case, result = engine_result(args.engine_contract, "lift a copied tactic that reads an otherwise unused local")
+                assert result["lemma_names"] == case["expected"]["lemma_names"], result
+                lemma, = result["lemma_names"]
+                dependency = result["content"]
+                proof_line, = (line for line in dependency.splitlines() if line.strip() == "exact True.intro")
+                stub_line = proof_line.removesuffix("exact True.intro") + "sorry"
+                challenge = "theorem demo : True := by sorry"
+                solution = f"theorem demo : True := {lemma} 5"
+                header = "import Demo.Basic\n\n"
+                project = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary, "files": [
+                    {"path": helper, "content": dependency.replace(proof_line, stub_line, 1)},
+                    {"path": primary, "content": header + challenge + "\n"}]}}
+                patch = "\n".join(["*** Begin Patch", "*** Update File: " + primary, "@@", "-" + challenge,
+                                   "+" + solution, "*** Update File: " + helper, "@@", "-" + stub_line,
+                                   "+" + proof_line, "*** End Patch"])
+                check_run(controller, extension, Path(directory) / "runs" / "engine-lifted-project" / "launch",
+                          server, project, {primary: header + solution + "\n", helper: dependency},
+                          "verified", "verified", contract, args.export_recovery, patch=patch)
         finally:
             server.shutdown()
             thread.join()
