@@ -54,7 +54,18 @@ const languages = [
 ];
 let count = 0, checkedSources = 0;
 try {
-    const samples = toolResultCases(contract);
+    const samples = [
+        ["disprove", {
+            name: "disproof with a negative first index",
+            args: {
+                content: "theorem first : False := sorry\ntheorem second : False := sorry\ntheorem third : False := sorry\n",
+                indices: [-3, 1],
+                terminal_tactics: ["exact id"],
+            },
+            expected: { disproved_theorems: ["first", "second"] },
+        }],
+        ...toolResultCases(contract),
+    ];
     // Exercise the native verify-proof command and the Eureka comparator option separately.
     const verify = contract.tools.verify_proof;
     const { use_comparator, ...verifyArgs } = verify.args;

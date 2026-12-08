@@ -74,7 +74,8 @@ export function cliSnippet(origin, tool, body, key = null) {
         else {
             const argument = Array.isArray(value) ? value.join(",")
                 : typeof value === "object" ? JSON.stringify(value) : String(value);
-            flags.push(`--${flag} ${shellQuote(argument)}`);
+            const separator = argument.startsWith("-") ? "=" : " ";
+            flags.push(`--${flag}${separator}${shellQuote(argument)}`);
         }
     }
     const command = `axle ${tool.replace(/_/g, "-")}`;

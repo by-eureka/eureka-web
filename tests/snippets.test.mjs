@@ -72,6 +72,8 @@ print(json.dumps([os.environ["AXLE_API_KEY"], os.environ["AXLE_API_URL"], args, 
     assert.deepEqual(check.files, [source]);
     assert.deepEqual(check.args, ["-", "--names", "a,b", "--no-ignore-imports", "--mathlib-options", "--global-options",
         '{"maxHeartbeats":150}', "--timeout-seconds", "30"]);
+    assert.deepEqual(execute("disprove", { content: source, indices: [-4, 0] }).args, ["-", "--indices=-4,0"]);
+    assert.deepEqual(execute("disprove", { content: source, indices: [0, -4] }).args, ["-", "--indices", "0,-4"]);
     assert.deepEqual(execute("verify_proof", { content: source, formal_statement: "a\n" }).files, ["a\n", source]);
     assert.deepEqual(execute("merge", { documents: ["first\n\n", source, "last"] }).files, ["first\n\n", source, "last"]);
     assert.deepEqual(execute("check", {}).files, [""]);
