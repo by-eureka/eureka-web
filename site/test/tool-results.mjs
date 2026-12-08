@@ -98,19 +98,23 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
         const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
         assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
+        let verificationContent = result.content;
         if (sample.consumer) {
             const documentName = sample.document;
             const block = documentName
                 ? page.getByRole("listitem").filter({ has: page.getByText(documentName, { exact: true }) })
                 : page.getByText("content (as processed)", { exact: true }).locator("../..");
             const source = documentName ? result.documents[documentName].content : result.content;
-            const checkedSource = await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
-            if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checkedSource);
+            const checked = await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
+            verificationContent = checked.processed;
+            if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checked.submitted);
             console.log("Checked " + (documentName ?? sample.name ?? tool + " result") + " in a new workbench tab");
         }
         if (tool === "repair_proofs") {
-            assert.equal(result.repair_stats.apply_terminal_tactics, sample.expected.repair_stats.apply_terminal_tactics);
-            await verifyRepairedSource(page, origin, args, result);
+            await verifyRepairedSource(page, origin, args, result, {
+                statement: sample.formal_statement,
+                candidate: verificationContent,
+            });
         }
     }
     await checkImportPolicy(page, origin, environment);
@@ -190,7 +194,7 @@ async function checkReturnedSource(page, origin, block, source, consumer, enviro
     assert.deepEqual(checked.lean_messages.errors, []);
     assert.deepEqual(checked.failed_declarations, unfinished);
     await page.getByRole("status").filter({ hasText: checked.info.request_id.slice(0, 8) }).waitFor();
-    return withConsumer;
+    return { submitted: withConsumer, processed: checked.content };
 }
 
 async function repairLocalProofs(page, origin, originalArgs, checkedSource) {
@@ -219,29 +223,31 @@ async function repairLocalProofs(page, origin, originalArgs, checkedSource) {
     await verifyRepairedSource(page, origin, originalArgs, repaired);
 }
 
-async function verifyRepairedSource(page, origin, args, repaired) {
+async function verifyRepairedSource(page, origin, args, repaired, {
+    statement = args.content, candidate = repaired.content,
+} = {}) {
     assert.equal(repaired.okay, true);
     assert.notEqual(repaired.content, args.content);
     const sourceBlock = page.getByText("content (as processed)", { exact: true }).locator("../..");
     await sourceBlock.getByRole("button", { name: "Replace editor text", exact: true }).click();
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("menuitem", { name: "Options for verify_proof", exact: true }).click();
-    await page.getByLabel(/^formal_statement/).fill(args.content);
+    await page.getByLabel(/^formal_statement/).fill(statement);
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/verify_proof" && r.request().method() === "POST"),
         page.getByRole("button", { name: "Run verify_proof", exact: true }).click(),
     ]);
     assert.equal(response.status(), 200);
     const request = response.request().postDataJSON();
-    assert.equal(request.content, repaired.content);
-    assert.equal(request.formal_statement, args.content);
+    assert.equal(request.content, candidate);
+    assert.equal(request.formal_statement, statement);
     assert.equal(request.environment, args.environment);
     const verdict = await response.json();
     assert.equal(verdict.okay, true);
     assert.deepEqual(verdict.failed_declarations, []);
     assert.notEqual(verdict.info.request_id, repaired.info.request_id);
     await page.getByRole("status").filter({ hasText: "okay: true" }).filter({ hasText: verdict.info.request_id.slice(0, 8) }).waitFor();
-    console.log("Verified the repaired editor text against the original theorem through the signed-in workbench");
+    console.log("Verified the repaired editor text against its statement through the signed-in workbench");
 }
 
 async function checkImportPolicy(page, origin, environment) {

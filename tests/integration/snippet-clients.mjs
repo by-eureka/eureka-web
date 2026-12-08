@@ -111,13 +111,18 @@ try {
             else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);
             if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, label);
-            if (language === "cli" && sample.consumer) {
+            if (language === "cli" && (sample.consumer || sample.formal_statement)) {
                 const source = sample.document
                     ? await readFile(join(cwd, spec.cli_output.output_dir_default, sample.document + ".lean"), "utf8")
                     : stdout;
-                const checkArgs = { content: source + "\n" + sample.consumer, environment, timeout_seconds: 30 };
-                const checkCode = cliSnippet(origin, "check", checkArgs, key);
+                const content = sample.consumer ? source + "\n" + sample.consumer : source;
+                const checkArgs = { content, environment, timeout_seconds: 30 };
+                const checkTool = sample.formal_statement ? "verify_proof" : "check";
+                if (sample.formal_statement) checkArgs.formal_statement = sample.formal_statement;
+                const checkCode = cliSnippet(origin, checkTool, checkArgs, key);
                 const checked = JSON.parse((await run("sh", ["-c", checkCode], options)).stdout);
+                assert.equal(calls.length, 2, label + " follow-up request");
+                assert.deepEqual([calls[1].path, calls[1].body], ["/api/v1/" + checkTool, checkArgs], label);
                 assert.equal(checked.okay, true, label + " consumer proof");
                 assert.equal(checked.info.environment, environment, label);
                 assert.deepEqual(checked.lean_messages.errors, [], label);
