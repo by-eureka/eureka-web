@@ -264,7 +264,7 @@ def main():
     parser.add_argument("controller", type=Path)
     parser.add_argument("extension", type=Path)
     parser.add_argument("--export-recovery", type=Path)
-    parser.add_argument("--engine-contract", type=Path, help="Use a lifted proof from Engine's tool-result catalog")
+    parser.add_argument("--engine-contract", type=Path, help="Use proofs from Engine's tool-result catalog")
     args = parser.parse_args()
     controller, extension = args.controller.resolve(), args.extension.resolve()
     worker.EUREKA = controller
@@ -314,6 +314,18 @@ def main():
                     job = {"workflow": "autoprove", "lean": challenge, "theorems": [theorem]}
                     check_run(controller, extension, Path(directory) / "runs" / run_id / "launch", server, job,
                               {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                case, result = engine_result(
+                    args.engine_contract, "merge convertible proofs while preserving the original simp rewrite",
+                )
+                theorem = "mergeSimpWitness"
+                witness = case["consumer"].replace("example ", f"theorem {theorem} ", 1)
+                statement, separator, _ = witness.partition(" := by")
+                assert separator, witness
+                challenge = case["args"]["documents"][1] + "\n" + statement + " := sorry\n"
+                solution = result["content"] + "\n" + witness + "\n"
+                job = {"workflow": "autoprove", "lean": challenge, "theorems": [theorem]}
+                check_run(controller, extension, Path(directory) / "runs" / "engine-merge-simp" / "launch",
+                          server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
                 case, result = engine_result(
                     args.engine_contract, "erase a definition while preserving universe parameter order",
                 )
