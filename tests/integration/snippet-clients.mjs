@@ -114,7 +114,8 @@ try {
             if (language === "cli" && (sample.consumer || sample.formal_statement)) {
                 const source = sample.document
                     ? await readFile(join(cwd, spec.cli_output.output_dir_default, sample.document + ".lean"), "utf8")
-                    : stdout;
+                    : spec.cli_output.mode === "lean_stdout" ? stdout : JSON.parse(stdout).content;
+                assert.equal(typeof source, "string", label + " source for consumer proof");
                 const content = sample.consumer ? source + "\n" + sample.consumer : source;
                 const checkArgs = { content, environment, timeout_seconds: 30 };
                 const checkTool = sample.formal_statement ? "verify_proof" : "check";
