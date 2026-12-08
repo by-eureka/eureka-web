@@ -314,6 +314,19 @@ def main():
                     job = {"workflow": "autoprove", "lean": challenge, "theorems": [theorem]}
                     check_run(controller, extension, Path(directory) / "runs" / run_id / "launch", server, job,
                               {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                case, result = engine_result(
+                    args.engine_contract, "erase a definition while preserving universe parameter order",
+                )
+                assert case["contains"] in result["content"], result
+                name = "erasureWitness"
+                statement = (f"theorem {name} :\n"
+                             "    (UniverseErasure.answer.helper.{2, 3, 5} PUnit.unit PUnit.unit).1 =\n"
+                             "      (PUnit.unit : PUnit.{3})")
+                prefix = result["content"] + "\n" + case["consumer"] + "\n" + statement
+                job = {"workflow": "autoprove", "lean": prefix + " := sorry\n", "theorems": [name]}
+                check_run(controller, extension, Path(directory) / "runs" / "engine-erasure" / "launch",
+                          server, job, {TARGET: prefix + " := rfl\n"}, "verified", "verified",
+                          contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
