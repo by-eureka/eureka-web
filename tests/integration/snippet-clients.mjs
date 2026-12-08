@@ -65,11 +65,12 @@ try {
     samples.push(["check", { args: { content: "theorem incomplete : False := by\n  exact True.intro\n" },
         expected: { okay: false }, invalid: true }]);
     for (const sample of proofResults) {
-        if (sample.tool !== "verify_proof" || !sample.tool_errors) continue;
-        const { name, args, okay, failed_declarations, tool_errors } = sample;
-        samples.push(["verify_proof", { name, args, expected: {
-            okay, failed_declarations, tool_messages: { errors: tool_errors },
-        } }]);
+        if (sample.tool !== "verify_proof" || (!sample.tool_errors && !sample.negation)) continue;
+        const { name, args, okay, failed_declarations, tool_errors, negation } = sample;
+        const expected = { okay, failed_declarations };
+        if (tool_errors) expected.tool_messages = { errors: tool_errors };
+        if (negation) expected.negation = negation;
+        samples.push(["verify_proof", { name, args, expected }]);
     }
     for (const [tool, sample] of samples) {
         const args = { environment, timeout_seconds: 30, ...sample.args };
@@ -114,7 +115,10 @@ try {
                     assert.equal(await readFile(join(output, name), "utf8"), declaration.content, label + " " + name);
                 }
             }
-            assert.deepEqual(result.tool_messages.errors, sample.expected?.tool_messages?.errors ?? [], label);
+            const toolErrors = sample.expected?.tool_messages?.errors;
+            if (toolErrors || !sample.expected?.negation || sample.expected.okay) {
+                assert.deepEqual(result.tool_messages.errors, toolErrors ?? [], label);
+            }
             if (sample.invalid) assert.ok(result.lean_messages.errors.length, label);
             else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);

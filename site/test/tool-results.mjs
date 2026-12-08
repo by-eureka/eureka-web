@@ -405,7 +405,15 @@ async function checkVerificationResult(page, origin, environment, sample) {
             .filter({ hasText: "okay: " + okay }).waitFor();
         if (negation) {
             const label = negation.okay ? "content proves the negation" : "does not prove the negation";
-            await scope.getByRole("heading", { name: "Negation " + label, exact: true }).waitFor();
+            const heading = scope.getByRole("heading", { name: "Negation " + label, exact: true });
+            await heading.waitFor();
+            const panel = heading.locator("..");
+            if (negation.failed_declarations.length) {
+                await panel.getByText("failed: " + negation.failed_declarations.join(", "), { exact: true }).waitFor();
+            }
+            for (const messages of Object.values(negation.tool_messages)) {
+                for (const message of messages) await panel.getByText(message, { exact: true }).waitFor();
+            }
         }
         if (result.failed_declarations.length) await checkFailedDeclarations(scope, result.failed_declarations, name);
         const messages = scope.getByText("Tool messages", { exact: true }).locator("../..");
