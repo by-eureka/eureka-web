@@ -3,7 +3,7 @@ import { readFile, rename, writeFile } from "node:fs/promises";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
     const { proofs: cases, history, batch } = JSON.parse(await readFile(casesFile, "utf8"));
-    assert.deepEqual(cases.map(job => job.files.length).sort(), [1, 2]);
+    assert.deepEqual(cases.map(job => job.files.length).sort(), cases.length === 3 ? [1, 1, 2] : [1, 2]);
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
     if (batch) {
@@ -51,7 +51,7 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             await region.getByRole("heading", { name: /checked by Lean/ }).waitFor();
         }
     }
-    console.log("Passed historical edit readback against the packaged harness traces for both recovered proofs");
+    console.log("Passed historical edit readback against the packaged harness traces");
     await page.goto(origin + "/app/prove/" + history);
     await page.getByText("1004 of 1005 succeeded", { exact: true }).waitFor();
     await page.getByText("3: Algebra.α₁, Nat, Algebra.«closed proof»", { exact: true }).waitFor();
@@ -83,7 +83,7 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     await page.getByText("Stopped", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 0);
     console.log("Passed signed-in submission, readback and live cancellation of a two-file proof");
-    console.log("Passed signed-in delivery of the single-file and two-file proofs after worker recovery");
+    console.log(`Passed signed-in delivery of ${cases.length} proofs after worker recovery`);
 }
 
 // Both ways of selecting source must survive a database round trip and a page reload.
