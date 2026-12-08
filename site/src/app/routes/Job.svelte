@@ -185,8 +185,9 @@
             if (e.event === "model_start") { current.set(a, e.turn); const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); }
             else if (e.event === "model") { const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.model = e; tr.startSeq = Math.min(tr.startSeq, e.seq); current.set(a, e.turn); }
             else if (e.event === "tool_start") {
-                const tr = turnOf(a, current.get(a) ?? 0);
+                const tr = turnOf(a, e.turn ?? current.get(a) ?? 0);
                 tr.ts ??= e.ts;
+                tr.startSeq = Math.min(tr.startSeq, e.seq);
                 const call = { start: e, end: null, name: d.name };
                 tr.calls.push(call);
                 if (!openCalls.has(a)) openCalls.set(a, new Map());
@@ -195,7 +196,12 @@
                 const calls = openCalls.get(a);
                 const call = calls?.get(d.call_id);
                 if (call) { call.end = e; calls.delete(d.call_id); }
-                else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); }
+                else {
+                    const tr = turnOf(a, e.turn ?? current.get(a) ?? 0);
+                    tr.ts ??= e.ts;
+                    tr.startSeq = Math.min(tr.startSeq, e.seq);
+                    tr.calls.push({ start: null, end: e, name: d.name });
+                }
             }
             else if (e.event === "child_spawn") { const tr = turnOf(a, current.get(a) ?? 0); tr.spawned.push(d.label ?? d.child); }
             else if (["submit", "finish", "finish_report", "verification_start", "attempt_end", "agent_error", "request_retry", "attempt_start", "run_end", "normalized", "compaction_start", "initial_build", "diagnose_initial_sync"].includes(e.event)) { const tr = turnOf(a ?? "harness", e.event === "attempt_start" ? 0 : current.get(a) ?? 0); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); (tr.marks ??= []).push(e); }

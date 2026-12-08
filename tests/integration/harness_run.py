@@ -218,9 +218,14 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert completed["data"]["reasoning"] == progress_note, completed
     comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,
                   "probes": [e for e in live["pending"] if e["event"] == "tool" and e["data"].get("name") == "lean_check"]}
+    explicit_tool_turns = (controller / "harness/contracts/v1/tool-turns.jsonl").is_file()
+    if explicit_tool_turns:
+        assert [e["turn"] for e in comparison["probes"]] == [1], comparison["probes"]
     if patch:
         edits = [e for e in live["pending"] if e["event"] in ("tool_start", "tool") and e["data"].get("name") == "apply_patch"]
         assert [e["event"] for e in edits] == ["tool_start", "tool"], edits
+        if explicit_tool_turns:
+            assert [e["turn"] for e in edits] == [2, 2], edits
         assert edits[1]["data"]["error"] is False
         assert {f["path"]: f["content"] for f in edits[1]["data"]["changed"]} == expected
         for e in edits:

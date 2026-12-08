@@ -104,6 +104,23 @@ test("interleaved agents with the same provider call id keep their own tool resu
     expect(timeline().getByText("1/1 ok", { exact: true }).elements()).toHaveLength(0);
 });
 
+test("a timeline keeps recorded tool turns when the corresponding model rows are absent", async () => {
+    listJobEvents.mockResolvedValue([
+        event(4, "tool_start", { call_id: "check", name: "lean_check" }, "lead", 7),
+        event(5, "tool", { call_id: "check", name: "lean_check", summary: { succeeded: 1, total: 1 } }, "lead", 7),
+        event(6, "tool", { call_id: "sync", name: "lean_sync", summary: { errors: 0, path: "Main.lean" } }, "lead", 8),
+        event(7, "model", { text: "Finish the proof." }, "lead", 9),
+        event(8, "tool", { call_id: "old", name: "lean_check", summary: { succeeded: 2, total: 2 } }, "lead", null),
+    ]);
+    show();
+    await expect.element(timeline().getByText("turn 7", { exact: true })).toBeVisible();
+    const turns = timeline().getByRole("listitem");
+    await expect.element(turns.filter({ has: page.getByText("turn 7", { exact: true }) }).getByText("1/1 ok")).toBeVisible();
+    await expect.element(turns.filter({ has: page.getByText("turn 8", { exact: true }) }).getByText(/checked Main\.lean with Lean/)).toBeVisible();
+    await expect.element(turns.filter({ has: page.getByText("turn 9", { exact: true }) }).getByText("2/2 ok")).toBeVisible();
+    expect(timeline().getByText(/^turn [789]$/).elements().map(node => node.textContent)).toEqual(["turn 7", "turn 8", "turn 9"]);
+});
+
 test.each([
     ["read_file", "null", "read", "ERROR: tool arguments must be a JSON object"],
     ["spawn_subagents", '{"tasks":{"label":"helper","instructions":"Read the proof"}}', "requested subagents", "ERROR: tasks must be an array"],

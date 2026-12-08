@@ -65,14 +65,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '269557f16c8fd85581fd49317d797a6edb5c83ac' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'c2306957d41c9981f8a6dd1bddade390d15bf884' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '924add2a3163c6c080b4f85061331ff1762dd696' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'd7033016b7eb1f34907e54e39ebb83396910f60e' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
           path: extension
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
