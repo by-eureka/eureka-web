@@ -298,17 +298,19 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
                           {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
             if args.engine_contract:
-                case, result = engine_result(
-                    args.engine_contract, "close different open goals with different terminal tactics",
-                )
-                assert result["okay"] is True, result
-                assert result["repair_stats"]["apply_terminal_tactics"] == (
-                    case["expected"]["repair_stats"]["apply_terminal_tactics"]
-                ), result
-                assert case["contains"] in result["content"], result
-                job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": ["pairing"]}
-                check_run(controller, extension, Path(directory) / "runs" / "engine-repair" / "launch", server, job,
-                          {TARGET: result["content"]}, "verified", "verified", contract, args.export_recovery)
+                for run_id, name, theorem in (
+                    ("engine-repair", "close different open goals with different terminal tactics", "pairing"),
+                    ("engine-branch-repair", "close an open named tactic branch", "answer"),
+                ):
+                    case, result = engine_result(args.engine_contract, name)
+                    assert result["okay"] is True, result
+                    assert result["repair_stats"]["apply_terminal_tactics"] == (
+                        case["expected"]["repair_stats"]["apply_terminal_tactics"]
+                    ), result
+                    assert case["contains"] in result["content"], result
+                    job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": [theorem]}
+                    check_run(controller, extension, Path(directory) / "runs" / run_id / "launch", server, job,
+                              {TARGET: result["content"]}, "verified", "verified", contract, args.export_recovery)
                 for run_id, name, theorem in (
                     ("engine-merge", "merge declarations across renamed Lean universes", "identity"),
                     ("engine-merge-type", "merge an unfolded theorem into the original challenge", "first"),
