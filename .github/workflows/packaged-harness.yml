@@ -145,6 +145,7 @@ jobs:
             test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
+            test -s "$RUNNER_TEMP/recovery/engine-unnamed-lift/expected.json"
           else
             "$python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
           fi
