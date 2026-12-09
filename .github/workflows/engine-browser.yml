@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ ((github.base_ref || github.ref_name) == 'dev' && 'a076fa4c9e6c638517cf4776139fa5045b06a9d1' || 'f172b20f5c23f53dd259275fa11e4fbb65f16076') }}
+          ref: ${{ ((github.base_ref || github.ref_name) == 'dev' && '62500bf0d0824cf70a2b8223d2f3d2ca28e41925' || 'f172b20f5c23f53dd259275fa11e4fbb65f16076') }}
           path: engine
           persist-credentials: false
       - uses: ./web/.github/actions/engine-browser

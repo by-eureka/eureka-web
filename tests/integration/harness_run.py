@@ -361,6 +361,15 @@ def main():
                 solution = repaired["content"] + "\n" + case["consumer"] + "\n"
                 check_run(controller, extension, Path(directory) / "runs" / "engine-generated-repair" / "launch",
                           server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                case, result = engine_result(
+                    args.engine_contract, "copy a macro tactic that renames an unnamed hypothesis",
+                )
+                assert result["lemma_names"] == case["expected"]["lemma_names"], result
+                assert case["contains"] in result["content"], result
+                job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": ["answer"]}
+                solution = result["content"] + "\n" + case["consumer"] + "\n"
+                check_run(controller, extension, Path(directory) / "runs" / "engine-unnamed-lift" / "launch",
+                          server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"

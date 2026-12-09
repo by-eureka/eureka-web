@@ -79,7 +79,7 @@ jobs:
         if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'a076fa4c9e6c638517cf4776139fa5045b06a9d1' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '62500bf0d0824cf70a2b8223d2f3d2ca28e41925' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -145,6 +145,7 @@ jobs:
             test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
+            test -s "$RUNNER_TEMP/recovery/engine-unnamed-lift/expected.json"
           else
             "$python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
           fi
