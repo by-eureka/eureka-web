@@ -79,7 +79,7 @@ jobs:
         if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '7bdd933937b4e53038e2ddc6ed1f4fefa880bf15' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
