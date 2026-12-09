@@ -158,7 +158,53 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             await checkSavedDiagnostic(page, origin, environment, sample);
         }
     }
+    await checkDeadlineRecovery(page, origin, environment);
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
+}
+
+async function checkDeadlineRecovery(page, origin, environment) {
+    const content = "import Init\n#eval IO.sleep 1500\ntheorem recoveredDeadline : True := trivial\n";
+    const share = encodeShare("check", { content, environment, timeout_seconds: 1 });
+    await page.goto(origin + "/app/" + share.replace("#", "?"));
+
+    async function runCheck(timeout) {
+        const [response] = await Promise.all([
+            page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
+            page.getByRole("button", { name: "Run check", exact: true }).click(),
+        ]);
+        assert.equal(response.status(), 200);
+        assert.partialDeepStrictEqual(response.request().postDataJSON(), { content, environment, timeout_seconds: timeout });
+        const result = await response.json();
+        assert.equal(result.info.cached_response, false);
+        return result;
+    }
+
+    const expired = await runCheck(1);
+    assert.equal(expired.error_type, "LeanTimeout");
+    assert.equal(expired.error, "lean worker timeout after 1.0s");
+    assert.equal(expired.okay, undefined);
+    const liveAlert = page.getByRole("alert").filter({ hasText: expired.error });
+    await liveAlert.getByRole("heading", { name: /^Timed out/ }).waitFor();
+    await liveAlert.getByText("timeout_seconds", { exact: true }).waitFor();
+
+    await page.getByRole("button", { name: "Tools", exact: true }).click();
+    await page.getByRole("menuitem", { name: "Options for check", exact: true }).click();
+    const form = page.getByRole("form", { name: "check arguments" });
+    const timeout = form.getByRole("spinbutton", { name: /^timeout_seconds/ });
+    if (!await timeout.isVisible()) await form.locator("summary").click();
+    await timeout.fill("10");
+    const completed = await runCheck(10);
+    assert.equal(completed.okay, true);
+    assert.deepEqual(completed.failed_declarations, []);
+    assert.notEqual(completed.info.request_id, expired.info.request_id);
+    await page.getByRole("status").filter({ hasText: "okay: true" })
+        .filter({ hasText: completed.info.request_id.slice(0, 8) }).waitFor();
+
+    const savedTimeout = await openSavedResponse(page, origin, expired.info.request_id);
+    await savedTimeout.getByRole("alert").getByText(expired.error, { exact: true }).waitFor();
+    const savedCompletion = await openSavedResponse(page, origin, completed.info.request_id);
+    await savedCompletion.getByRole("status").filter({ hasText: "okay: true" }).waitFor();
+    console.log("Passed the real Lean deadline, successful retry and both saved Workbench results");
 }
 
 async function checkProofStates(page, source, result) {
