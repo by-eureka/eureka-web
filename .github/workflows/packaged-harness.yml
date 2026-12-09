@@ -65,21 +65,21 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'c2306957d41c9981f8a6dd1bddade390d15bf884' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'dd533f6177699344038708f9e28ec9eaf019417b' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'd7033016b7eb1f34907e54e39ebb83396910f60e' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '7d13319e671b88b38a36e097e10fa6fe0d37b6f3' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
           path: extension
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '7d314d9b2d6d935a964710a67fe3f72159a4f461' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5' }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -144,6 +144,7 @@ jobs:
             test -s "$RUNNER_TEMP/recovery/engine-merge-simp/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
+            test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
           else
             "$python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
           fi
