@@ -151,7 +151,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     });
     const proofResults = JSON.parse(await readFile(join(dirname(contractPath), "proof-results.json"), "utf8"));
     for (const sample of proofResults) {
-        if (sample.tool === "verify_proof" && (sample.negation || sample.okay === false)) {
+        if (sample.tool === "verify_proof") {
             await checkVerificationResult(page, origin, environment, sample);
         }
         if (sample.tool === "check" && !sample.okay && sample.failed_declarations?.length) {
@@ -395,7 +395,7 @@ async function openSavedResponse(page, origin, requestId) {
 }
 
 async function checkVerificationResult(page, origin, environment, sample) {
-    const { name, args, okay, failed_declarations, negation, tool_errors } = sample;
+    const { name, args, okay, failed_declarations, negation, tool_errors, comparator_verdict } = sample;
     const share = encodeShare("verify_proof", { ...args, environment });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
     const [response] = await Promise.all([
@@ -409,6 +409,7 @@ async function checkVerificationResult(page, origin, environment, sample) {
     assert.equal(result.okay, okay, name);
     if (failed_declarations) assert.deepEqual(result.failed_declarations, failed_declarations, name);
     if (tool_errors) assert.deepEqual(result.tool_messages.errors, tool_errors, name);
+    if (comparator_verdict) assert.equal(result.comparator.verdict, comparator_verdict, name);
     if (negation) {
         assert.equal(result.negation.okay, negation.okay, name);
         assert.deepEqual(result.negation.failed_declarations, negation.failed_declarations, name);
@@ -418,8 +419,10 @@ async function checkVerificationResult(page, origin, environment, sample) {
     }
 
     async function checkVerdicts(scope) {
-        await scope.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) })
-            .filter({ hasText: "okay: " + okay }).waitFor();
+        const status = scope.getByRole("status").filter({ hasText: result.info.request_id.slice(0, 8) })
+            .filter({ hasText: "okay: " + okay });
+        await status.waitFor();
+        if (comparator_verdict) await status.getByText("Comparator: " + comparator_verdict, { exact: true }).waitFor();
         if (negation) {
             const label = negation.okay ? "content proves the negation" : "does not prove the negation";
             const heading = scope.getByRole("heading", { name: "Negation " + label, exact: true });
@@ -433,6 +436,7 @@ async function checkVerificationResult(page, origin, environment, sample) {
             }
         }
         if (result.failed_declarations.length) await checkFailedDeclarations(scope, result.failed_declarations, name);
+        else assert.equal(await scope.getByRole("heading", { name: "Failed declarations", exact: true }).count(), 0, name);
         const messages = scope.getByText("Tool messages", { exact: true }).locator("../..");
         for (const message of result.tool_messages.errors) await messages.getByText(message, { exact: true }).waitFor();
     }
