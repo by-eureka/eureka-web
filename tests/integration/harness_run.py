@@ -32,16 +32,20 @@ LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
 NOTE = "Reviewed the submitted theorem."
 
 
-def engine_result(catalog, name):
-    case, = (case for case in json.loads(catalog.read_text())["additional_cases"]
-             if case["name"] == name)
-    args = dict(case["args"], environment=os.environ["EUREKA_ENGINE_ENVIRONMENT"])
-    url = os.environ["EUREKA_ENGINE_URL"].rstrip("/") + "/api/v1/" + case["tool"]
-    req = Request(url, data=json.dumps(args).encode(), headers={"Content-Type": "application/json"})
+def engine_tool(tool, args):
+    body = dict(args, environment=os.environ["EUREKA_ENGINE_ENVIRONMENT"])
+    url = os.environ["EUREKA_ENGINE_URL"].rstrip("/") + "/api/v1/" + tool
+    req = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=30) as response:
         result = json.load(response)
     assert not result["lean_messages"]["errors"] and not result["tool_messages"]["errors"], result
-    return case, result
+    return result
+
+
+def engine_result(catalog, name):
+    case, = (case for case in json.loads(catalog.read_text())["additional_cases"]
+             if case["name"] == name)
+    return case, engine_tool(case["tool"], case["args"])
 
 
 def lifted_proof(catalog):
@@ -346,6 +350,17 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / "engine-erasure" / "launch",
                           server, job, {TARGET: prefix + " := rfl\n"}, "verified", "verified",
                           contract, args.export_recovery)
+                case, erased = engine_result(args.engine_contract, "erase a written have in a generated theorem")
+                assert case["contains"] in erased["content"], erased
+                repaired = engine_tool("repair_proofs", {
+                    "content": erased["content"], "names": case["args"]["names"],
+                    "repairs": ["apply_terminal_tactics"], "terminal_tactics": case["repair"]["terminal_tactics"],
+                })
+                assert repaired["repair_stats"]["apply_terminal_tactics"] == case["repair"]["applied"], repaired
+                job = {"workflow": "autoprove", "lean": erased["content"], "theorems": case["unfinished"]}
+                solution = repaired["content"] + "\n" + case["consumer"] + "\n"
+                check_run(controller, extension, Path(directory) / "runs" / "engine-generated-repair" / "launch",
+                          server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"
