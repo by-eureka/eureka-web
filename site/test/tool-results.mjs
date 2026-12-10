@@ -36,7 +36,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
     }]);
     cases.push(["extract_proof_states", {
         name: "proof states with an explicit import",
-        args: { content: "import Init\ntheorem complete : True := by\n  trivial\n" },
+        args: { content: "import Init\ntheorem complete : True := by\n  trivial" },
         expected: { truncated: false, proof_states: [
             { line: 2, proof_state: "⊢ True" },
             { line: 3, proof_state: "no goals" },
@@ -46,7 +46,7 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         name: "goals for an unfinished nested proof",
         args: {
             content: "import Init\ntheorem unfinished (n : Nat) : n = n := by\n" +
-                "  have nested : True := by\n",
+                "  have nested : True := by",
             ignore_imports: false,
         },
         leanError: "unsolved goals",
