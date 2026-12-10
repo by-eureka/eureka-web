@@ -93,6 +93,26 @@ def mutual_lifted_proofs(catalog):
     return {"workflow": "autoprove", "lean": challenge["content"], "theorems": names}, proof
 
 
+def extracted_proof_project(catalog):
+    case, result = engine_result(catalog, "extract a proof with declarations named by term-local opens")
+    theorem = case["document"]
+    document = result["documents"][theorem]
+    for field, value in case["expected"]["documents"][theorem].items():
+        assert document[field] == value, document
+    dependency = document["content"]
+    assert "def unrelated" not in dependency, dependency
+
+    primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
+    header = "import Demo.Basic\n\n"
+    challenge = header + "theorem demo : True := by sorry\n"
+    solution = header + f"theorem demo : True := {theorem}\n" + case["consumer"] + "\n"
+    job = {"workflow": "autoprove", "theorems": ["demo"], "spec": {"primary": primary, "files": [
+        {"path": primary, "content": challenge},
+        {"path": helper, "content": dependency},
+    ]}}
+    return job, {primary: solution, helper: dependency}
+
+
 def check_partial_repair_is_rejected(controller, base, job, tactics):
     first, second = job["theorems"]
     partial = repair_local_bindings(job["lean"], [first], tactics)
@@ -501,6 +521,10 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / "engine-lifted-project" / "launch",
                           server, project, {primary: header + solution + "\n", helper: dependency},
                           "verified", "verified", contract, args.export_recovery, patch=patch)
+                job, solution = extracted_proof_project(args.engine_contract)
+                base = Path(directory) / "runs" / "engine-extracted-project" / "launch"
+                check_run(controller, extension, base, server, job, solution,
+                          "verified", "verified", contract, args.export_recovery)
         finally:
             server.shutdown()
             thread.join()
