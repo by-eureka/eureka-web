@@ -58,6 +58,23 @@ def lifted_proof(catalog):
     return candidate.replace(marker, statement + " := sorry"), candidate, result["lemma_names"]
 
 
+def repaired_local_proofs(catalog, name):
+    case, erased = engine_result(catalog, name)
+    for field, value in case.get("expected", {}).items():
+        assert erased[field] == value, erased
+    if "contains" in case:
+        assert case["contains"] in erased["content"], erased
+    names = case["unfinished"]
+    repaired = engine_tool("repair_proofs", {
+        "content": erased["content"], "names": names,
+        "repairs": ["apply_terminal_tactics"], "terminal_tactics": case["repair"]["terminal_tactics"],
+    })
+    assert repaired["okay"] is True, repaired
+    assert repaired["repair_stats"]["apply_terminal_tactics"] == case["repair"]["applied"], repaired
+    job = {"workflow": "autoprove", "lean": erased["content"], "theorems": names}
+    return job, repaired["content"] + "\n" + case["consumer"] + "\n"
+
+
 def export_recovery(base, recheck, destination, job, expected, rejected_tool):
     """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
     winner, = recheck.glob("store/pool-*/results/**/winner/project")
@@ -350,17 +367,13 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / "engine-erasure" / "launch",
                           server, job, {TARGET: prefix + " := rfl\n"}, "verified", "verified",
                           contract, args.export_recovery)
-                case, erased = engine_result(args.engine_contract, "erase a written have in a generated theorem")
-                assert case["contains"] in erased["content"], erased
-                repaired = engine_tool("repair_proofs", {
-                    "content": erased["content"], "names": case["args"]["names"],
-                    "repairs": ["apply_terminal_tactics"], "terminal_tactics": case["repair"]["terminal_tactics"],
-                })
-                assert repaired["repair_stats"]["apply_terminal_tactics"] == case["repair"]["applied"], repaired
-                job = {"workflow": "autoprove", "lean": erased["content"], "theorems": case["unfinished"]}
-                solution = repaired["content"] + "\n" + case["consumer"] + "\n"
-                check_run(controller, extension, Path(directory) / "runs" / "engine-generated-repair" / "launch",
-                          server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                for run_id, name in (
+                    ("engine-generated-repair", "erase a written have in a generated theorem"),
+                    ("engine-mutual-erasure", "preserve different inferred binding types in a mutual proof block"),
+                ):
+                    job, solution = repaired_local_proofs(args.engine_contract, name)
+                    check_run(controller, extension, Path(directory) / "runs" / run_id / "launch",
+                              server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
                 case, result = engine_result(
                     args.engine_contract, "copy a macro tactic that renames an unnamed hypothesis",
                 )
