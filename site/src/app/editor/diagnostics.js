@@ -5,7 +5,7 @@
 import { setDiagnostics, lintGutter } from "@codemirror/lint";
 
 // Lean counts Unicode characters while CodeMirror indexes UTF-16 code units.
-export function offsetAtColumn(line, column = 0) {
+export function offsetAtColumn(line, column) {
     let remaining = Math.max(0, column);
     let offset = line.from;
     for (const character of line.text) {
@@ -23,13 +23,14 @@ export function toDiagnostics(doc, messages) {
     for (const m of messages) {
         if (m.line == null || m.line < 1 || m.line > doc.lines) continue;
         const line = doc.line(m.line);
-        const from = offsetAtColumn(line, m.col ?? 0);
+        const column = Math.max(0, m.col ?? 0);
+        const from = offsetAtColumn(line, column);
         let to = from;
         if (m.endLine != null && m.endLine >= m.line && m.endLine <= doc.lines) {
             const endLine = doc.line(m.endLine);
             to = offsetAtColumn(endLine, m.endCol ?? 0);
         }
-        if (to <= from) to = offsetAtColumn(line, Math.max(0, m.col ?? 0) + 1);
+        if (to <= from) to = offsetAtColumn(line, column + 1);
         out.push({
             from,
             to: Math.max(from, to),
