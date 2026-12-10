@@ -159,13 +159,18 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             await checkSavedDiagnostic(page, origin, environment, sample);
         }
     }
-    await checkDeadlineRecovery(page, origin, environment);
+    for (const ignoreImports of [true, false]) {
+        await checkDeadlineRecovery(page, origin, environment, ignoreImports);
+    }
     console.log("Passed all " + cases.length + " compiled Lean tool results through the signed-in workbench");
 }
 
-async function checkDeadlineRecovery(page, origin, environment) {
-    const content = "import Init\n#eval IO.sleep 1500\ntheorem recoveredDeadline : True := trivial\n";
-    const share = encodeShare("check", { content, environment, timeout_seconds: 1 });
+async function checkDeadlineRecovery(page, origin, environment, ignoreImports) {
+    const content = ignoreImports
+        ? "import Init\n#eval IO.sleep 1500\ntheorem recoveredDeadline : True := trivial\n"
+        : "import Lean.Environment\n#eval IO.sleep 1500\n" +
+          "theorem recoveredStrictDeadline (env : Lean.Environment) : env = env := rfl\n";
+    const share = encodeShare("check", { content, environment, ignore_imports: ignoreImports, timeout_seconds: 1 });
     await page.goto(origin + "/app/" + share.replace("#", "?"));
 
     async function runCheck(timeout) {
@@ -174,7 +179,9 @@ async function checkDeadlineRecovery(page, origin, environment) {
             page.getByRole("button", { name: "Run check", exact: true }).click(),
         ]);
         assert.equal(response.status(), 200);
-        assert.partialDeepStrictEqual(response.request().postDataJSON(), { content, environment, timeout_seconds: timeout });
+        const request = response.request().postDataJSON();
+        assert.partialDeepStrictEqual(request, { content, environment, timeout_seconds: timeout });
+        assert.equal(request.ignore_imports ?? true, ignoreImports);
         const result = await response.json();
         assert.equal(result.info.cached_response, false);
         return result;
@@ -197,6 +204,7 @@ async function checkDeadlineRecovery(page, origin, environment) {
     const completed = await runCheck(10);
     assert.equal(completed.okay, true);
     assert.deepEqual(completed.failed_declarations, []);
+    assert.equal(completed.content, content);
     assert.notEqual(completed.info.request_id, expired.info.request_id);
     await page.getByRole("status").filter({ hasText: "okay: true" })
         .filter({ hasText: completed.info.request_id.slice(0, 8) }).waitFor();
@@ -205,7 +213,10 @@ async function checkDeadlineRecovery(page, origin, environment) {
     await savedTimeout.getByRole("alert").getByText(expired.error, { exact: true }).waitFor();
     const savedCompletion = await openSavedResponse(page, origin, completed.info.request_id);
     await savedCompletion.getByRole("status").filter({ hasText: "okay: true" }).waitFor();
-    console.log("Passed the real Lean deadline, successful retry and both saved Workbench results");
+    const processed = savedCompletion.getByText("content (as processed)", { exact: true })
+        .locator("../..").locator("pre code");
+    assert.equal(await processed.textContent(), content);
+    console.log(`Passed the ${ignoreImports ? "cached" : "strict"}-import Lean deadline, retry and saved Workbench results`);
 }
 
 async function checkProofStates(page, source, result) {
