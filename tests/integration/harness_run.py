@@ -58,6 +58,52 @@ def lifted_proof(catalog):
     return candidate.replace(marker, statement + " := sorry"), candidate, result["lemma_names"]
 
 
+def repair_local_bindings(source, names, tactics):
+    return engine_tool("repair_proofs", {
+        "content": source, "names": names,
+        "repairs": ["apply_terminal_tactics"], "terminal_tactics": tactics,
+    })
+
+
+def repaired_local_proofs(case, erased):
+    for field, value in case.get("expected", {}).items():
+        assert erased[field] == value, erased
+    if "contains" in case:
+        assert case["contains"] in erased["content"], erased
+    names = case["unfinished"]
+    repaired = repair_local_bindings(erased["content"], names, case["repair"]["terminal_tactics"])
+    assert repaired["okay"] is True, repaired
+    assert repaired["repair_stats"]["apply_terminal_tactics"] == case["repair"]["applied"], repaired
+    job = {"workflow": "autoprove", "lean": erased["content"], "theorems": names}
+    return job, repaired["content"] + "\n" + case["consumer"] + "\n"
+
+
+def check_partial_repair_is_rejected(controller, base, job, tactics):
+    first, second = job["theorems"]
+    partial = repair_local_bindings(job["lean"], [first], tactics)
+    checked = engine_tool("check", {"content": partial["content"]})
+    assert checked["failed_declarations"] == [second], checked
+
+    candidate = base / "partial.lean"
+    candidate.write_text(partial["content"])
+    store = base / "partial-store"
+    store.mkdir()
+    result = subprocess.run(
+        [controller / "harness/target/debug/harness", "--template", base / "problem",
+         "--store", store, "--packages", os.environ["HARNESS_PACKAGES"],
+         "--trace", base / "partial-trace.jsonl", "--verify-only", candidate],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode != 0, result.stdout
+    receipt, = store.glob("pool-*/attempts/reverification/result.json")
+    rejected = json.loads(receipt.read_text())
+    schema = json.loads((controller / "harness/contracts/v1/reverification-result.schema.json").read_text())
+    Draft202012Validator(schema).validate(rejected)
+    assert rejected["status"] == "rejected" and "sorryAx" in rejected["detail"], rejected
+    assert not list(store.glob("pool-*/results/**/winner/project"))
+    print(f"engine-mutual-erasure: Comparator rejected the candidate with {second} unfinished", flush=True)
+
+
 def export_recovery(base, recheck, destination, job, expected, rejected_tool):
     """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
     winner, = recheck.glob("store/pool-*/results/**/winner/project")
@@ -350,17 +396,17 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / "engine-erasure" / "launch",
                           server, job, {TARGET: prefix + " := rfl\n"}, "verified", "verified",
                           contract, args.export_recovery)
-                case, erased = engine_result(args.engine_contract, "erase a written have in a generated theorem")
-                assert case["contains"] in erased["content"], erased
-                repaired = engine_tool("repair_proofs", {
-                    "content": erased["content"], "names": case["args"]["names"],
-                    "repairs": ["apply_terminal_tactics"], "terminal_tactics": case["repair"]["terminal_tactics"],
-                })
-                assert repaired["repair_stats"]["apply_terminal_tactics"] == case["repair"]["applied"], repaired
-                job = {"workflow": "autoprove", "lean": erased["content"], "theorems": case["unfinished"]}
-                solution = repaired["content"] + "\n" + case["consumer"] + "\n"
-                check_run(controller, extension, Path(directory) / "runs" / "engine-generated-repair" / "launch",
-                          server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                for run_id, name in (
+                    ("engine-generated-repair", "erase a written have in a generated theorem"),
+                    ("engine-mutual-erasure", "preserve different inferred binding types in a mutual proof block"),
+                ):
+                    case, erased = engine_result(args.engine_contract, name)
+                    job, solution = repaired_local_proofs(case, erased)
+                    base = Path(directory) / "runs" / run_id / "launch"
+                    check_run(controller, extension, base, server, job, {TARGET: solution},
+                              "verified", "verified", contract, args.export_recovery)
+                    if run_id == "engine-mutual-erasure":
+                        check_partial_repair_is_rejected(controller, base, job, case["repair"]["terminal_tactics"])
                 case, result = engine_result(
                     args.engine_contract, "copy a macro tactic that renames an unnamed hypothesis",
                 )
