@@ -26,6 +26,7 @@ import worker
 from harness_resume import restart_before_delivery
 
 TARGET = "Proofs/Solution.lean"
+REFUTATION = "Proofs/EurekaRefutationSolution.lean"
 OPEN = "theorem demo : 1 + 1 = 2 := by sorry\n"
 PROOF = "theorem demo : 1 + 1 = 2 := by decide\n"
 LONG_PROOF = "theorem demo : 1 + 1 = 2 := by\n  show 1 + 1 = 2\n  decide\n"
@@ -108,18 +109,24 @@ def export_recovery(base, recheck, destination, job, expected, rejected_tool):
     """Copy the controller's published files and the inputs a fresh worker uses to recover them."""
     winner, = recheck.glob("store/pool-*/results/**/winner/project")
     pool, = recheck.glob("store/pool-*")
-    paths = [base / "meta.json", base / "run/trace.jsonl"]
+    meta = base / "meta.json"
+    original = json.loads(meta.read_text())["files"]
+    paths = [meta, base / "run/trace.jsonl"]
+    paths.extend(base / "problem" / name for name in original)
     for source in (pool / "source", winner):
         manifest = source / "proof-files.json"
         if manifest.is_file():
             paths.append(manifest)
-    for name in expected:
-        paths.extend((base / "problem" / name, winner / name))
+    paths.extend(winner / name for name in expected)
+    if job["workflow"] == "disprove":
+        prepared, = (base / "run/store").glob("pool-*/source")
+        paths.append(prepared / "proof-files.json")
+        paths.extend(prepared / name for name in expected)
     for source in paths:
         target = destination / "launch" / source.relative_to(base)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
-    inputs = {**job, "lean": (base / "problem" / next(iter(expected))).read_text()}
+    inputs = {**job, "lean": (base / "problem" / original[0]).read_text()}
     (destination / "expected.json").write_text(json.dumps({"job": inputs, "files": [
         {"path": name, "content": content} for name, content in expected.items()], "rejected_tool": rejected_tool}))
 
@@ -136,6 +143,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     workflow = job["workflow"]
     built = harness_jobs.build(job, template, controller)
     (base / "meta.json").write_text(json.dumps({"files": built["files"], "workflow": workflow}))
+    live = worker.new_trace_state(worker.sources_of(base))
     turns = 0
     overflowed = False
     summaries = 0
@@ -185,8 +193,8 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
             edits = [call("apply_patch", {"patch": patch})]
         else:
             edits = [call("write_file", {"path": p, "content": content})
-                     for p, content in expected.items() if content != built["sources"][p]]
-        if workflow == "autoprove":
+                     for p, content in expected.items() if content != built["sources"].get(p)]
+        if workflow in ("autoprove", "disprove"):
             edits.append(call("submit", {}))
         if compact:
             server.stream_prefix = [{"type": "response.reasoning_summary_text.delta", "delta": progress_note}]
@@ -231,9 +239,13 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
     assert observed["files"] == [{"path": path, "content": text} for path, text in expected.items()], observed
     if workflow == "review":
         assert observed["report"] == NOTE, observed
-    live = worker.read_trace(trace, worker.new_trace_state(built["sources"]))
+    worker.read_run_trace(run, live)
     assert live["agents"][record["id"]]["status"] == verdict, live["agents"]
     assert live["tracker"].files(record["id"]) == expected
+    if workflow == "disprove":
+        edit, = [e["data"] for e in live["pending"] if e["event"] == "tool" and
+                 e["data"].get("name") == "write_file" and not e["data"]["error"]]
+        assert {file["path"]: file["content"] for file in edit["changed"]} == expected
     # The two proof calls each use 11 input and 7 output tokens. A context handoff
     # is a third billable model call, while the number of proof turns stays at two.
     usage = {"input_tokens": 53, "cached_input_tokens": 8, "output_tokens": 26, "reasoning_tokens": 3} if compact else {
@@ -266,7 +278,7 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         assert [(n, text) for n, text in deltas if text] == [(1, abandoned_note), (2, progress_note)], deltas
         completed, = [r for r in live["pending"] if r["event"] == "model" and r["turn"] == 2]
         assert completed["data"]["reasoning"] == progress_note, completed
-    comparison = {"paths": built["files"], "result": observed, "usage": usage, "turns": turns, "preview": preview,
+    comparison = {"paths": list(expected), "result": observed, "usage": usage, "turns": turns, "preview": preview,
                   "probes": [e for e in live["pending"] if e["event"] == "tool" and e["data"].get("name") == "lean_check"]}
     explicit_tool_turns = (controller / "harness/contracts/v1/tool-turns.jsonl").is_file()
     if explicit_tool_turns:
@@ -292,21 +304,21 @@ def check_run(controller, extension, base, server, job, expected, verdict, web_s
         incomplete = harness_jobs.collect(run, log)
         assert incomplete["status"] == "none" and not incomplete["files"], incomplete
         assert dependency in incomplete["report"], incomplete
-    if workflow == "autoprove":
+    if workflow in ("autoprove", "disprove"):
         # The Web worker uses the captured attempt and its original template when it has to
         # recheck a submitted proof. The model is idle and only the fresh verifier can publish.
         assert record["id"] in live["submitted"], live["submitted"]
         winners[0].parent.rename(base / "original-winner")
         assert harness_jobs.collect(run, log)["status"] == "none"
         artifacts = Path(live["agents"][record["id"]]["artifacts"])
-        restart_before_delivery(base.parents[2], controller, job_id, artifacts, observed["files"])
+        restart_before_delivery(base.parents[2], controller, job_id, artifacts, observed["files"], workflow=workflow)
         check_dir = base / ("recheck-" + record["id"])
         receipt, = check_dir.glob("store/pool-*/attempts/reverification/result.json")
         verified = json.loads(receipt.read_text())
         schema = json.loads((controller / "harness/contracts/v1/reverification-result.schema.json").read_text())
         Draft202012Validator(schema).validate(verified)
         assert verified["status"] == "verified" and verified["detail"] is None, verified
-        assert harness_jobs.read_candidate(verified["candidate"], built["files"]) == observed["files"]
+        assert harness_jobs.read_candidate(verified["candidate"], list(expected)) == observed["files"]
         assert (receipt.parent / "verification.txt").is_file()
         assert turns == 2 and not server.errors
         if export is not None:
@@ -348,6 +360,19 @@ def main():
                 check_run(controller, extension, Path(directory) / "runs" / workflow / "launch", server, job,
                           {TARGET: candidate}, verdict, web_status, contract, args.export_recovery)
             if args.engine_contract:
+                case, result = engine_result(
+                    args.engine_contract, "disproof preserves individual scopes in mutual and generated declarations",
+                )
+                for field, value in case["expected"].items():
+                    assert result[field] == value, result
+                theorem = "localSecond"
+                assert result["disproof_outcomes"][theorem] == "negation_proved", result
+                job = {"workflow": "disprove", "lean": result["content"], "theorems": [theorem]}
+                solution = ("import Proofs.Challenge\n\n"
+                            f"theorem EurekaRefutation.refutation : {result['negated'][theorem]} := by\n"
+                            "  exact id\n")
+                check_run(controller, extension, Path(directory) / "runs/engine-scope-refutation/launch",
+                          server, job, {REFUTATION: solution}, "verified", "verified", contract, args.export_recovery)
                 for run_id, name, theorem in (
                     ("engine-repair", "close different open goals with different terminal tactics", "pairing"),
                     ("engine-branch-repair", "close an open named tactic branch", "answer"),
