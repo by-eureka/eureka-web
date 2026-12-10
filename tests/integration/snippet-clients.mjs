@@ -130,7 +130,9 @@ try {
             if (toolErrors || !sample.expected?.negation || sample.expected.okay) {
                 assert.deepEqual(result.tool_messages.errors, toolErrors ?? [], label);
             }
-            if (sample.invalid) {
+            if (sample.leanError) {
+                assert.ok(result.lean_messages.errors.some(error => error.includes(sample.leanError)), label);
+            } else if (sample.invalid) {
                 assert.ok(result.lean_messages.errors.length, label);
                 if (sample.expected?.failed_declarations) {
                     assert.deepEqual(result.failed_declarations, sample.expected.failed_declarations, label);
