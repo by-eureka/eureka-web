@@ -4,6 +4,18 @@
 // lib/messages.js); here they become {from, to} offsets in the document.
 import { setDiagnostics, lintGutter } from "@codemirror/lint";
 
+// Lean counts Unicode characters while CodeMirror indexes UTF-16 code units.
+export function offsetAtColumn(line, column) {
+    let remaining = Math.max(0, column);
+    let offset = line.from;
+    for (const character of line.text) {
+        if (remaining === 0) break;
+        offset += character.length;
+        remaining--;
+    }
+    return offset;
+}
+
 // messages: [{line, col, endLine, endCol, severity, text}] in editor coordinates
 // (1-based lines, 0-based columns). Messages without a line are skipped.
 export function toDiagnostics(doc, messages) {
@@ -11,15 +23,14 @@ export function toDiagnostics(doc, messages) {
     for (const m of messages) {
         if (m.line == null || m.line < 1 || m.line > doc.lines) continue;
         const line = doc.line(m.line);
-        const from = Math.min(line.from + Math.max(0, m.col ?? 0), line.to);
+        const column = Math.max(0, m.col ?? 0);
+        const from = offsetAtColumn(line, column);
         let to = from;
         if (m.endLine != null && m.endLine >= m.line && m.endLine <= doc.lines) {
             const endLine = doc.line(m.endLine);
-            to = Math.min(endLine.from + Math.max(0, m.endCol ?? 0), endLine.to);
+            to = offsetAtColumn(endLine, m.endCol ?? 0);
         }
-        if (to <= from) to = Math.min(from + 1, line.to); // at least one character, or the line end
-        if (to <= from) { to = line.to; }
-        if (to <= from) { to = from; }
+        if (to <= from) to = offsetAtColumn(line, column + 1);
         out.push({
             from,
             to: Math.max(from, to),

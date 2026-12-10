@@ -12,7 +12,7 @@
 
     // phase: idle | running | done | failed. `result` is the tool's JSON when
     // done; `error` an EngineError when failed. `elapsed` is seconds so far.
-    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, sourceLineCount = Infinity, tool = "" } = $props();
+    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, sourceMap = null, sourceLineCount = Infinity, tool = "" } = $props();
 
     const fatalError = $derived(fatal(result));
     const errorCount = $derived((result?.lean_messages?.errors?.length ?? 0) + (result?.tool_messages?.errors?.length ?? 0));
@@ -28,6 +28,7 @@
 
     function sourceLine(line) {
         const mapped = line - offset;
+        if (sourceMap && line < sourceMap.content.line) return null;
         return Number.isInteger(line) && mapped >= 1 && mapped <= sourceLineCount ? mapped : null;
     }
 
@@ -118,8 +119,8 @@
             </details>
         {/if}
 
-        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} {sourceLineCount} />{/if}
-        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} {sourceLineCount} />{/if}
+        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} {sourceMap} {sourceLineCount} />{/if}
+        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} {sourceMap} {sourceLineCount} />{/if}
 
         {#if Array.isArray(result.failed_declarations) && result.failed_declarations.length}
             <section class="rounded-lg border border-white/10 bg-white/[0.02] p-3">
