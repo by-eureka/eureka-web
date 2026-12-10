@@ -124,6 +124,17 @@ test("Lean diagnostics keep source ranges inside the document, including an empt
     forEachDiagnostic(state, () => assert.fail("Clearing diagnostics retained a previous marker"));
 });
 
+test("Lean diagnostic columns map to UTF-16 offsets", () => {
+    const state = EditorState.create({ doc: "𝛼value\n  𝛽result" });
+    assert.deepEqual(toDiagnostics(state.doc, [
+        { line: 1, col: 1, endLine: 2, endCol: 3, severity: "error", text: "range" },
+        { line: 1, col: 0, severity: "warning", text: "one character" },
+    ]), [
+        { from: 2, to: 12, severity: "error", message: "range", source: "lean" },
+        { from: 0, to: 2, severity: "warning", message: "one character", source: "lean" },
+    ]);
+});
+
 test("Lean completion keeps local declarations, tactics, snippets and qualified names distinct", () => {
     function complete(doc, explicit = false) {
         const state = EditorState.create({ doc, extensions: [leanCompletion()] });

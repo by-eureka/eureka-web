@@ -61,14 +61,33 @@ export function lineOffset(editorText, returnedContent) {
     return 0;
 }
 
+// Engine gives the start of the preserved body in the request and its returned content.
+// For project files, the editor's source can also have dependencies inlined before the request.
+export function responseCoordinates(editorText, result, requestText = editorText) {
+    const sourceMap = result?.source_map;
+    const validPosition = (p) => Number.isSafeInteger(p?.line) && p.line >= 1 &&
+        Number.isSafeInteger(p?.column) && p.column >= 0;
+    if (!validPosition(sourceMap?.input) || !validPosition(sourceMap?.content)) {
+        return { offset: lineOffset(editorText, result?.content), sourceMap: null };
+    }
+    return { offset: lineOffset(editorText, requestText) + sourceMap.content.line - sourceMap.input.line, sourceMap };
+}
+
 // Map a parsed message into editor coordinates (1-based lines), dropping it
 // when it lands outside the editor's text (e.g. inside the substituted header).
-export function toEditor(message, offset, lineCount) {
+export function toEditor(message, offset, lineCount, sourceMap = null) {
     if (message.line == null) return { ...message };
     const line = message.line - offset;
     const endLine = message.endLine - offset;
-    if (line < 1 || line > lineCount) return { ...message, line: null, col: null, endLine: null, endCol: null, outside: true };
-    return { ...message, line, endLine: Math.min(Math.max(endLine, line), lineCount) };
+    const start = sourceMap?.content;
+    if (line < 1 || line > lineCount || (start &&
+        (message.line < start.line || (message.line === start.line && message.col < start.column)))) {
+        return { ...message, line: null, col: null, endLine: null, endCol: null, outside: true };
+    }
+    const columnOffset = start ? sourceMap.input.column - start.column : 0;
+    const col = message.col + (message.line === start?.line ? columnOffset : 0);
+    const endCol = message.endCol + (message.endLine === start?.line ? columnOffset : 0);
+    return { ...message, line, col, endCol, endLine: Math.min(Math.max(endLine, line), lineCount) };
 }
 
 // The one-line summary of a message: its first line, with "unsolved goals at

@@ -105,7 +105,22 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         if (result.documents) {
             await checkExtractedDocument(page, args, result, sample);
         }
-        if (result.proof_states) await checkProofStates(page, args.content, result);
+        if (result.proof_states) await checkProofStates(page, args.content, result, sample);
+        if (sample.editorDiagnostic) {
+            const { line, column } = sample.editorDiagnostic;
+            await page.getByRole("button", { name: `line ${line}:${column}`, exact: true }).click();
+            const editor = page.locator(".cm-editor.cm-focused .cm-content");
+            await expect.poll(() => editor.evaluate(content => {
+                const selection = document.getSelection();
+                const node = selection?.anchorNode;
+                const row = (node instanceof Element ? node : node?.parentElement)?.closest(".cm-line");
+                if (!row || !content.contains(row)) return null;
+                const before = document.createRange();
+                before.setStart(row, 0);
+                before.setEnd(node, selection.anchorOffset);
+                return { text: row.textContent, column: [...before.toString()].length };
+            })).toEqual({ text: args.content.split("\n")[line - 1], column });
+        }
         if (result.lemma_names) {
             const names = page.getByRole("heading", { name: /^Lemma names/ }).locator("..").getByRole("listitem");
             assert.deepEqual(await names.allTextContents(), result.lemma_names);
@@ -137,6 +152,15 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             await expect(states).toHaveCount(sample.expected.proof_states.length);
             assert.deepEqual(await states.locator("pre").allTextContents(),
                 sample.expected.proof_states.map(state => state.proof_state), sample.name);
+            if (sample.editorLines) {
+                for (const [index, line] of sample.editorLines.entries()) {
+                    await states.nth(index).getByText(`line ${line}`, { exact: true }).waitFor();
+                }
+            }
+            if (sample.editorDiagnostic) {
+                const { line, column } = sample.editorDiagnostic;
+                await saved.getByText(`line ${line}:${column}`, { exact: true }).waitFor();
+            }
             await saved.getByText(sample.leanError).first().waitFor();
         }
         let verificationContent = result.content;
@@ -244,17 +268,19 @@ async function checkDeadlineRecovery(page, origin, environment, ignoreImports) {
     console.log(`Passed the ${ignoreImports ? "cached" : "strict"}-import Lean deadline, retry and saved Workbench results`);
 }
 
-async function checkProofStates(page, source, result) {
+async function checkProofStates(page, source, result, sample) {
     const rows = page.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
     assert.equal(await rows.count(), result.proof_states.length);
-    const offset = lineOffset(source, result.content);
+    const offset = sample.editorLines ? 0 : lineOffset(source, result.content);
+    const editorLines = sample.editorLines ?? result.proof_states.map(state => state.line - offset);
+    assert.equal(editorLines.length, result.proof_states.length);
     const panel = page.getByRole("region", { name: "Goals", exact: true });
     if (result.proof_states.length && !(await panel.isVisible())) {
         await page.getByRole("button", { name: "Show goals panel", exact: true }).click();
     }
     for (const [index, state] of result.proof_states.entries()) {
         const row = rows.nth(index);
-        const line = "line " + (state.line - offset);
+        const line = "line " + editorLines[index];
         assert.equal(await row.locator("pre").textContent(), state.proof_state);
         await row.getByRole("button", { name: line, exact: true }).click();
         await panel.getByText(line, { exact: true }).waitFor();

@@ -22,7 +22,7 @@
     import { auth, prefs, savePrefs, catalog, loadCatalog, toast, sessionRuns, rememberRun, takeHandoff, handoff } from "../lib/stores.svelte.js";
     import { runTool, EngineError, fatal } from "../../lib/engine.js";
     import { groupTools, defaultValues, toBody, fromBody, encodeShare, decodeShare, exampleBody } from "../lib/form.js";
-    import { flatten, lineOffset, toEditor } from "../lib/messages.js";
+    import { flatten, responseCoordinates, toEditor } from "../lib/messages.js";
     import { href, navigate } from "../lib/router.js";
     import { getFile, createFile, saveFile, deleteFile, listFileNames, listVersions, forkFile, loadDraft, saveDraft, loadDrafts, saveDrafts } from "../data/files.js";
     import { getProject, projectFiles, latestSnapshot, createAttachedFile, addSelectedFiles, analyzeProject } from "../data/projects.js";
@@ -511,6 +511,7 @@
     let timer;
     const running = $derived(run.state === "running");
     const resultSource = $derived(run.source?.text ?? run.body?.content ?? "");
+    const resultCoordinates = $derived(responseCoordinates(resultSource, run.result, run.body?.content));
     const matchesSource = $derived(run.source != null && run.source.key === activeKey && run.source.text === text);
 
     // Diagnostics from the last run that had Lean messages, in editor coordinates.
@@ -546,7 +547,7 @@
             if (mine !== controller) return;
             run = { state: "done", tool: name, result, error: null, body, source };
             rememberRun({ tool: name, body, source, result, error: null, startedAt: started, durationMs: Date.now() - started });
-            applyDiagnostics(result, textAtRun, tabAtRun);
+            applyDiagnostics(result, textAtRun, tabAtRun, body.content);
         } catch (error) {
             if (mine !== controller || error?.kind === "aborted") return;
             const err = error instanceof EngineError ? error : new EngineError("network", String(error?.message || error));
@@ -567,23 +568,26 @@
     }
 
     // Messages and proof states of a result, in editor coordinates for `textAtRun`.
-    function diagnosticsOf(result, textAtRun, previousStates = null) {
-        const offset = lineOffset(textAtRun, result.content);
+    function diagnosticsOf(result, textAtRun, requestSource, previousStates = null) {
+        const { offset, sourceMap } = responseCoordinates(textAtRun, result, requestSource);
         const lineCount = textAtRun.split("\n").length;
         const problems = [...flatten(result.lean_messages, "lean"), ...flatten(result.tool_messages, "tool")]
-            .map((m) => toEditor(m, offset, lineCount))
+            .map((m) => toEditor(m, offset, lineCount, sourceMap))
             .filter((m) => !(m.line == null && m.severity === "info" && /default header was substituted/.test(m.text)));
-        const states = Array.isArray(result.proof_states) ? result.proof_states.map((s) => ({ ...s, line: s.line - offset })).filter((s) => s.line >= 1 && s.line <= lineCount) : previousStates;
+        const states = Array.isArray(result.proof_states)
+            ? result.proof_states.filter((s) => !sourceMap || s.line >= sourceMap.content.line)
+                .map((s) => ({ ...s, line: s.line - offset })).filter((s) => s.line >= 1 && s.line <= lineCount)
+            : previousStates;
         return { problems, states, offset, text: textAtRun };
     }
     // Map the result's messages and proof states onto the editor.
-    function applyDiagnostics(result, textAtRun, tab) {
+    function applyDiagnostics(result, textAtRun, tab, requestSource) {
         const selected = tab === activeTab;
         if (selected) multi = null;
         else if (!tabs.includes(tab)) return;
         if (!result || typeof result !== "object" || result.user_error || result.internal_error || result.error) return;
         const previous = selected ? diag : tab.diag;
-        const next = diagnosticsOf(result, textAtRun, previous?.text === textAtRun ? previous.states : null);
+        const next = diagnosticsOf(result, textAtRun, requestSource, previous?.text === textAtRun ? previous.states : null);
         if (selected) {
             diag = next;
             editor?.setDiagnostics(next.problems.filter((p) => p.line != null));
@@ -641,7 +645,7 @@
                 rememberRun({ tool: "check", body, source: { key: f.id, text: f.content }, result, error: null, startedAt: started, durationMs: Date.now() - started });
                 const bad = fatal(result);
                 if (bad) { fileError(bad.message); failed++; continue; }
-                const d = diagnosticsOf(result, f.content);
+                const d = diagnosticsOf(result, f.content, body.content);
                 for (const p of d.problems) problems.push({ ...p, file: f.name, fileId: f.id });
                 const errors = d.problems.some(p => p.severity === "error");
                 if (result.okay !== true || errors) {
@@ -1363,7 +1367,7 @@
                     <ProjectHistory project={repoProject} path={activePath} head={committed.head} {canWrite}
                         onshow={(d) => (reviewing = { projectId: repoProject.id, files: d.files, title: d.title, readonly: true })} onmoved={mainMoved} />
                 {:else if rightTab === "result"}
-                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} offset={lineOffset(resultSource, run.result?.content)} sourceLineCount={resultSource.split("\n").length}
+                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} {...resultCoordinates} sourceLineCount={resultSource.split("\n").length}
                         onjump={matchesSource ? jump : null} onreplace={matchesSource && !readOnly ? setText : null} onopen={(c) => newFile(c)} />
                 {:else if rightTab === "history"}
                     {#if !sessionRuns.list.length}
