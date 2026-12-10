@@ -164,7 +164,7 @@ def deliver(root, settings, fixtures, probe_trace=None):
     fixture_names = ["autoprove"]
     for case in ("engine-repair", "engine-branch-repair", "engine-merge", "engine-merge-type",
                  "engine-merge-simp", "engine-erasure", "engine-generated-repair", "engine-mutual-erasure",
-                 "engine-unnamed-lift", "engine-lifted-project"):
+                 "engine-unnamed-lift", "engine-lifted-project", "engine-scope-refutation"):
         if (fixtures / case).is_dir():
             fixture_names.append(case)
     fixture_names.append("multi-file")
@@ -236,7 +236,7 @@ def deliver(root, settings, fixtures, probe_trace=None):
             error, = [row["data"] for row in tool_events if row["data"].get("name") == rejected_tool["name"]]
             assert error["error"] and {key: error[key] for key in rejected_tool} == rejected_tool, error
         cases.append({"id": job_id, "files": expected["files"], "edits": edits, "rejectedTool": rejected_tool,
-                      "project": "spec" in expected["job"]})
+                      "project": "spec" in expected["job"], "workflow": expected["job"]["workflow"]})
     check_account_transactions(request, expected["job"], account["id"], counters_query)
     check_shared_allowance(request, account["id"], env)
     batch = replay_lean_batch(root, request, account["id"], env, probe_trace or fixtures / "multi-file/launch/run/trace.jsonl")

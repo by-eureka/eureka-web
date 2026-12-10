@@ -30,6 +30,7 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             await row.getByRole("button", { name: "Proof", exact: true }).click();
             await page.getByRole("dialog").getByRole("link", { name: "Open all 2 verified files" }).click();
         } else await page.goto(origin + "/app/prove/" + job.id);
+        if (job.workflow === "disprove") await page.getByText("Refuted", { exact: true }).first().waitFor();
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
         if (job.rejectedTool) {
             const timeline = page.getByRole("region", { name: "Timeline" });

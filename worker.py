@@ -1440,12 +1440,33 @@ def run(job: dict) -> None:
 
 
 def sources_of(base: Path) -> dict:
-    """The declared proof files of a run as submitted, primary first."""
+    """The starting proof files of a run, including a generated refutation."""
     try:
         meta = json.loads((base / "meta.json").read_text())
-        return {p: (base / "problem" / p).read_text(errors="replace") for p in meta["files"]}
-    except (OSError, ValueError, KeyError):
+        if not isinstance(meta, dict):
+            return {}
+        if meta.get("workflow") == "disprove":
+            pools = sorted((base / "run/store").glob("pool-*"))
+            if not pools:
+                return {}
+            project = pools[0] / "source"
+            if not (project / "proof-files.json").is_file():
+                return {}
+            paths = harness_jobs.declared(pools[0])
+        else:
+            project, paths = base / "problem", meta["files"]
+        return {path: (project / path).read_text(errors="replace") for path in paths}
+    except (JobError, OSError, ValueError, KeyError):
         return {}
+
+
+def read_run_trace(out: Path, state: dict) -> dict:
+    path = out / "trace.jsonl"
+    # The harness creates a refutation's proof files before opening its trace.
+    if not state["tracker"].sources and path.is_file():
+        if sources := sources_of(out.parent):
+            state["tracker"] = harness_jobs.FileTracker(sources)
+    return read_trace(path, state)
 
 
 def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
@@ -1492,7 +1513,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
     other_jobs = 0.0
     try:
         while alive(pid, launched):
-            read_trace(out / "trace.jsonl", trace)
+            read_run_trace(out, trace)
             publish()
             spent = cost_usd(trace["usage"], price)
             if on_service:
@@ -1540,7 +1561,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
                 break
             time.sleep(5)
         local_jobs.discard(job["id"])
-        read_trace(out / "trace.jsonl", trace)
+        read_run_trace(out, trace)
         publish()
         usage = usage_record(trace, price)
         full_log = (out / "run.log").read_text(errors="replace") if (out / "run.log").exists() else ""
