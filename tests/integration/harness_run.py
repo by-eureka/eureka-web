@@ -79,14 +79,31 @@ def repaired_local_proofs(case, erased):
     return job, repaired["content"] + "\n" + case["consumer"] + "\n"
 
 
+def mutual_lifted_proofs(catalog):
+    case, result = engine_result(catalog, "lift selected mutual proofs with separate global references")
+    proof = result["content"] + "\n" + case["consumer"] + "\n"
+    names = case["args"]["names"]
+    assert result["lemma_names"] == case["expected"]["lemma_names"], result
+    assert case["contains"] in result["content"], result
+    challenge = engine_tool("theorem2sorry", {"content": case["args"]["content"], "names": names})
+    checked = engine_tool("check", {"content": challenge["content"]})
+    assert set(checked["failed_declarations"]) == set(names), checked
+    verified = engine_tool("verify_proof", {"content": proof, "formal_statement": challenge["content"]})
+    assert verified["okay"] and not verified["failed_declarations"], verified
+    return {"workflow": "autoprove", "lean": challenge["content"], "theorems": names}, proof
+
+
 def check_partial_repair_is_rejected(controller, base, job, tactics):
     first, second = job["theorems"]
     partial = repair_local_bindings(job["lean"], [first], tactics)
     checked = engine_tool("check", {"content": partial["content"]})
     assert checked["failed_declarations"] == [second], checked
+    check_sorry_rejection(controller, base, partial["content"], second)
 
+
+def check_sorry_rejection(controller, base, content, unfinished):
     candidate = base / "partial.lean"
-    candidate.write_text(partial["content"])
+    candidate.write_text(content)
     store = base / "partial-store"
     store.mkdir()
     result = subprocess.run(
@@ -102,7 +119,7 @@ def check_partial_repair_is_rejected(controller, base, job, tactics):
     Draft202012Validator(schema).validate(rejected)
     assert rejected["status"] == "rejected" and "sorryAx" in rejected["detail"], rejected
     assert not list(store.glob("pool-*/results/**/winner/project"))
-    print(f"engine-mutual-erasure: Comparator rejected the candidate with {second} unfinished", flush=True)
+    print(f"{base.parent.name}: Comparator rejected the candidate with {unfinished} unfinished", flush=True)
 
 
 def export_recovery(base, recheck, destination, job, expected, rejected_tool):
@@ -441,6 +458,18 @@ def main():
                 solution = result["content"] + "\n" + case["consumer"] + "\n"
                 check_run(controller, extension, Path(directory) / "runs" / "engine-unnamed-lift" / "launch",
                           server, job, {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
+                job, solution = mutual_lifted_proofs(args.engine_contract)
+                base = Path(directory) / "runs" / "engine-mutual-lifting" / "launch"
+                check_run(controller, extension, base, server, job, {TARGET: solution},
+                          "verified", "verified", contract, args.export_recovery)
+                unfinished = engine_tool("theorem2sorry", {
+                    "content": solution, "names": ["Evidence.right.answer"],
+                })
+                # A selected check skips the other lemmas' proofs. Audit the full document,
+                # then compare the verdicts for the declarations the Harness will verify.
+                checked = engine_tool("check", {"content": unfinished["content"]})
+                assert set(checked["failed_declarations"]) & set(job["theorems"]) == {"Evidence.right"}, checked
+                check_sorry_rejection(controller, base, unfinished["content"], "Evidence.right")
             primary, helper = "Demo/Main.lean", "Demo/Basic.lean"
             basic = "theorem two_is_two : (2 : Nat) = 2 := rfl\n"
             original = "import Demo.Basic\n\ntheorem demo : (2 : Nat) = 2 := by sorry\n"

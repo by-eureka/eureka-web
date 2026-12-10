@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile, rename, writeFile } from "node:fs/promises";
+import { expect } from "playwright/test";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
     const { proofs: cases, history, batch } = JSON.parse(await readFile(casesFile, "utf8"));
@@ -45,13 +46,7 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             if (job.files.length > 1) await region.getByRole("tab", { name: edit.path, exact: true }).click();
             await region.getByRole("button", { name: /^v1\b/ }).click();
             await region.getByRole("heading", { name: "Earlier edit" }).waitFor();
-            const editor = region.getByRole("textbox", { name: "Lean source" });
-            const lines = editor.locator(".cm-line");
-            await lines.first().waitFor();
-            assert.equal((await lines.allTextContents()).join("\n"), edit.content);
-            await page.evaluate(() => navigator.clipboard.writeText(""));
-            await region.getByRole("button", { name: "Copy", exact: true }).click();
-            await page.waitForFunction(async source => (await navigator.clipboard.readText()) === source, edit.content);
+            assert.equal(await copyLeanSource(page, region), edit.content);
             await region.getByRole("button", { name: "Show the file as it stands" }).click();
             await region.getByRole("heading", { name: /checked by Lean/ }).waitFor();
         }
@@ -168,6 +163,16 @@ export async function submitBrowserProject(page, origin, { fromGit = false } = {
     return { id, name, files: spec_files };
 }
 
+async function copyLeanSource(page, region) {
+    await region.getByRole("textbox", { name: "Lean source", exact: true }).waitFor();
+    // CodeMirror renders the viewport. Read the complete source through the copy action.
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+    await region.getByRole("button", { name: "Copy", exact: true }).click();
+    const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    await expect.poll(readClipboard).not.toBe("");
+    return readClipboard();
+}
+
 async function readVerifiedFiles(page, files) {
     const region = page.getByRole("region", { name: "Lean files" });
     const title = files.length === 1 ? "Proof, checked by Lean" : "Project, checked by Lean";
@@ -175,12 +180,7 @@ async function readVerifiedFiles(page, files) {
     const copied = [];
     for (const { path } of files) {
         if (files.length > 1) await region.getByRole("tab", { name: path, exact: true }).click();
-        const lines = region.getByRole("textbox", { name: "Lean source", exact: true }).locator(".cm-line");
-        await lines.first().waitFor();
-        const content = (await lines.allTextContents()).join("\n");
-        await region.getByRole("button", { name: "Copy", exact: true }).click();
-        await page.waitForFunction(async value => (await navigator.clipboard.readText()) === value, content);
-        copied.push({ path, content });
+        copied.push({ path, content: await copyLeanSource(page, region) });
     }
     return copied;
 }

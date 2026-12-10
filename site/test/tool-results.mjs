@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { expect } from "playwright/test";
 import { encodeShare } from "../src/app/lib/form.js";
 import { lineOffset, parseMessage } from "../src/app/lib/messages.js";
 import { toolResultCases } from "../../tests/integration/tool-result-cases.mjs";
@@ -263,7 +264,7 @@ async function checkReturnedSource(page, origin, block, source, consumer, enviro
     await page.evaluate(() => navigator.clipboard.writeText(""));
     await editor.press("ControlOrMeta+a");
     await editor.press("ControlOrMeta+c");
-    await page.waitForFunction(async expected => (await navigator.clipboard.readText()) === expected, source);
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(source);
     const withConsumer = source + "\n" + consumer;
     await editor.fill(withConsumer);
     const [response] = await Promise.all([
