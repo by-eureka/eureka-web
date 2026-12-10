@@ -42,6 +42,19 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             { line: 3, proof_state: "no goals" },
         ] },
     }]);
+    cases.push(["extract_proof_states", {
+        name: "goals for an unfinished nested proof",
+        args: {
+            content: "import Init\ntheorem unfinished (n : Nat) : n = n := by\n" +
+                "  have nested : True := by\n",
+            ignore_imports: false,
+        },
+        leanError: "unsolved goals",
+        expected: { truncated: false, proof_states: [
+            { line: 2, proof_state: "n : Nat\n⊢ n = n" },
+            { line: 3, proof_state: "n : Nat\n⊢ True" },
+        ] },
+    }]);
     for (const [tool, sample] of cases) {
         const args = { ...sample.args, environment, timeout_seconds: 30 };
         if (!args.documents) args.content ??= contract.source;
@@ -64,7 +77,11 @@ export async function checkToolResults(page, origin, environment, contractPath) 
             assert.deepEqual(Object.hasOwn(sent, k) ? sent[k] : defaults.get(k), value, tool + "." + k);
         }
         const result = await response.json();
-        assert.deepEqual(result.lean_messages.errors, [], tool);
+        if (sample.leanError) {
+            assert.ok(result.lean_messages.errors.some(error => error.includes(sample.leanError)), sample.name);
+        } else {
+            assert.deepEqual(result.lean_messages.errors, [], tool);
+        }
         assert.deepEqual(result.tool_messages.errors, [], tool);
         assert.equal(result.info.environment, environment);
         if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, sample.name ?? tool);
@@ -114,6 +131,14 @@ export async function checkToolResults(page, origin, environment, contractPath) 
         await status.getByRole("button", { name: "Raw JSON", exact: true }).click();
         const raw = page.getByText("Response", { exact: true }).locator("../..").locator("pre code");
         assert.deepEqual(JSON.parse(await raw.textContent()), result, tool + " raw response");
+        if (sample.leanError && result.proof_states) {
+            const saved = await openSavedResponse(page, origin, result.info.request_id);
+            const states = saved.getByRole("heading", { name: /^Proof states/ }).locator("..").getByRole("listitem");
+            await expect(states).toHaveCount(sample.expected.proof_states.length);
+            assert.deepEqual(await states.locator("pre").allTextContents(),
+                sample.expected.proof_states.map(state => state.proof_state), sample.name);
+            await saved.getByText(sample.leanError).first().waitFor();
+        }
         let verificationContent = result.content;
         if (sample.consumer) {
             const documentName = sample.document;
