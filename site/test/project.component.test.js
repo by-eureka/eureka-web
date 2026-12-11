@@ -201,6 +201,44 @@ test("a missing project presents a return link without subscribing", async () =>
     expect(subscribeProject).not.toHaveBeenCalled();
 });
 
+test("analysis waits for the project environment catalog", async () => {
+    const environments = Promise.withResolvers();
+    vi.spyOn(window, "fetch").mockImplementation(url => String(url).endsWith("/v1/environments")
+        ? environments.promise : Promise.resolve(Response.json({})));
+    catalog.environments = null;
+    prefs.environment = "retired-engine";
+    analyzeProject.mockResolvedValue(snapshot);
+    show();
+    try {
+        await button("Analyze again").click();
+        expect(analyzeProject).not.toHaveBeenCalled();
+    } finally {
+        environments.resolve(Response.json([{ name: "other-engine" }, { name: "lean-core" }]));
+    }
+    await expect.poll(() => analyzeProject.mock.calls[0]?.[2]).toBe("lean-core");
+});
+
+test("analysis falls back to the available preference when the project environment has retired", async () => {
+    getProject.mockResolvedValue({ ...repo("Algebra"), environment: "retired-engine" });
+    analyzeProject.mockResolvedValue(snapshot);
+    show();
+    await button("Analyze again").click();
+    await expect.poll(() => analyzeProject.mock.calls[0]?.[2]).toBe("lean-core");
+});
+
+test.each([
+    ["unavailable", () => Promise.reject(new Error("Catalog unavailable")), "Could not reach the engine. Check your connection and try again."],
+    ["empty", () => Promise.resolve(Response.json([])), "No Engine environment is available."],
+])("analysis reports an %s Engine catalog", async (_state, getEnvironments, message) => {
+    vi.spyOn(window, "fetch").mockImplementation(url => String(url).endsWith("/v1/environments")
+        ? getEnvironments() : Promise.resolve(Response.json({})));
+    catalog.environments = null;
+    show();
+    await button("Analyze again").click();
+    await expect.poll(() => toasts.list.at(-1)?.message).toBe(`Analysis failed: ${message}`);
+    expect(analyzeProject).not.toHaveBeenCalled();
+});
+
 test("an analysis updates project progress and compares the new snapshot with the previous one", async () => {
     const completed = { ...snapshot, id: "new", created_at: "2026-05-02T12:00:00Z",
         declarations: [{ ...decl, status: "proved" }], summary: { ...snapshot.summary, proved: 1, sorries: 0 } };

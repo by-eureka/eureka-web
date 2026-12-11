@@ -12,7 +12,7 @@
     import EmptyState from "../components/EmptyState.svelte";
     import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
-    import { auth, toast, prefs, catalog, loadCatalog, handoff } from "../lib/stores.svelte.js";
+    import { auth, toast, prefs, catalog, loadCatalog, handoff, projectAnalysisEnvironment } from "../lib/stores.svelte.js";
     import { getProject, projectFiles, latestSnapshot, listSnapshots, getSnapshot, analyzeProject, updateProject, addSelectedFiles, createAttachedFile, createProjectFile, removeProjectFile } from "../data/projects.js";
     import { listFileNames, deleteFile } from "../data/files.js";
     import { listMembers, inviteMember, setMemberRole, removeMember, roleOf, listNotes, addNote, setNoteStatus, deleteNote, listEvents, subscribeProject, me, myEmail } from "../data/collab.js";
@@ -145,12 +145,14 @@
         if (analyzing || !canEdit) return;
         if (!files.length) { toast("Add files to the project first (Projects → Edit).", { tone: "amber" }); return; }
         const signal = projectSignal;
-        const id = project.id;
-        analyzing = { step: "loading files", index: 0, total: files.length, file: "" };
+        const target = project;
+        const targetFiles = files;
+        const id = target.id;
+        analyzing = { step: "loading files", index: 0, total: targetFiles.length, file: "" };
         try {
-            const env = project.environment && catalog.environments?.some((e) => e.name === project.environment) ? project.environment : prefs.environment;
+            const env = await projectAnalysisEnvironment(target.environment);
             // Finish the requested snapshot for its project even if the reader moves on.
-            const saved = await analyzeProject(project, files, env, progress => {
+            const saved = await analyzeProject(target, targetFiles, env, progress => {
                 if (!signal.aborted) analyzing = progress;
             });
             if (signal.aborted) return;
