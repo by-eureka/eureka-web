@@ -4,7 +4,7 @@ Run on Linux with Docker, the matching Lean SDK, HARNESS_IMAGE and HARNESS_PACKA
     python3 tests/integration/harness_run.py /path/to/eureka /path/to/eureka-vscode
 Build the harness debug binary, install its harness/tests/requirements.txt in a test venv,
 and run npm ci && npm run compile in the extension first.
-Pass --engine-contract under Engine's core_gateway to verify lifted and repaired proofs.
+Pass --engine-contract under Engine's core_gateway to verify lifted, repaired and simplified proofs.
 """
 import argparse
 from http.server import ThreadingHTTPServer
@@ -423,6 +423,15 @@ def main():
                     job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": [theorem]}
                     check_run(controller, extension, Path(directory) / "runs" / run_id / "launch", server, job,
                               {TARGET: result["content"]}, "verified", "verified", contract, args.export_recovery)
+                case, result = engine_result(args.engine_contract, "simplify unused tactics without changing proof layout")
+                assert result["content"] == case["expected"]["content"], result
+                assert result["simplification_stats"]["remove_unused_tactics"] == (
+                    case["expected"]["simplification_stats"]["remove_unused_tactics"]
+                ), result
+                job = {"workflow": "autoprove", "lean": case["formal_statement"], "theorems": ["pair"]}
+                solution = result["content"] + "\n" + case["consumer"] + "\n"
+                check_run(controller, extension, Path(directory) / "runs/engine-simplified-layout/launch", server, job,
+                          {TARGET: solution}, "verified", "verified", contract, args.export_recovery)
                 for run_id, name, theorem in (
                     ("engine-merge", "merge declarations across renamed Lean universes", "identity"),
                     ("engine-merge-type", "merge an unfolded theorem into the original challenge", "first"),

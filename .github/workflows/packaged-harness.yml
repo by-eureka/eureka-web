@@ -79,7 +79,7 @@ jobs:
         if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'f7e7a01a0976d1dfda021a8e1c7d1ad2b0ea4eaf' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -139,6 +139,7 @@ jobs:
               --export-recovery "$RUNNER_TEMP/recovery"
             test -s "$RUNNER_TEMP/recovery/engine-repair/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-branch-repair/expected.json"
+            test -s "$RUNNER_TEMP/recovery/engine-simplified-layout/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-merge/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-merge-type/expected.json"
             test -s "$RUNNER_TEMP/recovery/engine-merge-simp/expected.json"

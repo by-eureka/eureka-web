@@ -162,7 +162,7 @@ def deliver(root, settings, fixtures, probe_trace=None):
            "BUILD_CACHE_DIR": str(root / "cache"), "EUREKA_ROOT": str(root / "offline-controller")}
     cases = []
     fixture_names = ["autoprove"]
-    for case in ("engine-repair", "engine-branch-repair", "engine-merge", "engine-merge-type",
+    for case in ("engine-repair", "engine-branch-repair", "engine-simplified-layout", "engine-merge", "engine-merge-type",
                  "engine-merge-simp", "engine-erasure", "engine-generated-repair", "engine-mutual-erasure",
                  "engine-unnamed-lift", "engine-lifted-project", "engine-extracted-project", "engine-scope-refutation",
                  "engine-mutual-lifting"):
