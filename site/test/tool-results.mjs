@@ -170,7 +170,8 @@ export async function checkToolResults(page, origin, environment, contractPath) 
                 ? page.getByRole("listitem").filter({ has: page.getByText(documentName, { exact: true }) })
                 : page.getByText("content (as processed)", { exact: true }).locator("../..");
             const source = documentName ? result.documents[documentName].content : result.content;
-            const checked = await checkReturnedSource(page, origin, block, source, sample.consumer, result.info.environment, sample.unfinished ?? []);
+            const checked = await checkReturnedSource(page, origin, block, source, sample.consumer, args,
+                sample.unfinished ?? []);
             verificationContent = checked.processed;
             if (tool === "have2sorry") await repairLocalProofs(page, origin, args, checked.submitted, sample.repair);
             console.log("Checked " + (documentName ?? sample.name ?? tool + " result") + " in a new workbench tab");
@@ -319,7 +320,9 @@ async function checkExtractedDocument(page, args, result, sample) {
     }
 }
 
-async function checkReturnedSource(page, origin, block, source, consumer, environment, unfinished) {
+async function checkReturnedSource(page, origin, block, source, consumer, {
+    environment, ignore_imports = true,
+}, unfinished) {
     await block.getByRole("button", { name: "Open in new file", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Lean source", exact: true });
     // Copy the full document because CodeMirror only renders lines near the viewport.
@@ -329,14 +332,21 @@ async function checkReturnedSource(page, origin, block, source, consumer, enviro
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(source);
     const withConsumer = source + "\n" + consumer;
     await editor.fill(withConsumer);
+    let check = page.getByRole("button", { name: "Check", exact: true });
+    if (!ignore_imports) {
+        const { form, ignoreImports } = await openCheckImportOptions(page);
+        await ignoreImports.setChecked(false);
+        check = form.getByRole("button", { name: "Run check", exact: true });
+    }
     const [response] = await Promise.all([
         page.waitForResponse(r => r.url() === origin + "/api/v1/check" && r.request().method() === "POST"),
-        page.getByRole("button", { name: "Check", exact: true }).click(),
+        check.click(),
     ]);
     assert.equal(response.status(), 200);
     const request = response.request().postDataJSON();
     assert.equal(request.content, withConsumer);
     assert.equal(request.environment, environment);
+    assert.equal(request.ignore_imports ?? true, ignore_imports);
     const checked = await response.json();
     assert.equal(checked.okay, true);
     assert.deepEqual(checked.lean_messages.errors, []);
@@ -400,16 +410,21 @@ async function verifyRepairedSource(page, origin, args, repaired, {
     console.log("Verified the repaired editor text against its statement through the signed-in workbench");
 }
 
-async function checkImportPolicy(page, origin, environment) {
-    const body = "theorem env_refl (env : Lean.Environment) : env = env := rfl";
-    const content = "import Lean.Environment\n" + body;
-    const share = encodeShare("check", { content, environment });
-    await page.goto(origin + "/app/" + share.replace("#", "?"));
+async function openCheckImportOptions(page) {
     await page.getByRole("button", { name: "Tools", exact: true }).click();
     await page.getByRole("menuitem", { name: "Options for check", exact: true }).click();
     const form = page.getByRole("form", { name: "check arguments" });
     const ignoreImports = form.getByRole("checkbox", { name: /^ignore_imports/ });
     if (!await ignoreImports.isVisible()) await form.locator("summary").click();
+    return { form, ignoreImports };
+}
+
+async function checkImportPolicy(page, origin, environment) {
+    const body = "theorem env_refl (env : Lean.Environment) : env = env := rfl";
+    const content = "import Lean.Environment\n" + body;
+    const share = encodeShare("check", { content, environment });
+    await page.goto(origin + "/app/" + share.replace("#", "?"));
+    const { form, ignoreImports } = await openCheckImportOptions(page);
     assert.equal(await ignoreImports.isChecked(), true);
 
     let strict;

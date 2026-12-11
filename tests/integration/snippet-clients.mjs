@@ -147,6 +147,7 @@ try {
                 assert.equal(typeof source, "string", label + " source for consumer proof");
                 const content = sample.consumer ? source + "\n" + sample.consumer : source;
                 const checkArgs = { content, environment, timeout_seconds: 30 };
+                if (typeof args.ignore_imports === "boolean") checkArgs.ignore_imports = args.ignore_imports;
                 const checkTool = sample.formal_statement ? "verify_proof" : "check";
                 if (sample.formal_statement) checkArgs.formal_statement = sample.formal_statement;
                 const checkCode = cliSnippet(origin, checkTool, checkArgs, key);
