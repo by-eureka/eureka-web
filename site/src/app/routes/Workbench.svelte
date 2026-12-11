@@ -19,7 +19,7 @@
     import Modal from "../components/Modal.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
     import Explorer from "../components/Explorer.svelte";
-    import { auth, prefs, savePrefs, catalog, loadCatalog, toast, sessionRuns, rememberRun, takeHandoff, handoff } from "../lib/stores.svelte.js";
+    import { auth, prefs, savePrefs, catalog, loadCatalog, toast, sessionRuns, rememberRun, takeHandoff, handoff, projectAnalysisEnvironment } from "../lib/stores.svelte.js";
     import { runTool, EngineError, fatal } from "../../lib/engine.js";
     import { groupTools, defaultValues, toBody, fromBody, encodeShare, decodeShare, exampleBody } from "../lib/form.js";
     import { flatten, responseCoordinates, toEditor } from "../lib/messages.js";
@@ -252,8 +252,8 @@
         try {
             const files = await projectFiles(p.id);
             if (!files.length) { toast("The project has no files.", { tone: "amber" }); return; }
-            const env = p.environment && environments.some((e) => e.name === p.environment) ? p.environment : prefs.environment;
             toast(`Analysing ${p.name}…`, { timeout: 2500 });
+            const env = await projectAnalysisEnvironment(p.environment);
             await analyzeProject({ id: p.id }, files, env, () => {});
             toast(`${p.name} analysed`, { tone: "emerald" });
             explorer?.refresh();

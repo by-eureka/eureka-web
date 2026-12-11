@@ -89,6 +89,15 @@ export function loadCatalog(force = false) {
     inflight = fetchCatalog().finally(() => (inflight = null));
     return inflight;
 }
+
+export async function projectAnalysisEnvironment(preferred) {
+    const { environments, error } = await loadCatalog();
+    const selected = environments?.find(env => env.name === preferred)
+        ?? environments?.find(env => env.name === prefs.environment);
+    if (!selected) throw new Error(error || "No Engine environment is available.");
+    return selected.name;
+}
+
 async function fetchCatalog() {
     catalog.loading = true;
     catalog.error = "";
