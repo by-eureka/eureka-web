@@ -35,8 +35,8 @@ start auth python3 -u tapis_auth.py
 # Projects as git repositories; /repo/* and /github/* in Caddyfile.local.
 start repos python3 -u project_git.py
 # Warm TACC pods for the prover (prover.env: WARM_PODS); its pods are deleted when it stops.
-if [ "${WARM_PODS:-0}" -gt 0 ] && [ "${TAPIS_PODS:-1}" = 1 ]; then
-    harness=${EUREKA_ROOT:-$HOME/eureka-dev}
+if [ "${WARM_PODS:-0}" -gt 0 ] && [ "${TAPIS_PODS:-1}" = 1 ] && [ -n "${POD_IMAGE:-}" ]; then
+    harness=${EUREKA_ROOT:-$HOME/eureka-stable}
     TAPIS_TOKEN_FILE="$PWD/.secrets/tacc-access.token" TAPIS_SCRATCH_MIB="${POD_SCRATCH_MIB:-4096}" \
     TAPIS_TIME_TO_STOP=$(( ${JOB_TIMEOUT:-7200} + 1800 )) PATH="$HOME/.elan/bin:$PATH" \
         start warm python3 -u "$harness/scripts/tapis-pod.py" pool "$PWD/warm" "$WARM_PODS" "$POD_IMAGE" \

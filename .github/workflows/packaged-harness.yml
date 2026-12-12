@@ -56,7 +56,6 @@ jobs:
       recovery: ${{ steps.proofs.outputs.artifact-id }}
     env:
       HARNESS_IMAGE: debganguly/lean-beam@sha256:6ee47f108562f2d919ba669ad6eb24ad065c5a3d05a1b164a5832798be7d65a8
-      RUN_ENGINE_FIXTURE: ${{ (github.event_name == 'schedule' || (github.base_ref || github.ref_name) == 'dev') && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
@@ -65,21 +64,20 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'dd533f6177699344038708f9e28ec9eaf019417b' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'dd533f6177699344038708f9e28ec9eaf019417b' || '9ab779b6a1ed12ce61f65c257551ea8c8fe92538') }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '7d13319e671b88b38a36e097e10fa6fe0d37b6f3' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '7d13319e671b88b38a36e097e10fa6fe0d37b6f3' || '4077366dc5346c4aeffc12aadcf84432b87a36c7') }}
           path: extension
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        if: env.RUN_ENGINE_FIXTURE == 'true'
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '3c2a3b980b3cd75b7c056328af48bcd0ea396da5') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '7664fdee8da61ad9bc00db0111020410aeffffbb') }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
@@ -101,7 +99,6 @@ jobs:
         working-directory: web
         run: python3 tests/contracts/harness_jobs_contract.py ../controller --check-lean
       - name: Build the Engine worker for the proof fixtures
-        if: env.RUN_ENGINE_FIXTURE == 'true'
         working-directory: engine/lean
         run: |
           git rev-parse HEAD
@@ -132,27 +129,23 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/contracts"
           "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
           python="$RUNNER_TEMP/contracts/bin/python"
-          if [[ "$RUN_ENGINE_FIXTURE" == true ]]; then
-            cd ../engine
-            "$python" -m tests.integration.core_gateway "$python" ../web/tests/integration/harness_run.py \
-              ../controller ../extension --engine-contract tests/contracts/tool-results.json \
-              --export-recovery "$RUNNER_TEMP/recovery"
-            test -s "$RUNNER_TEMP/recovery/engine-repair/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-branch-repair/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-simplified-layout/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-merge/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-merge-type/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-merge-simp/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-extracted-project/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-mutual-erasure/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-unnamed-lift/expected.json"
-            test -s "$RUNNER_TEMP/recovery/engine-mutual-lifting/expected.json"
-          else
-            "$python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
-          fi
+          cd ../engine
+          "$python" -m tests.integration.core_gateway "$python" ../web/tests/integration/harness_run.py \
+            ../controller ../extension --engine-contract tests/contracts/tool-results.json \
+            --export-recovery "$RUNNER_TEMP/recovery"
+          test -s "$RUNNER_TEMP/recovery/engine-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-branch-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-simplified-layout/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge-type/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge-simp/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-extracted-project/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-mutual-erasure/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-unnamed-lift/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-mutual-lifting/expected.json"
       - name: Keep the published proofs for the portal test
         id: proofs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
