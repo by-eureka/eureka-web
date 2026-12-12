@@ -12,7 +12,7 @@
 
     // phase: idle | running | done | failed. `result` is the tool's JSON when
     // done; `error` an EngineError when failed. `elapsed` is seconds so far.
-    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, sourceLineCount = Infinity, tool = "" } = $props();
+    let { phase = "idle", result = null, error = null, elapsed = 0, onreplace = null, onopen = null, onjump = null, offset = 0, sourceMap = null, sourceLineCount = Infinity, tool = "" } = $props();
 
     const fatalError = $derived(fatal(result));
     const errorCount = $derived((result?.lean_messages?.errors?.length ?? 0) + (result?.tool_messages?.errors?.length ?? 0));
@@ -21,10 +21,14 @@
     const STATS = ["timings", "repair_stats", "simplification_stats", "normalize_stats"];
     const stats = $derived(STATS.filter((k) => result?.[k] && typeof result[k] === "object" && Object.keys(result[k]).length).map((k) => [k, result[k]]));
     const disprove = $derived(result?.results && typeof result.results === "object" ? Object.keys(result.results) : []);
+    const disproofOutcomes = $derived(result?.disproof_outcomes ?? null);
+    const negationsProved = $derived(disprove.filter(name => disproofOutcomes?.[name] === "negation_proved").length);
+    const counterexamples = $derived(disprove.filter(name => disproofOutcomes?.[name] === "counterexample").length);
     let showRaw = $state(false);
 
     function sourceLine(line) {
         const mapped = line - offset;
+        if (sourceMap && line < sourceMap.content.line) return null;
         return Number.isInteger(line) && mapped >= 1 && mapped <= sourceLineCount ? mapped : null;
     }
 
@@ -115,8 +119,8 @@
             </details>
         {/if}
 
-        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} {sourceLineCount} />{/if}
-        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} {sourceLineCount} />{/if}
+        {#if result.tool_messages}<Messages title="Tool messages" messages={result.tool_messages} {onjump} {offset} {sourceMap} {sourceLineCount} />{/if}
+        {#if result.lean_messages}<Messages title="Lean messages" messages={result.lean_messages} mono {onjump} {offset} {sourceMap} {sourceLineCount} />{/if}
 
         {#if Array.isArray(result.failed_declarations) && result.failed_declarations.length}
             <section class="rounded-lg border border-white/10 bg-white/[0.02] p-3">
@@ -222,15 +226,23 @@
             <section class="rounded-lg border border-white/10 bg-white/[0.02] p-3">
                 <h3 class="text-sm font-semibold text-white">
                     Disprove
-                    <span class="text-xs font-normal text-zinc-500">{(result.disproved_theorems ?? []).length} of {disprove.length} disproved</span>
+                    <span class="text-xs font-normal text-zinc-500">
+                        {#if disproofOutcomes}
+                            {negationsProved} negation{negationsProved === 1 ? "" : "s"} proved · {counterexamples} counterexample{counterexamples === 1 ? "" : "s"} reported
+                        {:else}
+                            {(result.disproved_theorems ?? []).length} of {disprove.length} disproved
+                        {/if}
+                    </span>
                 </h3>
                 <ul class="mt-2 space-y-2">
                     {#each disprove as name (name)}
-                        {@const disproved = (result.disproved_theorems ?? []).includes(name)}
-                        <li class="rounded-md border p-2.5 {disproved ? 'border-rose-400/30 bg-rose-400/[0.04]' : 'border-white/10'}">
+                        {@const reported = disproofOutcomes?.[name] === "counterexample"}
+                        {@const disproved = disproofOutcomes ? disproofOutcomes[name] === "negation_proved" : (result.disproved_theorems ?? []).includes(name)}
+                        {@const label = disproofOutcomes ? (reported ? "counterexample reported" : disproved ? "negation proved" : "inconclusive") : (disproved ? "disproved" : "not disproved")}
+                        <li class="rounded-md border p-2.5 {reported ? 'border-amber-400/30 bg-amber-400/[0.04]' : disproved ? 'border-rose-400/30 bg-rose-400/[0.04]' : 'border-white/10'}">
                             <div class="flex flex-wrap items-center gap-2">
                                 <span class="font-mono text-sm text-zinc-100">{name}</span>
-                                <span class={badge(disproved ? "rose" : "zinc")}>{disproved ? "disproved" : "not disproved"}</span>
+                                <span class={badge(reported ? "amber" : disproved ? "rose" : "zinc")}>{label}</span>
                             </div>
                             {#if result.negated?.[name]}<p class="mt-1.5 font-mono text-xs text-zinc-400">negation: <span class="text-zinc-200">{result.negated[name]}</span></p>{/if}
                             <pre class="wb-scroll mt-1.5 overflow-x-auto rounded-md bg-zinc-950/80 p-2 font-mono text-xs leading-5 text-zinc-300 ring-1 ring-white/5">{String(result.results[name]).trimEnd()}</pre>

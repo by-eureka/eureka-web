@@ -39,6 +39,10 @@ export async function finishTapisSignIn() {
     if (!tokenHash && !failure) return null;
     history.replaceState(null, "", location.pathname + location.search);
     if (failure) return { error: failure };
-    const { error } = await db.auth.verifyOtp({ token_hash: tokenHash, type: "magiclink" });
-    return error ? { error: error.message } : { error: null };
+    try {
+        const { error } = await db.auth.verifyOtp({ token_hash: tokenHash, type: "magiclink" });
+        return error ? { error: error.message } : { error: null };
+    } catch {
+        return { error: "Could not finish signing in. Use the TACC sign-in link to try again." };
+    }
 }

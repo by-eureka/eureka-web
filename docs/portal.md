@@ -12,6 +12,8 @@ Use **Check** when you have Lean code and want diagnostics. Use **Prove with Eur
 example : 1 + 1 = 2 := by decide
 ```
 
+If the sign-in page says it could not finish, choose **Sign in with TACC** again. The portal keeps the link you opened before signing in.
+
 A file containing `sorry` can elaborate while still containing unfinished declarations. To check a proposed solution against a separate statement, use the Engine proof verification tool. [Engine tool guides](https://by-eureka.org/app/docs) · [Your tool runs](https://by-eureka.org/app/runs)
 
 To check a project, open it in the workbench and choose **Tools → Check all files**. Each file uses the edits that were open when you started the check, including changes to modules it imports. Open **Problems** to see failures grouped by file. **Cancel** stops the remaining checks.
@@ -64,7 +66,7 @@ Open a project from [Projects](https://by-eureka.org/app/projects). Saving a fil
 
 To share one proof separately, choose **File → Save a copy…**. The personal copy starts private. **Make public** lets other signed-in TACC users read the saved copy. **Make private** revokes that public access. Files in a Git project follow the project’s sharing settings.
 
-Select a declaration, passage or file and choose **Ask Eureka** in the workbench. The job starts from the project revision you saw. Its edits go to a thread branch. Open **Review** to compare the suggestion with the current project, inspect any changed statement, and choose which changes to accept. Accepting writes a new commit. If the project owner enables automatic acceptance, qualifying verified proofs and golfs can be committed when the affected files still match.
+Select a declaration, passage or file and choose **Ask Eureka** in the workbench. The job starts from the project revision you saw. Its edits go to a thread branch. While the request is sending, **Dismiss** closes the dialog. You can find the submitted request in the project’s **Eureka** tab. Open **Review** to compare the suggestion with the current project, inspect any changed statement, and choose which changes to accept. Accepting writes a new commit. If the project owner enables automatic acceptance, qualifying verified proofs and golfs can be committed when the affected files still match.
 
 For a paper, add it under **Sources**, select a passage and choose **Formalize this**. The dialog shows the selected source blocks. If someone edits the passage before you send it, reload the source and select it again. Check that the proposed statement expresses the passage before accepting it. Under **Sources**, select a linked declaration to open its line in the Lean file. A partial acceptance links only new declarations in the changes you kept.
 

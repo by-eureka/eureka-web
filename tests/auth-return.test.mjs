@@ -53,3 +53,24 @@ test("redemption consumes the callback fragment and preserves the query on succe
     assert.equal(location.hash, "");
     assert.equal(verify.mock.callCount(), 2);
 });
+
+test("a failed redemption can be retried with a new token and the original return path", async t => {
+    const path = "/app/projects/demo?file=Main.lean#L12";
+    const location = browser(t, path);
+    rememberReturn();
+    location.href = new URL("/app/signin?from=project#tapis=first-token", location).href;
+    const verify = t.mock.method(db.auth, "verifyOtp", async () => { throw new TypeError("Failed to fetch"); });
+    assert.deepEqual(await finishTapisSignIn(), {
+        error: "Could not finish signing in. Use the TACC sign-in link to try again.",
+    });
+    assert.equal(location.hash, "");
+    assert.equal(location.search, "?from=project");
+    assert.equal(await finishTapisSignIn(), null);
+    assert.equal(verify.mock.callCount(), 1);
+
+    verify.mock.mockImplementation(async () => ({ error: null }));
+    location.hash = "tapis=second-token";
+    assert.deepEqual(await finishTapisSignIn(), { error: null });
+    assert.deepEqual(verify.mock.calls.map(call => call.arguments[0].token_hash), ["first-token", "second-token"]);
+    assert.equal(takeReturnTo(), path);
+});

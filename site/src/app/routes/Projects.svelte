@@ -4,7 +4,7 @@
     import EmptyState from "../components/EmptyState.svelte";
     import EnvName from "../components/EnvName.svelte";
     import Modal from "../components/Modal.svelte";
-    import { auth, toast, prefs, catalog, loadCatalog } from "../lib/stores.svelte.js";
+    import { auth, toast, prefs, catalog, loadCatalog, projectAnalysisEnvironment } from "../lib/stores.svelte.js";
     import { onMount, untrack } from "svelte";
     import { db } from "../../lib/supabase.js";
     import { startRepository, listProjects, createProject, updateProject, deleteProject, latestSummaries, fileCounts, projectFiles, analyzeProject } from "../data/projects.js";
@@ -132,7 +132,8 @@
             const files = await projectFiles(p.id);
             if (version !== analysisVersion) return;
             if (!files.length) { toast("Add files to the project first.", { tone: "amber" }); return; }
-            const env = p.environment && catalog.environments?.some(e => e.name === p.environment) ? p.environment : prefs.environment;
+            const env = await projectAnalysisEnvironment(p.environment);
+            if (version !== analysisVersion) return;
             await analyzeProject(p, files, env, progress);
             if (version !== analysisVersion) return;
             toast("Snapshot taken", { tone: "emerald" });

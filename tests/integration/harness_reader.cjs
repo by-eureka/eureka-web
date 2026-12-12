@@ -13,6 +13,7 @@ async function checkProbes(reader, webEvents) {
     const stored = web[index];
     assert.equal(stored.attempt, event.attempt);
     assert.equal(stored.data.call_id, event.data.call_id);
+    assert.equal(stored.turn, event.turn ?? null);
     const raw = await reader.rawEvent(event.seq);
     const rows = JSON.parse(raw.output);
     const verdicts = rows.map(row => typeof row.success === 'boolean' ? row.success : null);
@@ -48,6 +49,7 @@ async function main() {
     assert.deepEqual(edits.map(e => e.event), ['tool_start', 'tool']);
     for (const [index, event] of edits.entries()) {
       assert.equal(event.data.call_id, patchEvents[index].data.call_id);
+      assert.equal(event.turn ?? null, patchEvents[index].turn);
       assert.deepEqual({ ...event.data.summary }, patchEvents[index].data.summary);
     }
   }

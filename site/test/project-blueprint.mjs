@@ -18,7 +18,7 @@ export async function checkProjectBlueprint(page, origin, environment) {
     assert.equal(init.status(), 200);
     let { head } = await init.json();
     const helperSource = "namespace Snapshot\n\n/-- A proved building block. -/\ntheorem helper : True := True.intro\n\nend Snapshot";
-    async function saveAndAnalyze(proof, alreadyAnalyzed, helper = helperSource, { fromExplorer = false } = {}) {
+    async function saveAndAnalyze(proof, alreadyAnalyzed, helper = helperSource, { fromExplorer = false, afterClick } = {}) {
         const header = "-- Application module\nimport Lib.Helper\n";
         const source = proof ? [header, "namespace Snapshot", "/-- The result shown in the blueprint. -/\ntheorem result : True := by\n  " + proof,
             "end Snapshot"].join("\n\n") : header;
@@ -40,6 +40,7 @@ export async function checkProjectBlueprint(page, origin, environment) {
             new URL(r.url()).pathname === "/rest/v1/engine_project_snapshots" && r.request().postDataJSON()?.project_id === pid);
         if (fromExplorer) await page.getByRole("menuitem", { name: "Analyze", exact: true }).click();
         else await page.getByRole("button", { name: alreadyAnalyzed ? "Analyze again" : "Analyze now", exact: true }).first().click();
+        await afterClick?.();
         const reply = await inserted;
         assert.equal(reply.status(), 201);
         if (fromExplorer) await page.getByText("Proof snapshots analysed", { exact: true }).waitFor();
@@ -47,7 +48,38 @@ export async function checkProjectBlueprint(page, origin, environment) {
         return reply.json();
     }
 
-    const initial = await saveAndAnalyze(null, false);
+    const environments = url => url.origin === origin && url.pathname === "/v1/environments";
+    const catalog = Promise.withResolvers();
+    const extractEnvironments = [];
+    const capture = request => {
+        if (request.url() === origin + "/api/v1/extract_decls" && request.method() === "POST") {
+            extractEnvironments.push(request.postDataJSON().environment);
+        }
+    };
+    const previousPrefs = await page.evaluate(() => {
+        const previous = localStorage.getItem("wb.prefs");
+        localStorage.setItem("wb.prefs", JSON.stringify({ ...JSON.parse(previous ?? "{}"), environment: "retired-engine" }));
+        return previous;
+    });
+    await page.route(environments, async route => { await catalog.promise; await route.continue(); });
+    page.on("request", capture);
+    let initial;
+    try {
+        initial = await saveAndAnalyze(null, false, helperSource, { afterClick: async () => {
+            await page.getByRole("button", { name: "Analysing…", exact: true }).waitFor();
+            assert.deepEqual(extractEnvironments, []);
+            catalog.resolve();
+        } });
+        assert.deepEqual(extractEnvironments, [environment, environment]);
+    } finally {
+        catalog.resolve();
+        page.off("request", capture);
+        await page.unroute(environments);
+        await page.evaluate(previous => {
+            if (previous === null) localStorage.removeItem("wb.prefs");
+            else localStorage.setItem("wb.prefs", previous);
+        }, previousPrefs);
+    }
     assert.equal(initial.summary.theorems, 1);
     const unfinished = await saveAndAnalyze("sorry", true);
     assert.equal(unfinished.summary.sorries, 1);

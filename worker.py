@@ -3,7 +3,7 @@
 
     ./start.sh            (or: python3 worker.py, with the settings below)
 
-Runs jobs with the dev harness, which lives in its own checkout (EUREKA_ROOT, ~/eureka-dev);
+Runs jobs with the stable harness, which lives in its own checkout (EUREKA_ROOT, ~/eureka-stable);
 this never writes into that repository. Each attempt gets runs/<id>/<time>/ here, with the
 problem template and the run. Uses only the standard library.
 
@@ -48,8 +48,8 @@ start-up the worker picks back up every job still marked running.
 Settings (environment; start.sh reads prover.env and, if present, vista.env):
   SUPABASE_URL   default the project in site/src/lib/supabase.js
   SUPABASE_SERVICE_KEY_FILE  default .secrets/supabase-service.key; bypasses RLS, keep it private
-  EUREKA_ROOT    the dev harness checkout (default ~/eureka-dev)
-  PACKAGES       its prepared Lean packages (default EUREKA_ROOT/lean-packages-dev)
+  EUREKA_ROOT    the stable harness checkout (default ~/eureka-stable)
+  PACKAGES       its prepared Lean packages (default EUREKA_ROOT/lean-packages-stable)
   SERVE_WITH     shared: everyone's jobs on the operator's model (below); vista: VISTA first.
                  Default shared when its key file exists, else vista
   SHARED_KEY_FILE    optional: a key of the operator's for a model everyone may use (default
@@ -62,13 +62,13 @@ Settings (environment; start.sh reads prover.env and, if present, vista.env):
   SHARED_DAILY_LIMIT_USD    optional: no new job starts on it past this per UTC day (0 = no limit)
   RETRIEVAL      auto (default): give agents in containers on this server the Lean search tools
                  (Loogle, LeanSearch, Lean Finder, premise selection, local search) whenever the
-                 eureka-agent:dev image and the retrieval service are up; 0 for never. Pods have
+                 eureka-agent:stable image and the retrieval service are up; 0 for never. Pods have
                  no network, so agents in TACC pods do not get them
   BASE_URL, API_KEY_FILE, MODEL   optional: the VISTA deployment, its key file and model
   LITELLM_URL, LITELLM_MODEL, TAPIS_SERVICE_USER   VISTA through TACC's gateway (as before);
                  TAPIS_SERVICE_USER is also the TACC account the pods run under
   TAPIS_PODS     1 (default) to run sandboxes as TACC pods when possible; 0 for never
-  POD_IMAGE      the pod image (a versioned debganguly/infinilean tag matching the harness)
+  POD_IMAGE      required for pods, a versioned debganguly/infinilean tag matching the stable harness
   POD_CPUS, POD_MEMORY_MIB, POD_SCRATCH_MIB   per pod (default 1, 8192, 4096)
   POD_PATIENCE   consecutive failed checks of the Pods API (one every STATUS_EVERY seconds) before
                  sandboxes move to this server; a single slow answer changes nothing (default 4)
@@ -114,8 +114,8 @@ import tapis_auth
 from harness_jobs import JobError
 
 HERE = Path(__file__).resolve().parent
-EUREKA = Path(os.environ.get("EUREKA_ROOT", Path.home() / "eureka-dev")).resolve()
-PACKAGES = Path(os.environ.get("PACKAGES", EUREKA / "lean-packages-dev"))
+EUREKA = Path(os.environ.get("EUREKA_ROOT", Path.home() / "eureka-stable")).resolve()
+PACKAGES = Path(os.environ.get("PACKAGES", EUREKA / "lean-packages-stable"))
 REST = os.environ.get("SUPABASE_URL", "https://oqbbhjzhxcjpbaajvvzn.supabase.co").rstrip("/") + "/rest/v1/"
 URL = REST + "jobs"
 SERVICE_KEY_FILE = Path(os.environ.get("SUPABASE_SERVICE_KEY_FILE", HERE / ".secrets/supabase-service.key"))
@@ -146,13 +146,13 @@ SHARED_USER_LIMIT = float(os.environ.get("SHARED_USER_LIMIT_USD", "5"))
 SHARED_JOB_LIMIT = float(os.environ.get("SHARED_JOB_LIMIT_USD", "0")) or float("inf")
 SHARED_DAILY_LIMIT = float(os.environ.get("SHARED_DAILY_LIMIT_USD", "0")) or float("inf")
 RETRIEVAL = os.environ.get("RETRIEVAL", "auto")
-AGENT_IMAGE = os.environ.get("AGENT_IMAGE", "eureka-agent:dev")
-RETRIEVAL_SERVICE = os.environ.get("RETRIEVAL_PROJECT", "eureka-retrieval-dev")
+AGENT_IMAGE = os.environ.get("AGENT_IMAGE", "eureka-agent:stable")
+RETRIEVAL_SERVICE = os.environ.get("RETRIEVAL_PROJECT", "eureka-retrieval-stable")
 
 # Sandboxes: a TACC pod per agent, or a container per agent on this server.
 TAPIS_PODS = os.environ.get("TAPIS_PODS", "1") == "1"
 PODS_API = os.environ.get("PODS_API", "https://tacc.tapis.io/v3/pods")
-POD_IMAGE = os.environ.get("POD_IMAGE", "debganguly/infinilean:eureka-dev-7b9644c-pods-20261118")
+POD_IMAGE = os.environ.get("POD_IMAGE", "")
 POD_CPUS = os.environ.get("POD_CPUS", "1")
 POD_MEMORY_MIB = os.environ.get("POD_MEMORY_MIB", "8192")
 POD_SCRATCH_MIB = os.environ.get("POD_SCRATCH_MIB", "4096")
@@ -167,7 +167,7 @@ BUILD_CACHE_MAX = int(os.environ.get("BUILD_CACHE_MAX_MB", "1024")) * 1024 * 102
 BUILD_CACHE_DAYS = float(os.environ.get("BUILD_CACHE_MAX_DAYS", "30"))
 POD_PATIENCE = int(os.environ.get("POD_PATIENCE", "4"))
 LOCAL_SANDBOXES = os.environ.get("LOCAL_SANDBOXES", "1") == "1"
-LOCAL_IMAGE = os.environ.get("BEAM_IMAGE", "eureka-lean:dev")
+LOCAL_IMAGE = os.environ.get("BEAM_IMAGE", "eureka-lean:stable")
 LOCAL_JOBS = int(os.environ.get("LOCAL_JOBS", "4"))
 VERIFY_SHIM = os.environ.get("VERIFY_SHIM", "auto")
 SHIM_DIR = HERE / "verify-shim"
@@ -680,6 +680,8 @@ def probe_pods() -> tuple[bool, str]:
     """Can agents get TACC pods? A valid token, and the Pods API answering with it."""
     if not TAPIS_PODS:
         return False, "disabled (TAPIS_PODS=0)"
+    if not POD_IMAGE:
+        return False, "Set POD_IMAGE to a qualified stable pod image"
     token, detail = pod_token()
     if not token:
         return False, detail
@@ -1440,12 +1442,33 @@ def run(job: dict) -> None:
 
 
 def sources_of(base: Path) -> dict:
-    """The declared proof files of a run as submitted, primary first."""
+    """The starting proof files of a run, including a generated refutation."""
     try:
         meta = json.loads((base / "meta.json").read_text())
-        return {p: (base / "problem" / p).read_text(errors="replace") for p in meta["files"]}
-    except (OSError, ValueError, KeyError):
+        if not isinstance(meta, dict):
+            return {}
+        if meta.get("workflow") == "disprove":
+            pools = sorted((base / "run/store").glob("pool-*"))
+            if not pools:
+                return {}
+            project = pools[0] / "source"
+            if not (project / "proof-files.json").is_file():
+                return {}
+            paths = harness_jobs.declared(pools[0])
+        else:
+            project, paths = base / "problem", meta["files"]
+        return {path: (project / path).read_text(errors="replace") for path in paths}
+    except (JobError, OSError, ValueError, KeyError):
         return {}
+
+
+def read_run_trace(out: Path, state: dict) -> dict:
+    path = out / "trace.jsonl"
+    # The harness creates a refutation's proof files before opening its trace.
+    if not state["tracker"].sources and path.is_file():
+        if sources := sources_of(out.parent):
+            state["tracker"] = harness_jobs.FileTracker(sources)
+    return read_trace(path, state)
 
 
 def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
@@ -1492,7 +1515,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
     other_jobs = 0.0
     try:
         while alive(pid, launched):
-            read_trace(out / "trace.jsonl", trace)
+            read_run_trace(out, trace)
             publish()
             spent = cost_usd(trace["usage"], price)
             if on_service:
@@ -1540,7 +1563,7 @@ def wait(job: dict, out: Path, *, resuming: bool = False) -> None:
                 break
             time.sleep(5)
         local_jobs.discard(job["id"])
-        read_trace(out / "trace.jsonl", trace)
+        read_run_trace(out, trace)
         publish()
         usage = usage_record(trace, price)
         full_log = (out / "run.log").read_text(errors="replace") if (out / "run.log").exists() else ""

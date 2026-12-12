@@ -19,10 +19,10 @@
     import Modal from "../components/Modal.svelte";
     import CodeBlock from "../components/CodeBlock.svelte";
     import Explorer from "../components/Explorer.svelte";
-    import { auth, prefs, savePrefs, catalog, loadCatalog, toast, sessionRuns, rememberRun, takeHandoff, handoff } from "../lib/stores.svelte.js";
+    import { auth, prefs, savePrefs, catalog, loadCatalog, toast, sessionRuns, rememberRun, takeHandoff, handoff, projectAnalysisEnvironment } from "../lib/stores.svelte.js";
     import { runTool, EngineError, fatal } from "../../lib/engine.js";
     import { groupTools, defaultValues, toBody, fromBody, encodeShare, decodeShare, exampleBody } from "../lib/form.js";
-    import { flatten, lineOffset, toEditor } from "../lib/messages.js";
+    import { flatten, responseCoordinates, toEditor } from "../lib/messages.js";
     import { href, navigate } from "../lib/router.js";
     import { getFile, createFile, saveFile, deleteFile, listFileNames, listVersions, forkFile, loadDraft, saveDraft, loadDrafts, saveDrafts } from "../data/files.js";
     import { getProject, projectFiles, latestSnapshot, createAttachedFile, addSelectedFiles, analyzeProject } from "../data/projects.js";
@@ -252,8 +252,8 @@
         try {
             const files = await projectFiles(p.id);
             if (!files.length) { toast("The project has no files.", { tone: "amber" }); return; }
-            const env = p.environment && environments.some((e) => e.name === p.environment) ? p.environment : prefs.environment;
             toast(`Analysing ${p.name}…`, { timeout: 2500 });
+            const env = await projectAnalysisEnvironment(p.environment);
             await analyzeProject({ id: p.id }, files, env, () => {});
             toast(`${p.name} analysed`, { tone: "emerald" });
             explorer?.refresh();
@@ -343,7 +343,9 @@
     const welcome = $derived(!!auth.session && explorerLoaded && !explorerData.projects.length && !welcomeOff && !route.params.id && !currentProject);
     function closeWelcome() { welcomeOff = true; try { sessionStorage.setItem("wb.welcome", "off"); } catch { /* fine */ } }
     $effect(() => { const id = currentProject?.id; if (id) { try { localStorage.setItem("wb.project", id); } catch { /* fine */ } } });
-    let asking = $state(null); // the context of the Ask box, or null
+    let asking = $state.raw(null);
+    const askIsCurrent = (draft) => !disposed && canWrite && draft.project.id === repoProject?.id && draft.account === auth.session?.user?.id;
+    $effect(() => { if (asking && !askIsCurrent(asking)) asking = null; });
     let reviewing = $state.raw(null);
     let linksVersion = $state(0);
     $effect(() => { if (reviewing && reviewing.projectId !== repoProject?.id) reviewing = null; });
@@ -370,15 +372,17 @@
         finally { saving = false; }
     }
     async function openAsk(source = null, anchor = null) {
+        const account = auth.session?.user?.id;
         const target = openingFile;
         if (target) {
             try { await target.read; } catch { return; } // The file opener reports the read error.
             if (disposed || file?.id !== target.id || openingFile) return;
         }
+        if (disposed || auth.session?.user?.id !== account) return;
         if (!repoProject) { toast("Open a project to ask Eureka in place. Projects keep your files with their history.", { tone: "amber", action: { label: "Projects", run: () => navigate(href("projects")) } }); return; }
-        if (!canWrite) { toast("You can read this project but not ask for changes to it.", { tone: "amber" }); return; }
+        if (!account || !canWrite) { toast("You can read this project but not ask for changes to it.", { tone: "amber" }); return; }
         const pid = repoProject.id, selectedFile = file?.id;
-        if (!(await commitOpenEdits()) || disposed || repoProject?.id !== pid || file?.id !== selectedFile || openingFile) return;
+        if (!(await commitOpenEdits()) || disposed || repoProject?.id !== pid || auth.session?.user?.id !== account || file?.id !== selectedFile || openingFile) return;
         const selection = editor?.selection?.() ?? null;
         const coords = anchor ?? (() => { const c = editor?.cursorCoords?.(); return c ? { x: c.left, y: c.bottom } : null; })();
         const onLean = activePath && isLean(activePath);
@@ -388,14 +392,20 @@
                 asking = null;
                 const updated = await renameSavedFile(original, name);
                 toast(`Renamed to ${name}. Other files import it as ${moduleOfPath(name)}.`, { tone: "emerald", timeout: 5000 });
-                if (file?.id === updated.id) await openAsk();
+                if (!asking && askIsCurrent(draft) && file?.id === updated.id) await openAsk();
             }
             catch (error) { toast(error.message || String(error), { tone: "rose" }); }
         };
-        asking = { project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
+        const draft = { account, project: repoProject, rename: onLean ? renameTo : null, path: onLean ? activePath : null, text: onLean ? text : "", selection: onLean ? selection : null,
             declaration: onLean && selection ? declarationAt(text, selection.cursorLine) : null, source, files: leanNow, anchor: coords };
+        asking = draft;
     }
-    function asked() { asking = null; rightTab = "eureka"; toast("Sent. Keep working; the result will be in the Eureka tab as a suggestion.", { timeout: 3500 }); }
+    function asked(draft) {
+        if (asking !== draft || !askIsCurrent(draft)) return;
+        asking = null;
+        rightTab = "eureka";
+        toast("Sent. Keep working; the result will be in the Eureka tab as a suggestion.", { timeout: 3500 });
+    }
     async function review(request, readonly = false) {
         const projectId = repoProject.id;
         const account = auth.session?.user?.id;
@@ -501,6 +511,7 @@
     let timer;
     const running = $derived(run.state === "running");
     const resultSource = $derived(run.source?.text ?? run.body?.content ?? "");
+    const resultCoordinates = $derived(responseCoordinates(resultSource, run.result, run.body?.content));
     const matchesSource = $derived(run.source != null && run.source.key === activeKey && run.source.text === text);
 
     // Diagnostics from the last run that had Lean messages, in editor coordinates.
@@ -536,7 +547,7 @@
             if (mine !== controller) return;
             run = { state: "done", tool: name, result, error: null, body, source };
             rememberRun({ tool: name, body, source, result, error: null, startedAt: started, durationMs: Date.now() - started });
-            applyDiagnostics(result, textAtRun, tabAtRun);
+            applyDiagnostics(result, textAtRun, tabAtRun, body.content);
         } catch (error) {
             if (mine !== controller || error?.kind === "aborted") return;
             const err = error instanceof EngineError ? error : new EngineError("network", String(error?.message || error));
@@ -557,23 +568,26 @@
     }
 
     // Messages and proof states of a result, in editor coordinates for `textAtRun`.
-    function diagnosticsOf(result, textAtRun, previousStates = null) {
-        const offset = lineOffset(textAtRun, result.content);
+    function diagnosticsOf(result, textAtRun, requestSource, previousStates = null) {
+        const { offset, sourceMap } = responseCoordinates(textAtRun, result, requestSource);
         const lineCount = textAtRun.split("\n").length;
         const problems = [...flatten(result.lean_messages, "lean"), ...flatten(result.tool_messages, "tool")]
-            .map((m) => toEditor(m, offset, lineCount))
+            .map((m) => toEditor(m, offset, lineCount, sourceMap))
             .filter((m) => !(m.line == null && m.severity === "info" && /default header was substituted/.test(m.text)));
-        const states = Array.isArray(result.proof_states) ? result.proof_states.map((s) => ({ ...s, line: s.line - offset })).filter((s) => s.line >= 1 && s.line <= lineCount) : previousStates;
+        const states = Array.isArray(result.proof_states)
+            ? result.proof_states.filter((s) => !sourceMap || s.line >= sourceMap.content.line)
+                .map((s) => ({ ...s, line: s.line - offset })).filter((s) => s.line >= 1 && s.line <= lineCount)
+            : previousStates;
         return { problems, states, offset, text: textAtRun };
     }
     // Map the result's messages and proof states onto the editor.
-    function applyDiagnostics(result, textAtRun, tab) {
+    function applyDiagnostics(result, textAtRun, tab, requestSource) {
         const selected = tab === activeTab;
         if (selected) multi = null;
         else if (!tabs.includes(tab)) return;
         if (!result || typeof result !== "object" || result.user_error || result.internal_error || result.error) return;
         const previous = selected ? diag : tab.diag;
-        const next = diagnosticsOf(result, textAtRun, previous?.text === textAtRun ? previous.states : null);
+        const next = diagnosticsOf(result, textAtRun, requestSource, previous?.text === textAtRun ? previous.states : null);
         if (selected) {
             diag = next;
             editor?.setDiagnostics(next.problems.filter((p) => p.line != null));
@@ -631,7 +645,7 @@
                 rememberRun({ tool: "check", body, source: { key: f.id, text: f.content }, result, error: null, startedAt: started, durationMs: Date.now() - started });
                 const bad = fatal(result);
                 if (bad) { fileError(bad.message); failed++; continue; }
-                const d = diagnosticsOf(result, f.content);
+                const d = diagnosticsOf(result, f.content, body.content);
                 for (const p of d.problems) problems.push({ ...p, file: f.name, fileId: f.id });
                 const errors = d.problems.some(p => p.severity === "error");
                 if (result.okay !== true || errors) {
@@ -1021,7 +1035,7 @@
 
     // -- shortcuts --------------------------------------------------------------------------
     function keydown(event) {
-        if (event.defaultPrevented || event.target.closest?.('[role="dialog"][aria-modal="true"]')) return;
+        if (asking || event.defaultPrevented || event.target.closest?.('[role="dialog"][aria-modal="true"]')) return;
         const mod = event.ctrlKey || event.metaKey;
         // Tabs and quick-open work from anywhere, the editor included.
         if (auth.session && mod && (event.key === "p" || event.key === "P") && !event.shiftKey) { event.preventDefault(); showQuickOpen(); return; }
@@ -1353,7 +1367,7 @@
                     <ProjectHistory project={repoProject} path={activePath} head={committed.head} {canWrite}
                         onshow={(d) => (reviewing = { projectId: repoProject.id, files: d.files, title: d.title, readonly: true })} onmoved={mainMoved} />
                 {:else if rightTab === "result"}
-                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} offset={lineOffset(resultSource, run.result?.content)} sourceLineCount={resultSource.split("\n").length}
+                    <Results phase={run.state} result={run.result} error={run.error} {elapsed} tool={run.tool} {...resultCoordinates} sourceLineCount={resultSource.split("\n").length}
                         onjump={matchesSource ? jump : null} onreplace={matchesSource && !readOnly ? setText : null} onopen={(c) => newFile(c)} />
                 {:else if rightTab === "history"}
                     {#if !sessionRuns.list.length}
@@ -1385,7 +1399,10 @@
     </div>
 </div>
 {#if asking}
-    <AskBox context={asking} onclose={() => (asking = null)} onsent={asked} />
+    {@const draft = asking}
+    {#key draft}
+        <AskBox context={draft} onclose={() => { if (asking === draft) asking = null; }} onsent={() => asked(draft)} />
+    {/key}
 {/if}
 
 {#if saveAs}

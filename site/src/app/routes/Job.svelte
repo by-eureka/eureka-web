@@ -185,8 +185,9 @@
             if (e.event === "model_start") { current.set(a, e.turn); const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); }
             else if (e.event === "model") { const tr = turnOf(a, e.turn); tr.ts ??= e.ts; tr.model = e; tr.startSeq = Math.min(tr.startSeq, e.seq); current.set(a, e.turn); }
             else if (e.event === "tool_start") {
-                const tr = turnOf(a, current.get(a) ?? 0);
+                const tr = turnOf(a, e.turn ?? current.get(a) ?? 0);
                 tr.ts ??= e.ts;
+                tr.startSeq = Math.min(tr.startSeq, e.seq);
                 const call = { start: e, end: null, name: d.name };
                 tr.calls.push(call);
                 if (!openCalls.has(a)) openCalls.set(a, new Map());
@@ -195,7 +196,12 @@
                 const calls = openCalls.get(a);
                 const call = calls?.get(d.call_id);
                 if (call) { call.end = e; calls.delete(d.call_id); }
-                else { const tr = turnOf(a, current.get(a) ?? 0); tr.ts ??= e.ts; tr.calls.push({ start: null, end: e, name: d.name }); }
+                else {
+                    const tr = turnOf(a, e.turn ?? current.get(a) ?? 0);
+                    tr.ts ??= e.ts;
+                    tr.startSeq = Math.min(tr.startSeq, e.seq);
+                    tr.calls.push({ start: null, end: e, name: d.name });
+                }
             }
             else if (e.event === "child_spawn") { const tr = turnOf(a, current.get(a) ?? 0); tr.spawned.push(d.label ?? d.child); }
             else if (["submit", "finish", "finish_report", "verification_start", "attempt_end", "agent_error", "request_retry", "attempt_start", "run_end", "normalized", "compaction_start", "initial_build", "diagnose_initial_sync"].includes(e.event)) { const tr = turnOf(a ?? "harness", e.event === "attempt_start" ? 0 : current.get(a) ?? 0); tr.ts ??= e.ts; tr.startSeq = Math.min(tr.startSeq, e.seq); (tr.marks ??= []).push(e); }
@@ -211,9 +217,20 @@
     });
     const shownTurns = $derived(turns.filter((tr) => agentFilter === "all" || tr.attempt === agentFilter));
     const toolCount = $derived(events.filter((e) => e.event === "tool").length);
-    function callArgs(c) { try { return JSON.parse((c.start ?? c.end)?.data?.arguments ?? "{}"); } catch { return {}; } }
-    function callLabel(c) {
-        const d = (c.end ?? c.start)?.data ?? {}; const a = callArgs(c); const s = d.summary;
+    function callArgs(c) {
+        try {
+            const args = JSON.parse((c.start ?? c.end)?.data?.arguments ?? "{}");
+            if (args && typeof args === "object" && !Array.isArray(args)) return args;
+        } catch { /* Keep rendering the tool error when the model's arguments are incomplete. */ }
+        return {};
+    }
+    function taskList(args) {
+        return Array.isArray(args.tasks)
+            ? args.tasks.filter(task => typeof task?.label === "string" && typeof task.instructions === "string")
+            : [];
+    }
+    function callLabel(c, a, tasks) {
+        const s = (c.end ?? c.start)?.data?.summary;
         switch (c.name) {
             case "read_file": return `read ${a.path ?? s?.path ?? ""}${a.start_byte ? ` from byte ${Number(a.start_byte).toLocaleString()}` : ""}`;
             case "read_guide": return `read the guide ${a.name ?? ""}`;
@@ -228,7 +245,9 @@
             case "lean_sync": return `checked ${a.path ?? s?.path ?? "the solution"} with Lean`;
             case "lean_check": return s?.total > 1 ? `tried ${s.total} Lean commands` : s?.total === 1 ? "tried a Lean snippet" : "Lean check";
             case "shell": return "shell";
-            case "spawn_subagents": return `spawned ${(a.tasks ?? []).length} subagent${(a.tasks ?? []).length === 1 ? "" : "s"}: ${(a.tasks ?? []).map((x) => x.label).join(", ")}`;
+            case "spawn_subagents":
+                return tasks.length ? `requested ${tasks.length} subagent${tasks.length === 1 ? "" : "s"}: ${tasks.map(task => task.label).join(", ")}`
+                    : "requested subagents";
             case "lean_todo": return "listed the remaining sorries";
             case "lean_goals": return "read the goals";
             case "lean_workspace_symbols": return `looked up symbols${a.query ? ` for ${a.query}` : ""}`;
@@ -460,14 +479,16 @@
                                             {@const v = callVerdict(c)}
                                             {@const k = `${tr.key}:${i}`}
                                             {@const a = callArgs(c)}
+                                            {@const tasks = c.name === "spawn_subagents" ? taskList(a) : []}
+                                            {@const showTasks = tasks.length > 0 && !d.error}
                                             <li class="rounded px-2 py-1 text-xs {c.end ? '' : 'bg-sky-400/[0.05]'}">
                                                 <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                                                     <span class={badge(d.error ? "rose" : TOOL_TONE[c.name] ?? "zinc")}>{isSearch(c.name) ? "search" : c.name}</span>
-                                                    <span class="min-w-0 truncate text-zinc-300">{callLabel(c)}</span>
+                                                    <span class="min-w-0 truncate text-zinc-300">{callLabel(c, a, tasks)}</span>
                                                     {#if !c.end}<span class="inline-flex items-center gap-1.5 text-sky-200"><span class="size-1.5 animate-pulse rounded-full bg-sky-300" aria-hidden="true"></span>running</span>{/if}
                                                     {#if v}<span class={VERDICT[v.tone]}>{v.text}</span>{/if}
                                                     {#if c.end?.data?.ms >= 1000}<span class="text-zinc-600">{ms(c.end.data.ms)}</span>{/if}
-                                                    {#if (c.name === "shell" || c.name === "write_file" || c.name === "apply_patch" || c.name === "read_file" || c.name === "read_guide" || c.name === "spawn_subagents" || c.name === "lean_todo" || c.name?.startsWith("lean_run") || c.name === "lean_goals" || isSearch(c.name)) && (d.output || d.content || a.command || a.tasks || a.patch)}<button type="button" onclick={() => toggleCall(k)} class="rounded px-1 text-[11px] text-zinc-500 hover:bg-white/5 hover:text-white {focus}" aria-expanded={openCall.has(k)}>{openCall.has(k) ? "hide" : c.name === "write_file" ? "file" : c.name === "apply_patch" ? "patch" : c.name === "spawn_subagents" ? "tasks" : isSearch(c.name) ? "results" : "output"}</button>{/if}
+                                                    {#if (c.name === "shell" || c.name === "write_file" || c.name === "apply_patch" || c.name === "read_file" || c.name === "read_guide" || c.name === "spawn_subagents" || c.name === "lean_todo" || c.name?.startsWith("lean_run") || c.name === "lean_goals" || isSearch(c.name)) && (d.output || d.content || a.command || showTasks || a.patch)}<button type="button" onclick={() => toggleCall(k)} class="rounded px-1 text-[11px] text-zinc-500 hover:bg-white/5 hover:text-white {focus}" aria-expanded={openCall.has(k)}>{openCall.has(k) ? "hide" : c.name === "write_file" ? "file" : c.name === "apply_patch" ? "patch" : showTasks ? "tasks" : isSearch(c.name) ? "results" : "output"}</button>{/if}
                                                 </div>
                                                 {#if c.name === "shell"}<p class="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={a.command}>$ {a.command}</p>{/if}
                                                 {#if c.name === "lean_check" && d.summary?.commands?.length}
@@ -487,8 +508,8 @@
                                                         {#each d.summary.diagnostics.slice(0, 5) as g}<li class="truncate" title={g.message}><span class={g.severity === "error" ? "text-rose-300" : "text-amber-300"}>L{(g.line ?? 0) + 1}</span> {g.message}</li>{/each}
                                                     </ul>
                                                 {/if}
-                                                {#if c.name === "spawn_subagents" && openCall.has(k)}
-                                                    <ul class="mt-1 space-y-1">{#each a.tasks ?? [] as task}<li class="rounded bg-zinc-950/60 p-2 text-[11px] leading-4 text-zinc-300"><span class="font-mono text-white">{task.label}</span><p class="mt-0.5 whitespace-pre-wrap">{task.instructions}</p></li>{/each}</ul>
+                                                {#if showTasks && openCall.has(k)}
+                                                    <ul class="mt-1 space-y-1">{#each tasks as task}<li class="rounded bg-zinc-950/60 p-2 text-[11px] leading-4 text-zinc-300"><span class="font-mono text-white">{task.label}</span><p class="mt-0.5 whitespace-pre-wrap">{task.instructions}</p></li>{/each}</ul>
                                                 {:else if openCall.has(k)}
                                                     <pre class="wb-scroll mt-1 max-h-72 overflow-auto rounded bg-zinc-950/80 p-2 font-mono text-[11px] leading-4 text-zinc-300 ring-1 ring-white/5">{c.name === "write_file" ? d.changed?.[0]?.content ?? d.content ?? a.content ?? d.output : c.name === "apply_patch" ? a.patch ?? d.output : c.name === "shell" ? shellOutput(c) || "(no output)" : d.output ?? JSON.stringify(a)}</pre>
                                                 {/if}

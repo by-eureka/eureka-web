@@ -10,8 +10,8 @@ from threading import Event, Thread
 WEB = Path(__file__).resolve().parents[2]
 
 
-def restart_before_delivery(here, controller, job_id, candidate, expected_files):
-    row = {"id": job_id, "status": "running", "cancel_requested_at": "2026-01-01T00:00:00Z"}
+def restart_before_delivery(here, controller, job_id, candidate, expected_files, *, workflow):
+    row = {"id": job_id, "workflow": workflow, "status": "running", "cancel_requested_at": "2026-01-01T00:00:00Z"}
     first_write = Event()
     disconnected = Event()
     writes = []

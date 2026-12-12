@@ -17,7 +17,7 @@ runs:
       run: |
         npm ci
         npm run build
-        npx --no-install playwright install --with-deps chromium
+        bash ../tests/integration/install-chromium-ci.sh
     - name: Install the local Supabase test runner
       shell: bash
       run: bash web/tests/integration/install-supabase-ci.sh
@@ -36,7 +36,17 @@ runs:
         python3 -m venv "$RUNNER_TEMP/snippet-clients"
         source "$RUNNER_TEMP/snippet-clients/bin/activate"
         python -m pip install 'axiom-axle==1.9.1'
-        python -m tests.integration.core_gateway node ../web/tests/integration/snippet-clients.mjs tests/contracts/tool-results.json
+        python - <<'PY'
+        import os
+        import subprocess
+        from tests.integration.core_gateway import ENVIRONMENT, core_gateway
+
+        # The client catalog and independent checks of returned source share one loopback IP.
+        with core_gateway(anon_rate_limit=600) as url:
+            subprocess.run(["node", "../web/tests/integration/snippet-clients.mjs", "tests/contracts/tool-results.json"],
+                           env={**os.environ, "EUREKA_ENGINE_URL": url, "EUREKA_ENGINE_ENVIRONMENT": ENVIRONMENT},
+                           check=True)
+        PY
     - name: Verify provider responses
       if: inputs.provider-tests == 'true'
       working-directory: engine

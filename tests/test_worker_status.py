@@ -104,6 +104,9 @@ class WorkerStatus(unittest.TestCase):
         with patch.object(worker, "TAPIS_PODS", False):
             self.assertFalse(worker.probe_pods()[0])
         self.enterContext(patch.object(worker, "TAPIS_PODS", True))
+        with patch.object(worker, "POD_IMAGE", ""):
+            self.assertIn("POD_IMAGE", worker.probe_pods()[1])
+        self.enterContext(patch.object(worker, "POD_IMAGE", "fixture:stable"))
         token = self.replace("pod_token", return_value=(None, "signed out"))
         self.assertEqual(worker.probe_pods(), (False, "signed out"))
         token.return_value = ("fixture", "signed in")

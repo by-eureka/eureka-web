@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { toBody, fromBody } from "../../site/src/app/lib/form.js";
 import { curlSnippet, pythonSnippet, cliSnippet, KEY_PLACEHOLDER } from "../../site/src/app/lib/snippets.js";
@@ -17,6 +17,7 @@ assert.equal(gateway.hostname, "127.0.0.1");
 const environment = process.env.EUREKA_ENGINE_ENVIRONMENT;
 assert.ok(environment);
 const contract = JSON.parse(await readFile(process.argv[2], "utf8"));
+const proofResults = JSON.parse(await readFile(join(dirname(process.argv[2]), "proof-results.json"), "utf8"));
 const catalog = await (await fetch(new URL("/v1/tools", gateway))).json();
 assert.deepEqual(Object.keys(catalog).sort(), Object.keys(contract.tools).sort());
 const key = "local-snippet-fixture";
@@ -53,7 +54,18 @@ const languages = [
 ];
 let count = 0, checkedSources = 0;
 try {
-    const samples = toolResultCases(contract);
+    const samples = [
+        ["disprove", {
+            name: "disproof with a negative first index",
+            args: {
+                content: "theorem first : False := sorry\ntheorem second : False := sorry\ntheorem third : False := sorry\n",
+                indices: [-3, 1],
+                terminal_tactics: ["exact id"],
+            },
+            expected: { disproved_theorems: ["first", "second"] },
+        }],
+        ...toolResultCases(contract),
+    ];
     // Exercise the native verify-proof command and the Eureka comparator option separately.
     const verify = contract.tools.verify_proof;
     const { use_comparator, ...verifyArgs } = verify.args;
@@ -61,8 +73,16 @@ try {
     assert.equal(use_comparator, true);
     assert.ok(comparator);
     samples.push(["verify_proof", { args: verifyArgs, expected: verifyExpected }]);
-    samples.push(["check", { args: { content: "theorem incomplete : False := by\n  exact True.intro\n" },
-        expected: { okay: false }, invalid: true }]);
+    for (const sample of proofResults) {
+        const { name, tool, args, okay, failed_declarations, tool_errors, negation } = sample;
+        const invalid = tool === "check" && okay === false;
+        if (!invalid && (tool !== "verify_proof" || (!tool_errors && !negation))) continue;
+        const expected = { okay };
+        if (failed_declarations) expected.failed_declarations = failed_declarations;
+        if (tool_errors) expected.tool_messages = { errors: tool_errors };
+        if (negation) expected.negation = negation;
+        samples.push([tool, { name, args, expected, invalid }]);
+    }
     for (const [tool, sample] of samples) {
         const args = { environment, timeout_seconds: 30, ...sample.args };
         if (!args.documents) args.content ??= contract.source;
@@ -106,18 +126,34 @@ try {
                     assert.equal(await readFile(join(output, name), "utf8"), declaration.content, label + " " + name);
                 }
             }
-            assert.deepEqual(result.tool_messages.errors, [], label);
-            if (sample.invalid) assert.ok(result.lean_messages.errors.length, label);
-            else assert.deepEqual(result.lean_messages.errors, [], label);
+            const toolErrors = sample.expected?.tool_messages?.errors;
+            if (toolErrors || !sample.expected?.negation || sample.expected.okay) {
+                assert.deepEqual(result.tool_messages.errors, toolErrors ?? [], label);
+            }
+            if (sample.leanError) {
+                assert.ok(result.lean_messages.errors.some(error => error.includes(sample.leanError)), label);
+            } else if (sample.invalid) {
+                assert.ok(result.lean_messages.errors.length, label);
+                if (sample.expected?.failed_declarations) {
+                    assert.deepEqual(result.failed_declarations, sample.expected.failed_declarations, label);
+                }
+            } else assert.deepEqual(result.lean_messages.errors, [], label);
             if (sample.contains) assert.ok(result.content.includes(sample.contains), label);
             if (sample.expected) assert.partialDeepStrictEqual(result, sample.expected, label);
-            if (language === "cli" && sample.consumer) {
+            if (language === "cli" && (sample.consumer || sample.formal_statement)) {
                 const source = sample.document
                     ? await readFile(join(cwd, spec.cli_output.output_dir_default, sample.document + ".lean"), "utf8")
-                    : stdout;
-                const checkArgs = { content: source + "\n" + sample.consumer, environment, timeout_seconds: 30 };
-                const checkCode = cliSnippet(origin, "check", checkArgs, key);
+                    : spec.cli_output.mode === "lean_stdout" ? stdout : JSON.parse(stdout).content;
+                assert.equal(typeof source, "string", label + " source for consumer proof");
+                const content = sample.consumer ? source + "\n" + sample.consumer : source;
+                const checkArgs = { content, environment, timeout_seconds: 30 };
+                if (typeof args.ignore_imports === "boolean") checkArgs.ignore_imports = args.ignore_imports;
+                const checkTool = sample.formal_statement ? "verify_proof" : "check";
+                if (sample.formal_statement) checkArgs.formal_statement = sample.formal_statement;
+                const checkCode = cliSnippet(origin, checkTool, checkArgs, key);
                 const checked = JSON.parse((await run("sh", ["-c", checkCode], options)).stdout);
+                assert.equal(calls.length, 2, label + " follow-up request");
+                assert.deepEqual([calls[1].path, calls[1].body], ["/api/v1/" + checkTool, checkArgs], label);
                 assert.equal(checked.okay, true, label + " consumer proof");
                 assert.equal(checked.info.environment, environment, label);
                 assert.deepEqual(checked.lean_messages.errors, [], label);

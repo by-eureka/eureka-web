@@ -1,7 +1,7 @@
 // Pure helpers for projects: turning extract_decls/check responses into the
 // declarations a snapshot stores, docstring extraction, status, the Markdown
 // blueprint export and a small layered layout for the dependency graph.
-import { flatten, lineOffset, parseMessage } from "./messages.js";
+import { flatten, responseCoordinates, parseMessage } from "./messages.js";
 
 // The `/-- … -/` doc comment immediately before line `line` (1-based) in `source`,
 // with the comment markers removed and common indentation trimmed. Blank lines
@@ -69,9 +69,9 @@ export function declarationsFromResponses(file, source, decls, check, expanded) 
     // Lean may prepend the environment header after the local imports were expanded.
     const requestSource = expanded?.content ?? source;
     const expansionOffset = expanded?.lineOffset ?? 0;
-    const offset = expansionOffset + lineOffset(requestSource, decls?.content);
+    const offset = expansionOffset + responseCoordinates(requestSource, decls).offset;
     // Messages from check, per declaration, by line ranges.
-    const checkOffset = expansionOffset + lineOffset(requestSource, check?.content);
+    const checkOffset = expansionOffset + responseCoordinates(requestSource, check).offset;
     const checkMessages = check ? flatten(check.lean_messages, "lean").map((m) => ({ ...m, line: m.line == null ? null : m.line - checkOffset })) : [];
     const axiomWarnings = check ? flatten(check.tool_messages, "tool").filter((m) => /axiom/i.test(m.text)) : [];
     for (const [name, doc] of Object.entries(documents)) {

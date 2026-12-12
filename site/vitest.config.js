@@ -31,6 +31,7 @@ export default defineConfig({
                 "src/app/components/ShortcutsDialog.svelte": { lines: 100, functions: 100 },
                 "src/app/components/Welcome.svelte": { lines: 100, functions: 100, branches: 78 },
                 "src/app/components/SignInPanel.svelte": { lines: 100 },
+                "src/app/routes/SignIn.svelte": { lines: 100, functions: 100 },
                 "src/app/components/Toasts.svelte": { lines: 100, functions: 100 },
                 "src/lib/ThemeToggle.svelte": { lines: 100, functions: 100 },
                 "src/lib/theme.svelte.js": { lines: 100, functions: 100 },

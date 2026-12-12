@@ -104,6 +104,67 @@ test("interleaved agents with the same provider call id keep their own tool resu
     expect(timeline().getByText("1/1 ok", { exact: true }).elements()).toHaveLength(0);
 });
 
+test("a timeline keeps recorded tool turns when the corresponding model rows are absent", async () => {
+    listJobEvents.mockResolvedValue([
+        event(4, "tool_start", { call_id: "check", name: "lean_check" }, "lead", 7),
+        event(5, "tool", { call_id: "check", name: "lean_check", summary: { succeeded: 1, total: 1 } }, "lead", 7),
+        event(6, "tool", { call_id: "sync", name: "lean_sync", summary: { errors: 0, path: "Main.lean" } }, "lead", 8),
+        event(7, "model", { text: "Finish the proof." }, "lead", 9),
+        event(8, "tool", { call_id: "old", name: "lean_check", summary: { succeeded: 2, total: 2 } }, "lead", null),
+    ]);
+    show();
+    await expect.element(timeline().getByText("turn 7", { exact: true })).toBeVisible();
+    const turns = timeline().getByRole("listitem");
+    await expect.element(turns.filter({ has: page.getByText("turn 7", { exact: true }) }).getByText("1/1 ok")).toBeVisible();
+    await expect.element(turns.filter({ has: page.getByText("turn 8", { exact: true }) }).getByText(/checked Main\.lean with Lean/)).toBeVisible();
+    await expect.element(turns.filter({ has: page.getByText("turn 9", { exact: true }) }).getByText("2/2 ok")).toBeVisible();
+    expect(timeline().getByText(/^turn [789]$/).elements().map(node => node.textContent)).toEqual(["turn 7", "turn 8", "turn 9"]);
+});
+
+test.each([
+    ["read_file", "null", "read", "ERROR: tool arguments must be a JSON object"],
+    ["spawn_subagents", '{"tasks":{"label":"helper","instructions":"Read the proof"}}', "requested subagents", "ERROR: tasks must be an array"],
+    ["spawn_subagents", '{"tasks":[null,{"label":"helper","instructions":"Read the proof"}]}', "requested 1 subagent: helper", "ERROR: a task must be an object"],
+])("an invalid %s call (%s) preserves its error, later tools and the verified proof", async (name, args, label, message) => {
+    getJob.mockResolvedValue(row("first", { status: "verified", proof: fixed }));
+    listJobEvents.mockResolvedValue([
+        event(1, "tool_start", { call_id: "invalid", name, arguments: args }),
+        event(2, "tool", { call_id: "invalid", name, arguments: args, error: true, output: message }),
+        event(3, "tool", { name: "lean_check", summary: { succeeded: 1, total: 1 } }),
+    ]);
+    show();
+
+    const rejected = timeline().getByRole("listitem").filter({ has: page.getByText(label, { exact: true }) }).last();
+    await expect.element(rejected.getByText("error", { exact: true })).toBeVisible();
+    await rejected.getByRole("button", { name: "output", exact: true }).click();
+    await expect.element(rejected.getByText(message, { exact: true })).toBeVisible();
+    await expect.element(timeline().getByText("1/1 ok", { exact: true })).toBeVisible();
+    await expect.element(page.getByRole("heading", { name: "Proof, checked by Lean" })).toBeVisible();
+});
+
+test("a delegation shows its requested tasks and actual child starts in the timeline", async () => {
+    const argumentsJson = JSON.stringify({ tasks: [
+        { label: "inspect", instructions: "Read the statement." },
+        { label: "check", instructions: "Find the missing lemma." },
+    ] });
+    listJobEvents.mockResolvedValue([
+        event(1, "tool_start", { call_id: "delegate", name: "spawn_subagents", arguments: argumentsJson }),
+        event(2, "child_spawn", { label: "inspect" }),
+        event(3, "tool", { call_id: "delegate", name: "spawn_subagents", arguments: argumentsJson }),
+    ]);
+    show();
+
+    const tool = timeline().getByRole("listitem").filter({ has: page.getByText("requested 2 subagents: inspect, check", { exact: true }) }).last();
+    const details = tool.getByRole("button", { name: "tasks", exact: true });
+    await details.click();
+    await expect.element(details).not.toBeInTheDocument();
+    await expect.element(tool.getByText("Read the statement.", { exact: true })).toBeVisible();
+    await expect.element(tool.getByText("Find the missing lemma.", { exact: true })).toBeVisible();
+    await expect.element(timeline().getByText(/inspect started as subagents/)).toBeVisible();
+    await tool.getByRole("button", { name: "hide", exact: true }).click();
+    await expect.element(tool.getByText("Read the statement.", { exact: true })).not.toBeInTheDocument();
+});
+
 test("file tabs and edit history open the selected source in the workbench", async () => {
     getJob.mockResolvedValue(row("first", { status: "verified", result_files: [
         { path: "Main.lean", content: fixed }, { path: "Helper.lean", content: "def helper := 2" }] }));

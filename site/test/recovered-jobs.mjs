@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { readFile, rename, writeFile } from "node:fs/promises";
+import { expect } from "playwright/test";
 
 export async function checkRecoveredJobs(page, origin, casesFile) {
     const { proofs: cases, history, batch } = JSON.parse(await readFile(casesFile, "utf8"));
-    assert.deepEqual(cases.map(job => job.files.length).sort(), [1, 2]);
+    assert.ok(cases.some(job => job.project) && cases.some(job => !job.project),
+        "Expected single-file and project recovery fixtures");
+    for (const job of cases) {
+        assert.equal(job.files.length, job.project ? 2 : 1, job.id);
+    }
     await page.getByRole("link", { name: "Sign in with TACC", exact: true }).click();
     await page.getByRole("button", { name: "proof-reader@example.test", exact: true }).waitFor();
     if (batch) {
@@ -26,24 +31,27 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
             await row.getByRole("button", { name: "Proof", exact: true }).click();
             await page.getByRole("dialog").getByRole("link", { name: "Open all 2 verified files" }).click();
         } else await page.goto(origin + "/app/prove/" + job.id);
+        if (job.workflow === "disprove") await page.getByText("Refuted", { exact: true }).first().waitFor();
         assert.deepEqual(await readVerifiedFiles(page, job.files), job.files);
+        if (job.rejectedTool) {
+            const timeline = page.getByRole("region", { name: "Timeline" });
+            const tool = timeline.getByRole("listitem").filter({ has: page.getByText(job.rejectedTool.name, { exact: true }) }).last();
+            await tool.getByText("error", { exact: true }).waitFor();
+            await tool.getByRole("button", { name: "output", exact: true }).click();
+            await tool.getByText(job.rejectedTool.output, { exact: true }).waitFor();
+            await timeline.getByText("1/1 ok", { exact: true }).waitFor();
+        }
         const region = page.getByRole("region", { name: "Lean files" });
         for (const edit of job.edits) {
             if (job.files.length > 1) await region.getByRole("tab", { name: edit.path, exact: true }).click();
             await region.getByRole("button", { name: /^v1\b/ }).click();
             await region.getByRole("heading", { name: "Earlier edit" }).waitFor();
-            const editor = region.getByRole("textbox", { name: "Lean source" });
-            const lines = editor.locator(".cm-line");
-            await lines.first().waitFor();
-            assert.equal((await lines.allTextContents()).join("\n"), edit.content);
-            await page.evaluate(() => navigator.clipboard.writeText(""));
-            await region.getByRole("button", { name: "Copy", exact: true }).click();
-            await page.waitForFunction(async source => (await navigator.clipboard.readText()) === source, edit.content);
+            assert.equal(await copyLeanSource(page, region), edit.content);
             await region.getByRole("button", { name: "Show the file as it stands" }).click();
             await region.getByRole("heading", { name: /checked by Lean/ }).waitFor();
         }
     }
-    console.log("Passed historical edit readback against the packaged harness traces for both recovered proofs");
+    console.log("Passed historical edit readback against the packaged harness traces");
     await page.goto(origin + "/app/prove/" + history);
     await page.getByText("1004 of 1005 succeeded", { exact: true }).waitFor();
     await page.getByText("3: Algebra.α₁, Nat, Algebra.«closed proof»", { exact: true }).waitFor();
@@ -75,7 +83,7 @@ export async function checkRecoveredJobs(page, origin, casesFile) {
     await page.getByText("Stopped", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 0);
     console.log("Passed signed-in submission, readback and live cancellation of a two-file proof");
-    console.log("Passed signed-in delivery of the single-file and two-file proofs after worker recovery");
+    console.log(`Passed signed-in delivery of ${cases.length} proofs after worker recovery`);
 }
 
 // Both ways of selecting source must survive a database round trip and a page reload.
@@ -155,6 +163,16 @@ export async function submitBrowserProject(page, origin, { fromGit = false } = {
     return { id, name, files: spec_files };
 }
 
+async function copyLeanSource(page, region) {
+    await region.getByRole("textbox", { name: "Lean source", exact: true }).waitFor();
+    // CodeMirror renders the viewport. Read the complete source through the copy action.
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+    await region.getByRole("button", { name: "Copy", exact: true }).click();
+    const readClipboard = () => page.evaluate(() => navigator.clipboard.readText());
+    await expect.poll(readClipboard).not.toBe("");
+    return readClipboard();
+}
+
 async function readVerifiedFiles(page, files) {
     const region = page.getByRole("region", { name: "Lean files" });
     const title = files.length === 1 ? "Proof, checked by Lean" : "Project, checked by Lean";
@@ -162,12 +180,7 @@ async function readVerifiedFiles(page, files) {
     const copied = [];
     for (const { path } of files) {
         if (files.length > 1) await region.getByRole("tab", { name: path, exact: true }).click();
-        const lines = region.getByRole("textbox", { name: "Lean source", exact: true }).locator(".cm-line");
-        await lines.first().waitFor();
-        const content = (await lines.allTextContents()).join("\n");
-        await region.getByRole("button", { name: "Copy", exact: true }).click();
-        await page.waitForFunction(async value => (await navigator.clipboard.readText()) === value, content);
-        copied.push({ path, content });
+        copied.push({ path, content: await copyLeanSource(page, region) });
     }
     return copied;
 }

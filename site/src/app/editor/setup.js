@@ -14,7 +14,7 @@ import { lean } from "./lean.js";
 import { editorTheme, leanHighlight } from "./theme.js";
 import { abbreviations, currentAbbreviation } from "./abbreviation-ext.js";
 import { leanCompletion } from "./completion.js";
-import { applyDiagnostics, lintGutter } from "./diagnostics.js";
+import { applyDiagnostics, lintGutter, offsetAtColumn } from "./diagnostics.js";
 
 // A highlighted line (the one whose goal is shown).
 const setGoalLine = StateEffect.define();
@@ -132,8 +132,7 @@ export function createEditor({
         },
         goTo(line, col = 0) {
             const n = Math.max(1, Math.min(line, view.state.doc.lines));
-            const l = view.state.doc.line(n);
-            const pos = Math.min(l.from + Math.max(0, col), l.to);
+            const pos = offsetAtColumn(view.state.doc.line(n), col);
             view.dispatch({ selection: EditorSelection.cursor(pos), scrollIntoView: true });
             view.focus();
         },

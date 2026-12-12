@@ -12,7 +12,7 @@
     import { db } from "../../lib/supabase.js";
     import { href, navigate } from "../lib/router.js";
     import { ms, when, outcome } from "../lib/format.js";
-    import { lineOffset } from "../lib/messages.js";
+    import { responseCoordinates } from "../lib/messages.js";
     import { btn, primary, danger, badge, link } from "../lib/styles.js";
 
     let { route } = $props();
@@ -119,7 +119,7 @@
             </section>
             <section aria-label="Response" class="min-w-0">
                 <h2 class="mb-3 text-sm font-semibold text-white">Response</h2>
-                <Results phase="done" result={response} tool={run.tool} offset={lineOffset(content, response?.content)} sourceLineCount={content ? content.split("\n").length : Infinity} />
+                <Results phase="done" result={response} tool={run.tool} {...responseCoordinates(content, response)} sourceLineCount={content ? content.split("\n").length : Infinity} />
             </section>
         </div>
     {/if}

@@ -32,7 +32,7 @@ jobs:
         run: |
           bash ../tests/integration/install-supabase-ci.sh
           npm ci
-          npx --no-install playwright install --with-deps --only-shell chromium
+          bash ../tests/integration/install-chromium-ci.sh --only-shell
       - name: Page and export run history, then create, rename, save and restore project files
         run: python3 tests/integration/signed_in.py --project-files
 
@@ -64,15 +64,21 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '9b780eb12d96cd939d1f8ac47a06f5e98ce75792' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'dd533f6177699344038708f9e28ec9eaf019417b' || '9ab779b6a1ed12ce61f65c257551ea8c8fe92538') }}
           submodules: true
           path: controller
           persist-credentials: false
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-vscode
-          ref: ${{ github.event_name == 'schedule' && 'dev' || '8d062b2da88615d6a0b4255d9488f9f1d33827ea' }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && '7d13319e671b88b38a36e097e10fa6fe0d37b6f3' || '4077366dc5346c4aeffc12aadcf84432b87a36c7') }}
           path: extension
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: by-eureka/eureka-engine
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '2251cd03034260281ed1ca25f3b3604629cc1b4a') }}
+          path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
         run: |
@@ -92,6 +98,12 @@ jobs:
       - name: Resolve the portal's submitted theorem names with the harness compiler
         working-directory: web
         run: python3 tests/contracts/harness_jobs_contract.py ../controller --check-lean
+      - name: Build the Engine worker for the proof fixtures
+        working-directory: engine/lean
+        run: |
+          git rev-parse HEAD
+          elan toolchain install "$(cat lean-toolchain)"
+          lake build
       - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238
         with:
           node-version: 22
@@ -116,7 +128,24 @@ jobs:
         run: |
           python3 -m venv "$RUNNER_TEMP/contracts"
           "$RUNNER_TEMP/contracts/bin/pip" install -r ../controller/harness/tests/requirements.txt
-          "$RUNNER_TEMP/contracts/bin/python" tests/integration/harness_run.py ../controller ../extension --export-recovery "$RUNNER_TEMP/recovery"
+          python="$RUNNER_TEMP/contracts/bin/python"
+          cd ../engine
+          "$python" -m tests.integration.core_gateway "$python" ../web/tests/integration/harness_run.py \
+            ../controller ../extension --engine-contract tests/contracts/tool-results.json \
+            --export-recovery "$RUNNER_TEMP/recovery"
+          test -s "$RUNNER_TEMP/recovery/engine-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-branch-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-simplified-layout/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge-type/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-merge-simp/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-lifted-project/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-extracted-project/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-erasure/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-generated-repair/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-mutual-erasure/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-unnamed-lift/expected.json"
+          test -s "$RUNNER_TEMP/recovery/engine-mutual-lifting/expected.json"
       - name: Keep the published proofs for the portal test
         id: proofs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -131,10 +160,10 @@ jobs:
         run: |
           bash ../tests/integration/install-supabase-ci.sh
           npm ci
-          npx --no-install playwright install --with-deps --only-shell chromium
+          bash ../tests/integration/install-chromium-ci.sh --only-shell
       - name: Submit a new job through the portal and verify both modules through Lean
         working-directory: web
-        run: "$RUNNER_TEMP/contracts/bin/python tests/integration/queued_proof.py ../controller"
+        run: '"$RUNNER_TEMP/contracts/bin/python" tests/integration/queued_proof.py ../controller'
       - name: Verify a Mathlib proof using the read-only packages from the published image
         working-directory: controller
         run: '"$RUNNER_TEMP/contracts/bin/python" harness/tests/lifecycle.py -v Lifecycle.test_mathlib_imports_work_from_readonly_packages'
@@ -162,7 +191,7 @@ jobs:
         working-directory: site
         run: |
           npm ci
-          npx --no-install playwright install --with-deps chromium
+          bash ../tests/integration/install-chromium-ci.sh
       - name: Read the recovered controller proofs through a signed-in account
         run: |
           python3 tests/integration/harness_delivery.py "$RUNNER_TEMP/recovery" \

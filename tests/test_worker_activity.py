@@ -29,6 +29,47 @@ class WorkerActivity(unittest.TestCase):
             print(json.dumps({"try": 1, "data": json.dumps(data)}), file=f)
         return path
 
+    def test_refutation_loads_the_generated_source_after_the_harness_starts(self):
+        out = self.root / "run"
+        submitted = "Proofs/Solution.lean"
+        refutation = "Proofs/EurekaRefutationSolution.lean"
+        original = self.root / "problem" / submitted
+        original.parent.mkdir(parents=True)
+        original.write_text("theorem claim : False := sorry\n")
+        meta = self.root / "meta.json"
+        meta.write_text(json.dumps({"workflow": "autoprove", "files": [submitted]}))
+        self.assertEqual(worker.sources_of(self.root), {submitted: original.read_text()})
+        meta.write_text("[]")
+        self.assertEqual(worker.sources_of(self.root), {})
+        meta.write_text(json.dumps({"workflow": "disprove", "files": [submitted]}))
+        state = worker.new_trace_state(worker.sources_of(self.root))
+        self.assertEqual(state["tracker"].sources, {})
+        worker.read_run_trace(out, state)
+
+        project = out / "store/pool-test/source"
+        file = project / refutation
+        file.parent.mkdir(parents=True)
+        file.write_text("theorem refutation : ¬False := sorry\n")
+        self.assertEqual(worker.sources_of(self.root), {})
+        manifest = project / "proof-files.json"
+        manifest.write_text("[]")
+        self.assertEqual(worker.sources_of(self.root), {})
+        manifest.write_text(json.dumps([refutation]))
+
+        proof = file.read_text().replace("sorry", "id")
+        events = [
+            {"event": "attempt_start", "attempt": "lead", "ts_ms": 1000},
+            {"event": "tool", "attempt": "lead", "ts_ms": 2000, "name": "write_file", "error": False,
+             "arguments": json.dumps({"path": refutation, "content": proof})},
+        ]
+        (out / "trace.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+        worker.read_run_trace(out, state)
+        self.assertEqual(state["tracker"].sources, {refutation: file.read_text()})
+        self.assertEqual(state["tracker"].files("lead"), {refutation: proof})
+        self.assertEqual(state["pending"][-1]["data"]["changed"][0]["content"], proof)
+        worker.read_run_trace(out, state)
+        self.assertEqual(state["tracker"].files("lead"), {refutation: proof})
+
     def test_preview_resumes_on_the_new_provider_try_and_waits_for_its_own_text(self):
         self.event("model_start", turn=1)
         self.event("request_start")  # Older traces omitted the try number.
