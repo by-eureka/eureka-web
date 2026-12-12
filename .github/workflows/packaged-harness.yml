@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           repository: by-eureka/eureka-engine
-          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '7664fdee8da61ad9bc00db0111020410aeffffbb') }}
+          ref: ${{ github.event_name == 'schedule' && 'dev' || ((github.base_ref || github.ref_name) == 'dev' && 'fa727f3fc1066e130c42738cb1ccbde314527bb1' || '2251cd03034260281ed1ca25f3b3604629cc1b4a') }}
           path: engine
           persist-credentials: false
       - name: Prepare the disposable Linux runner
